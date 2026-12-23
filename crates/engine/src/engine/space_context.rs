@@ -73,6 +73,12 @@ pub enum ContextRefusal {
     Deleted,
     #[error("only the owner may delete the space, in their own name")]
     Delete,
+    #[error("that ban is not permitted (it needs ban-members and a higher rank, in the banner's own name)")]
+    Ban,
+    #[error("lifting a ban needs the ban-members permission")]
+    Unban,
+    #[error("the commit adds a device of a banned account")]
+    BannedAdd,
 }
 
 /// Whether `committer` may change the space context from `old` to `new`, judged by
@@ -89,6 +95,13 @@ pub enum ContextRefusal {
 /// - approvals: adding one needs `ADMIT_MEMBERS`; removing one is open to every
 ///   member HERE (the add commit that admits the account consumes it), and
 ///   [`authorize_commit`] then requires that the account really is added.
+///
+/// - bans: a NEW ban needs [`RoleTable::may_ban`](harmony_core_types::RoleTable::may_ban)
+///   (`BAN_MEMBERS` and a strictly higher rank than the account, never oneself or
+///   the owner) and must name the committer as `by`; an existing ban never
+///   changes in place; lifting one needs `BAN_MEMBERS`. Judged on the role table
+///   of the OLD context, so a ban and a role change in one commit cannot help
+///   each other.
 ///
 /// - deletion (DEFERRED.md #119): only the OWNER (anyone, in a table with no
 ///   owner) may set [`SpaceContext::deleted`], naming themselves as `by`; once it
@@ -175,6 +188,23 @@ pub fn authorize_context_change(
     if approves_someone && !mine.contains(Permissions::ADMIT_MEMBERS) {
         return Err(ContextRefusal::Approvals);
     }
+
+    for ban in &new.banned {
+        match old.ban(&ban.account) {
+            Some(before) if before == ban => {}
+            Some(_) => return Err(ContextRefusal::Ban),
+            None => {
+                if ban.by != *committer || !table.may_ban(committer, &ban.account) {
+                    return Err(ContextRefusal::Ban);
+                }
+            }
+        }
+    }
+    let lifts_a_ban = old.banned.iter().any(|b| !new.is_banned(&b.account));
+    let may_unban = table.owner.is_none() || mine.contains(Permissions::BAN_MEMBERS);
+    if lifts_a_ban && !may_unban {
+        return Err(ContextRefusal::Unban);
+    }
     Ok(())
 }
 
@@ -195,7 +225,11 @@ pub fn authorize_context_change(
 /// - **Removes.** A leaf of the committer's own account, or of an account the
 ///   committer outranks while holding `KICK_MEMBERS`
 ///   ([`RoleTable::may_remove`](harmony_core_types::RoleTable::may_remove)); the
-///   owner's leaves only by the owner's own devices.
+///   owner's leaves only by the owner's own devices. A leaf of an account that is
+///   BANNED in the new context may be removed by anyone: the ban itself was
+///   authorized (by this commit, under the rule above, or by an earlier one).
+/// - **Bans.** No commit adds a leaf of an account banned in the old or the new
+///   context, not even a new device of it.
 ///
 /// Like the context rule it is deterministic: only the agreed group state and the
 /// commit itself, no clock and no local knowledge (so a revoked or departed
@@ -215,6 +249,13 @@ pub fn authorize_commit(
     // A deleted space admits nobody, whatever the commit claims.
     if (old.deleted.is_some() || new.deleted.is_some()) && !added.is_empty() {
         return Err(ContextRefusal::Deleted);
+    }
+    // Nor does any space admit a banned account, by any path.
+    if added
+        .iter()
+        .any(|leaf| old.is_banned(&leaf.account) || new.is_banned(&leaf.account))
+    {
+        return Err(ContextRefusal::BannedAdd);
     }
     let table = super::roles::decode_roles(&old.roles)
         .unwrap_or_else(|_| harmony_core_types::RoleTable::sealed());
@@ -257,7 +298,7 @@ pub fn authorize_commit(
     }
     if removed
         .iter()
-        .any(|target| !table.may_remove(committer, target))
+        .any(|target| !table.may_remove(committer, target) && !new.is_banned(target))
     {
         return Err(ContextRefusal::Removal);
     }
@@ -370,8 +411,11 @@ impl<S: EngineStore> Engine<S> {
             .space_context(space)
             .ok_or_else(|| EngineError::NoSpaceContext(space.clone()))?;
         let next = apply_context_edit(&current, edit, now_ms)?;
-        // The rule our peers apply to this commit (it adds and removes nobody).
-        authorize_commit(&current, &next, &self.me, &[], &[])
+        // Every banned account that still has a leaf leaves in the same commit
+        // (normally just the one this edit bans).
+        let evicted = self.banned_with_leaves(space, &next);
+        // The rule our peers apply to this commit.
+        authorize_commit(&current, &next, &self.me, &[], &evicted)
             .map_err(|e| EngineError::InvalidSpaceContext(e.to_string()))?;
         let encoded = encode_space_context(&next)?;
         let commit = {
@@ -382,7 +426,10 @@ impl<S: EngineStore> Engine<S> {
             if commit::commit_blocked(active) {
                 return Err(EngineError::CommitInFlight(space.clone()));
             }
-            let commit = active.group.update_space_context(&self.signer, &encoded)?;
+            let commit =
+                active
+                    .group
+                    .update_space_context_removing(&self.signer, &encoded, &evicted)?;
             commit::check_commit_size(space, active, &self.config, &commit, None)?;
             active.pending = Some(PendingCommit {
                 commit_bytes: commit.clone(),
@@ -398,6 +445,56 @@ impl<S: EngineStore> Engine<S> {
         let mut step = broadcast_live(space, &commit);
         self.emit_sync_if_changed(space, &mut step);
         Ok(step)
+    }
+
+    /// The accounts banned in `context` that still have a leaf in `space`'s group.
+    fn banned_with_leaves(&self, space: &SpaceId, context: &SpaceContext) -> Vec<IdentityId> {
+        let Some(SpaceEntry::Active(active)) = self.spaces.get(space) else {
+            return Vec::new();
+        };
+        let members = active.group.members();
+        context
+            .banned
+            .iter()
+            .map(|ban| ban.account.clone())
+            .filter(|account| members.contains(account))
+            .collect()
+    }
+
+    /// BAN `account` from `space`: one commit that adds it to the context's ban
+    /// list and removes every one of its devices. Needs
+    /// [`Permissions::BAN_MEMBERS`](harmony_core_types::Permissions::BAN_MEMBERS) and
+    /// a strictly higher rank, which every member checks before applying it. While
+    /// the ban stands no invite, approval or Admit members lets the account (or
+    /// any new device of it) back in. Pending until it finalizes, like any commit.
+    pub fn ban_member(
+        &mut self,
+        space: &SpaceId,
+        account: &IdentityId,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        if !self.role_table(space).may_ban(&self.me, account) {
+            return Err(EngineError::NotPermitted {
+                needed: harmony_core_types::Permissions::BAN_MEMBERS,
+            });
+        }
+        let edit = ContextEdit::Ban(harmony_core_types::BanEntry {
+            account: account.clone(),
+            by: self.me.clone(),
+            at_ms: now_ms,
+        });
+        self.edit_space_context(space, &edit, now_ms)
+    }
+
+    /// Lift the ban on `account` in `space` (needs Ban members). It can then
+    /// join again with a new invite.
+    pub fn unban_member(
+        &mut self,
+        space: &SpaceId,
+        account: &IdentityId,
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        self.edit_space_context(space, &ContextEdit::Unban(account.clone()), now_ms)
     }
 
     /// DELETE `space` for every member (DEFERRED.md #119): stage the commit that
@@ -461,6 +558,15 @@ impl<S: EngineStore> Engine<S> {
         if self.deleted.contains_key(space) {
             return Ok(check(Admission::Refused(
                 harmony_core_types::InviteRefusal::SpaceDeleted,
+            )));
+        }
+        // A banned account is let in by nothing, not even as a new device.
+        if self
+            .space_context(space)
+            .is_some_and(|context| context.is_banned(&device.identity))
+        {
+            return Ok(check(Admission::Refused(
+                harmony_core_types::InviteRefusal::Banned,
             )));
         }
         // A new device of a member account needs no invite, but only while that

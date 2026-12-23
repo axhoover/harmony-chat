@@ -578,10 +578,10 @@ impl<S: EngineStore> Engine<S> {
                                 .filter(|t| t.author == sender && t.content.is_chat_line()),
                             // A moderator's removal (permitted, checked above)
                             // erases anyone's post.
-                            Content::Moderate { target } => self
+                            Content::Moderate { target, author } => self
                                 .store
                                 .get(space, target)?
-                                .filter(|t| t.content.is_chat_line()),
+                                .filter(|t| t.content.is_chat_line() && t.author == *author),
                             _ => None,
                         };
                         let left = matches!(message.content, Content::Leave);

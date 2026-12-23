@@ -846,10 +846,30 @@ impl SpaceGroup {
         signer: &DeviceSigner,
         context: &[u8],
     ) -> Result<Vec<u8>, CryptoError> {
+        self.update_space_context_removing(signer, context, &[])
+    }
+
+    /// [`Self::update_space_context`] that also REMOVES every leaf of each account
+    /// in `accounts`, in the SAME commit (a ban: the context change and the
+    /// removal land atomically, so no epoch has the account banned yet seated).
+    /// Accounts with no leaf are skipped.
+    pub fn update_space_context_removing(
+        &mut self,
+        signer: &DeviceSigner,
+        context: &[u8],
+        accounts: &[IdentityId],
+    ) -> Result<Vec<u8>, CryptoError> {
         let extensions = self.extensions_with_context(context)?;
+        let leaves: Vec<LeafNodeIndex> = self
+            .devices()
+            .into_iter()
+            .filter(|(_, d)| accounts.contains(&d.identity))
+            .map(|(i, _)| LeafNodeIndex::new(i))
+            .collect();
         let bundle = self
             .group
             .commit_builder()
+            .propose_removals(leaves)
             .propose_group_context_extensions(extensions)
             .map_err(CryptoError::mls)?
             .load_psks(self.provider.storage())

@@ -2446,6 +2446,56 @@ async fn send_until_received(
     .expect("timed out waiting for a media frame")
 }
 
+/// Create a voice channel in `ch` from `founder` (calls live only in voice
+/// channels) and return its id. Each call makes a new channel.
+async fn voice_channel(founder: &RunnerHandle, ch: &SpaceId) -> harmony_core_types::ChannelId {
+    let op = timeout(
+        T,
+        founder.send_op(
+            ch.clone(),
+            Content::Channel(harmony_core_types::ChannelChange::CreateVoice {
+                name: "Voice".into(),
+            }),
+            None,
+        ),
+    )
+    .await
+    .expect("create voice channel timeout")
+    .expect("create voice channel ok")
+    .expect("a sent op has an id");
+    harmony_core_types::ChannelId::created_by(&op)
+}
+
+/// Start `handle`'s call in the voice channel `room` once its log holds the
+/// channel (the engine refuses a call anywhere else).
+async fn start_voice(
+    handle: &RunnerHandle,
+    ch: &SpaceId,
+    room: harmony_core_types::ChannelId,
+) -> Result<(), harmony_runner::RunnerError> {
+    wait_for_channel(handle, ch, room).await;
+    handle.start_call(ch.clone(), room).await
+}
+
+/// Wait until `handle`'s log holds the op that created `room`.
+async fn wait_for_channel(
+    handle: &RunnerHandle,
+    ch: &SpaceId,
+    room: harmony_core_types::ChannelId,
+) {
+    loop {
+        if let Ok(ops) = handle.space_meta(ch.clone()).await {
+            if ops
+                .iter()
+                .any(|op| harmony_core_types::ChannelId::created_by(&op.id) == room)
+            {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Poll `handle.epoch(ch)` until it exceeds `floor`, returning the new epoch.
 async fn wait_epoch_above(handle: &RunnerHandle, ch: &SpaceId, floor: u64) -> u64 {
     timeout(T, async {
@@ -2477,11 +2527,12 @@ async fn media_frame_end_to_end() {
     found_and_join(&a, &b, &mut b_events, &ch).await;
 
     // Both start the call: registers the shared track layout; A dials B (and B dials A).
-    timeout(T, a.handle.start_call(ch.clone()))
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&a.handle, &ch, room))
         .await
         .expect("a start_call timeout")
         .expect("a start_call ok");
-    timeout(T, b.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b start_call timeout")
         .expect("b start_call ok");
@@ -2518,11 +2569,12 @@ async fn media_large_frame_survives_intact() {
     let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
-    timeout(T, a.handle.start_call(ch.clone()))
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&a.handle, &ch, room))
         .await
         .expect("a start")
         .expect("a start ok");
-    timeout(T, b.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b start")
         .expect("b start ok");
@@ -2562,11 +2614,12 @@ async fn media_frame_from_non_member_is_dropped() {
     let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
-    timeout(T, a.handle.start_call(ch.clone()))
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&a.handle, &ch, room))
         .await
         .expect("a start")
         .expect("a start ok");
-    timeout(T, b.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b start")
         .expect("b start ok");
@@ -2636,11 +2689,12 @@ async fn media_reaches_a_member_added_mid_call() {
 
     // A + B in a call first.
     found_and_join(&a, &b, &mut b_events, &ch).await;
-    timeout(T, a.handle.start_call(ch.clone()))
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&a.handle, &ch, room))
         .await
         .expect("a start")
         .expect("a start ok");
-    timeout(T, b.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b start")
         .expect("b start ok");
@@ -2651,7 +2705,7 @@ async fn media_reaches_a_member_added_mid_call() {
         .expect("c join timeout")
         .expect("c join ok");
     wait_for(&mut c_events, "C joined", |e| is_joined(e, &ch)).await;
-    timeout(T, c.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&c.handle, &ch, room))
         .await
         .expect("c start")
         .expect("c start ok");
@@ -2696,6 +2750,11 @@ async fn media_send_forces_epoch_advance_after_restart() {
     let a_addr = a.handle.local_peer_addr();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
+    // The voice channel exists before the restart (B holds it in its log).
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, wait_for_channel(&b.handle, &ch, room))
+        .await
+        .expect("b sees the voice channel");
     let epoch_before = b
         .handle
         .epoch(ch.clone())
@@ -2714,7 +2773,7 @@ async fn media_send_forces_epoch_advance_after_restart() {
     // Starting the call forces the post-restart epoch advance (a single self_update),
     // but it has not finalized yet — so an immediate send is REFUSED, not encrypted on
     // the resumed (already-used) epoch.
-    timeout(T, b.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b start")
         .expect("b start ok");
@@ -2777,7 +2836,8 @@ async fn clean_restart_resumes_media_without_epoch_advance() {
 
     // B starts a call (registers tracks) and sends ONE media frame — this durably RESERVES
     // the SFrame send counter at `epoch_before` (consuming CTR 0).
-    timeout(T, b.handle.start_call(ch.clone()))
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b start")
         .expect("b start ok");
@@ -2800,7 +2860,7 @@ async fn clean_restart_resumes_media_without_epoch_advance() {
 
     // Start the call and send IMMEDIATELY: ALLOWED on the FIRST try — no rekey, because the
     // resumed counter (>= 1) already rides past the used CTR 0 under the same base_key.
-    timeout(T, b.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b start 2")
         .expect("b start 2 ok");
@@ -2842,7 +2902,8 @@ async fn media_burst_does_not_block_the_loop() {
     let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
-    timeout(T, a.handle.start_call(ch.clone()))
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&a.handle, &ch, room))
         .await
         .expect("a start")
         .expect("a start ok");
@@ -3026,11 +3087,12 @@ async fn voice_tone_survives_the_full_stack() {
     let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
-    timeout(T, a.handle.start_call(ch.clone()))
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&a.handle, &ch, room))
         .await
         .expect("a start")
         .expect("a start ok");
-    timeout(T, b.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b start")
         .expect("b start ok");
@@ -3080,11 +3142,12 @@ async fn ending_a_call_stops_captured_audio() {
     let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
-    timeout(T, a.handle.start_call(ch.clone()))
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&a.handle, &ch, room))
         .await
         .expect("a start")
         .expect("a start ok");
-    timeout(T, b.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b start")
         .expect("b start ok");
@@ -3128,11 +3191,12 @@ async fn leaving_a_space_stops_captured_audio() {
     let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
-    timeout(T, a.handle.start_call(ch.clone()))
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&a.handle, &ch, room))
         .await
         .expect("a start")
         .expect("a start ok");
-    timeout(T, b.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b start")
         .expect("b start ok");
@@ -3207,11 +3271,12 @@ async fn no_media_backend_explicit_send_still_round_trips() {
     let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
-    timeout(T, a.handle.start_call(ch.clone()))
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&a.handle, &ch, room))
         .await
         .expect("a start")
         .expect("a start ok");
-    timeout(T, b.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b start")
         .expect("b start ok");
@@ -3295,11 +3360,12 @@ async fn call_stats_track_sent_and_received() {
     let ch = space();
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
-    timeout(T, a.handle.start_call(ch.clone()))
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&a.handle, &ch, room))
         .await
         .expect("a start")
         .expect("a start ok");
-    timeout(T, b.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b start")
         .expect("b start ok");
@@ -3334,7 +3400,7 @@ async fn call_stats_track_sent_and_received() {
 /// once B moves to room X the tone arrives.
 #[tokio::test]
 async fn a_call_in_another_channel_is_not_heard() {
-    use harmony_core_types::{CallEvent, ChannelId};
+    use harmony_core_types::CallEvent;
     init_tracing();
     let a_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
     let b_played: SharedFrames = Arc::new(Mutex::new(Vec::new()));
@@ -3342,10 +3408,11 @@ async fn a_call_in_another_channel_is_not_heard() {
     let b = spawn_peer_with_media("bob", listen_backend(Arc::clone(&b_played))).await;
     let mut b_events = b.handle.events().expect("b events");
     let ch = space();
-    let room = ChannelId([7; 32]);
 
     found_and_join(&a, &b, &mut b_events, &ch).await;
-    timeout(T, a.handle.start_call_in(ch.clone(), room))
+    let room = voice_channel(&a.handle, &ch).await;
+    let lobby = voice_channel(&a.handle, &ch).await;
+    timeout(T, a.handle.start_call(ch.clone(), room))
         .await
         .expect("a start")
         .expect("a start ok");
@@ -3353,15 +3420,15 @@ async fn a_call_in_another_channel_is_not_heard() {
     // (a member whose room is not known yet is let through).
     wait_for(&mut b_events, "B sees A join room X", |e| {
         matches!(e, EngineEvent::MessageReceived(m)
-            if m.content == Content::Call(CallEvent::JoinIn(room)))
+            if m.content == Content::Call(CallEvent::Join(room)))
     })
     .await;
-    timeout(T, b.handle.start_call(ch.clone()))
+    timeout(T, start_voice(&b.handle, &ch, lobby))
         .await
         .expect("b start")
         .expect("b start ok");
 
-    // A is transmitting, and B (in #general's call) decodes none of it.
+    // A is transmitting, and B (in the other voice channel's call) decodes none of it.
     wait_for_call_stats(&a.handle, &ch, |s| s.frames_sent > 25).await;
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     let b_stats = b
@@ -3384,7 +3451,7 @@ async fn a_call_in_another_channel_is_not_heard() {
     );
 
     // B moves to room X: the same tone now arrives.
-    timeout(T, b.handle.start_call_in(ch.clone(), room))
+    timeout(T, start_voice(&b.handle, &ch, room))
         .await
         .expect("b move")
         .expect("b move ok");
@@ -3569,8 +3636,9 @@ async fn three_party_voice_mixes_both_speakers() {
     }
 
     // All three enter the call: A and B fan their tones out to the roster (incl. C).
+    let room = voice_channel(&a.handle, &ch).await;
     for peer in [&a, &b, &c] {
-        timeout(T, peer.handle.start_call(ch.clone()))
+        timeout(T, start_voice(&peer.handle, &ch, room))
             .await
             .expect("start timeout")
             .expect("start ok");
@@ -3644,8 +3712,9 @@ async fn three_party_call_ui_speaking_and_local_volume() {
         .expect("c join ok");
     wait_for(&mut c_events, "C joined (call-ui)", |e| is_joined(e, &ch)).await;
 
+    let room = voice_channel(&a.handle, &ch).await;
     for peer in [&a, &b, &c] {
-        timeout(T, peer.handle.start_call(ch.clone()))
+        timeout(T, start_voice(&peer.handle, &ch, room))
             .await
             .expect("start timeout")
             .expect("start ok");
@@ -3928,8 +3997,9 @@ async fn echo_canceller_stops_the_far_end_hearing_itself() {
         .expect("set timeout")
         .expect("set ok");
     found_and_join(&a, &b, &mut b_events, &ch).await;
+    let room = voice_channel(&a.handle, &ch).await;
     for peer in [&a, &b] {
-        timeout(T, peer.handle.start_call(ch.clone()))
+        timeout(T, start_voice(&peer.handle, &ch, room))
             .await
             .expect("start timeout")
             .expect("start ok");

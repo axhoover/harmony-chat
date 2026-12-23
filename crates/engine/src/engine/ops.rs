@@ -4,6 +4,17 @@
 use super::*;
 
 impl<S: EngineStore> Engine<S> {
+    /// Whether `channel` is a listed VOICE channel of `space` (folded from the
+    /// space's channel ops; the only kind that holds a call).
+    pub fn is_voice_channel(
+        &self,
+        space: &SpaceId,
+        channel: &ChannelId,
+    ) -> Result<bool, EngineError> {
+        let ops = self.store.space_meta(space)?;
+        Ok(harmony_model::fold_channels(&ops).is_voice(channel))
+    }
+
     /// Send one logged op ([`Content`]) to `space`: validate it, tick Lamport,
     /// build its content-addressed [`Message`] stamped with `lifetime_ms` (`None` =
     /// keep forever), LOCAL-ECHO it into our own log, and broadcast it (or defer it
@@ -21,6 +32,9 @@ impl<S: EngineStore> Engine<S> {
     ///   `lifetime_ms` and inherits the target's REMAINING window, so revised text
     ///   never outlives the post. A delete also erases the target and our edits of
     ///   it from our own log at once (see [`Self::erase_deleted`]).
+    /// - a call JOIN must name a listed VOICE channel of the space
+    ///   ([`EngineError::NotAVoiceChannel`]); a leave may name any non-general
+    ///   channel, so a member can still leave a voice channel deleted under them.
     ///
     /// A post's attachments are recorded as locally held: the runner serves their
     /// bytes before calling this, so we never try to fetch our own file.
@@ -36,6 +50,11 @@ impl<S: EngineStore> Engine<S> {
         }
         content.validate()?;
         self.check_permitted(space, &content)?;
+        if let Content::Call(CallEvent::Join(channel)) = &content {
+            if !self.is_voice_channel(space, channel)? {
+                return Err(EngineError::NotAVoiceChannel(*channel));
+            }
+        }
         match &content {
             Content::Edit { target, .. } => {
                 let original = self.own_revisable(space, target, "edit", now_ms)?;
@@ -64,8 +83,14 @@ impl<S: EngineStore> Engine<S> {
                     Ok(step)
                 })
             }
-            Content::Moderate { target } => {
+            Content::Moderate { target, author } => {
                 let original = self.moderatable(space, target, now_ms)?;
+                if original.author != *author {
+                    return Err(EngineError::BadTarget {
+                        action: "remove",
+                        reason: "the message was written by someone else",
+                    });
+                }
                 let lifetime = remaining_lifetime(&original, now_ms);
                 self.batched(|engine| {
                     let mut step =
@@ -270,10 +295,11 @@ impl<S: EngineStore> Engine<S> {
             .store
             .targeting(space, target)?
             .iter()
-            .any(|m| match m.content {
+            .any(|m| match &m.content {
                 Content::Delete { .. } => m.author == message.author,
-                // Logged only if its author was permitted, so it always counts.
-                Content::Moderate { .. } => true,
+                // Logged only if its author was permitted to remove THIS
+                // author's posts, and it names whose post it removes.
+                Content::Moderate { author, .. } => *author == message.author,
                 _ => false,
             }))
     }

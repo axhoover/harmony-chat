@@ -76,8 +76,9 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// slot (DEFERRED.md #117); 10 `Content::Moderate` and `ChannelChange::Private` (roles and
 /// private channels, DEFERRED.md #118); 11 `CallEvent::{JoinIn, LeaveIn}` (a call line is
 /// indexed under the channel whose call it is about); 12 the `RELAY_COMMITS` durable
-/// commit buffer.
-pub const SCHEMA_VERSION: u64 = 12;
+/// commit buffer; 13 `CallEvent::{Join, Leave}(ChannelId)` (calls only in voice
+/// channels) and `SpaceContext::banned` in the stored MLS group context.
+pub const SCHEMA_VERSION: u64 = 13;
 /// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed
 /// [`RELAY_MARK_RECORD_LEN`]-byte record (see [`encode_relay_marks`]). The table

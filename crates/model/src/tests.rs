@@ -527,7 +527,7 @@ fn reactions_count_toggles_and_order_by_first_current_add() {
 fn reactions_on_missing_or_non_post_targets_or_invalid_fold_onto_nothing() {
     let list = vec![
         text(1, ALICE, 1, "hi"),
-        call(2, ALICE, 2, CallEvent::Join),
+        call(2, ALICE, 2, CallEvent::Join(ChannelId([40; 32]))),
         react(10, BOB, 3, 2, "👍", true), // a call op is not a post
         react(11, BOB, 4, 9, "👍", true), // no such post
         react(12, BOB, 5, 1, "", true),   // invalid (empty glyph)
@@ -675,13 +675,15 @@ fn emoji_named_in_finds_only_whole_tokens() {
 
 #[test]
 fn only_the_opening_join_and_closing_leave_earn_lines() {
+    let voice = ChannelId(id(40).0);
     let list = vec![
-        call(1, ALICE, 1, CallEvent::Join),
-        call(2, BOB, 2, CallEvent::Join),
-        call(3, ALICE, 3, CallEvent::Leave),
-        call(4, BOB, 4, CallEvent::Leave),
-        call(5, CAROL, 5, CallEvent::Leave), // nobody left to close
-        call(6, CAROL, 6, CallEvent::Join),
+        create_voice(40, ALICE, 1, "lounge"),
+        call(1, ALICE, 1, CallEvent::Join(voice)),
+        call(2, BOB, 2, CallEvent::Join(voice)),
+        call(3, ALICE, 3, CallEvent::Leave(voice)),
+        call(4, BOB, 4, CallEvent::Leave(voice)),
+        call(5, CAROL, 5, CallEvent::Leave(voice)), // nobody left to close
+        call(6, CAROL, 6, CallEvent::Join(voice)),
     ];
     let calls = fold_calls(&list);
     assert_eq!(
@@ -700,19 +702,21 @@ fn only_the_opening_join_and_closing_leave_earn_lines() {
     );
 }
 
-/// Every channel holds its own call: lines open and close per room, a member is in
-/// one room at a time, and a leave counts only for the room they are in.
+/// Every voice channel holds its own call: lines open and close per room, a member
+/// is in one room at a time, and a leave counts only for the room they are in.
 #[test]
-fn each_channel_has_its_own_call() {
-    let room = ChannelId(id(30).0);
+fn each_voice_channel_has_its_own_call() {
+    let (lounge, studio) = (ChannelId(id(40).0), ChannelId(id(41).0));
     let list = vec![
-        call(1, ALICE, 1, CallEvent::Join),
-        call(2, BOB, 2, CallEvent::JoinIn(room)), // opens the room's call
-        call(3, CAROL, 3, CallEvent::JoinIn(room)),
-        call(4, BOB, 4, CallEvent::Leave), // not in #general: ignored
-        call(5, CAROL, 5, CallEvent::Join), // moves to #general
-        call(6, BOB, 6, CallEvent::LeaveIn(room)), // closes the room's call
-        call(7, ALICE, 7, CallEvent::Leave),
+        create_voice(40, ALICE, 1, "lounge"),
+        create_voice(41, ALICE, 1, "studio"),
+        call(1, ALICE, 2, CallEvent::Join(lounge)),
+        call(2, BOB, 2, CallEvent::Join(studio)), // opens the studio's call
+        call(3, CAROL, 3, CallEvent::Join(studio)),
+        call(4, BOB, 4, CallEvent::Leave(lounge)), // not in the lounge: ignored
+        call(5, CAROL, 5, CallEvent::Join(lounge)), // moves to the lounge
+        call(6, BOB, 6, CallEvent::Leave(studio)), // closes the studio's call
+        call(7, ALICE, 7, CallEvent::Leave(lounge)),
     ];
     let calls = fold_calls(&list);
     assert_eq!(
@@ -721,13 +725,59 @@ fn each_channel_has_its_own_call() {
     );
     assert_eq!(calls.lines.get(&id(2)), Some(&CallLine::Started(who(BOB))));
     assert_eq!(calls.lines.get(&id(6)), Some(&CallLine::Ended));
-    assert_eq!(calls.lines.len(), 3, "#general's call is still open");
-    assert_eq!(calls.in_room(&ChannelId::GENERAL), vec![who(CAROL)]);
-    assert!(calls.in_room(&room).is_empty());
+    assert_eq!(calls.lines.len(), 3, "the lounge's call is still open");
+    assert_eq!(calls.in_room(&lounge), vec![who(CAROL)]);
+    assert!(calls.in_room(&studio).is_empty());
     assert_eq!(
         calls.participants.iter().cloned().collect::<Vec<_>>(),
         vec![who(CAROL)]
     );
+}
+
+/// Only voice channels hold calls: a join naming a TEXT channel, an unknown one or
+/// a deleted voice channel is ignored (it does not even move its author), in any
+/// arrival order, in the batch fold and the incremental model alike.
+#[test]
+fn calls_happen_only_in_voice_channels() {
+    let (text_ch, voice, gone, unknown) = (
+        ChannelId(id(40).0),
+        ChannelId(id(41).0),
+        ChannelId(id(42).0),
+        ChannelId([99; 32]),
+    );
+    let list = vec![
+        create(40, ALICE, 1, "chat"),
+        create_voice(41, ALICE, 1, "lounge"),
+        create_voice(42, ALICE, 1, "old"),
+        drop_channel(43, ALICE, 2, 42),
+        call(1, BOB, 3, CallEvent::Join(voice)),
+        call(2, BOB, 4, CallEvent::Join(text_ch)), // ignored: Bob stays in the lounge
+        call(3, CAROL, 4, CallEvent::Join(unknown)),
+        call(4, DAVE, 4, CallEvent::Join(gone)),
+    ];
+    let calls = fold_calls(&list);
+    assert_eq!(calls.in_room(&voice), vec![who(BOB)]);
+    assert_eq!(calls.rooms.len(), 1);
+    assert_eq!(calls.lines.len(), 1);
+    // Incrementally, the call in the voice channel counts only once the channel
+    // is known, and a join in it before its create is picked up when it lands.
+    let mut model = SpaceModel::default();
+    assert!(
+        model.apply(&list[4]).is_empty(),
+        "no such voice channel yet"
+    );
+    assert_eq!(
+        model.apply(&list[1]),
+        vec![Delta::ChannelsChanged, Delta::CallsChanged]
+    );
+    assert_eq!(model.calls.in_room(&voice), vec![who(BOB)]);
+    // Deleting the voice channel ends its call for every view.
+    let deleted = drop_channel(44, ALICE, 5, 41);
+    assert_eq!(
+        model.apply(&deleted),
+        vec![Delta::ChannelsChanged, Delta::CallsChanged]
+    );
+    assert!(model.calls.rooms.is_empty());
 }
 
 // === Departures (DEFERRED.md #35) ===
@@ -737,7 +787,12 @@ fn every_leave_is_a_line_naming_its_author() {
     let list = vec![
         text(1, ALICE, 1, "hi"),
         op(2, BOB, 2, Content::Leave),
-        op(3, CAROL, 3, Content::Call(CallEvent::Join)),
+        op(
+            3,
+            CAROL,
+            3,
+            Content::Call(CallEvent::Join(ChannelId([40; 32]))),
+        ),
         op(4, CAROL, 4, Content::Leave),
     ];
     let departures = fold_departures(&list);
@@ -780,7 +835,7 @@ fn unread_counts_only_others_posts_above_the_watermark() {
         mention(5, BOB, 6, vec![me.clone()]),
         mention(6, BOB, 7, vec![who(CAROL)]),
         react(7, BOB, 8, 2, "👍", true),
-        call(8, BOB, 9, CallEvent::Join),
+        call(8, BOB, 9, CallEvent::Join(ChannelId([40; 32]))),
         op(9, BOB, 10, Content::Post(Post::default())), // invalid: empty
     ];
     assert_eq!(unread_after(&list, 2, &me), 4);
@@ -844,14 +899,16 @@ fn mixed_log() -> Vec<Message> {
         emoji(18, ALICE, 9, "parrot", image(1), false),
         emoji(19, BOB, 10, "parrot", image(2), true),
         emoji(20, CAROL, 10, "Bad", image(3), true),
-        call(21, ALICE, 2, CallEvent::Join),
-        call(22, BOB, 3, CallEvent::Join),
-        call(23, ALICE, 4, CallEvent::Leave),
-        call(24, BOB, 5, CallEvent::Leave),
-        call(25, CAROL, 6, CallEvent::Join),
-        call(84, ALICE, 7, CallEvent::JoinIn(ChannelId([30; 32]))),
-        call(85, BOB, 8, CallEvent::JoinIn(ChannelId([30; 32]))),
-        call(86, ALICE, 9, CallEvent::LeaveIn(ChannelId([30; 32]))),
+        // Calls in the "lounge" voice channel (op 87) and, ignored, in the
+        // "design" text channel (op 30).
+        call(21, ALICE, 2, CallEvent::Join(ChannelId([87; 32]))),
+        call(22, BOB, 3, CallEvent::Join(ChannelId([87; 32]))),
+        call(23, ALICE, 4, CallEvent::Leave(ChannelId([87; 32]))),
+        call(24, BOB, 5, CallEvent::Leave(ChannelId([87; 32]))),
+        call(25, CAROL, 6, CallEvent::Join(ChannelId([87; 32]))),
+        call(84, ALICE, 7, CallEvent::Join(ChannelId([30; 32]))),
+        call(85, BOB, 8, CallEvent::Join(ChannelId([30; 32]))),
+        call(86, ALICE, 9, CallEvent::Leave(ChannelId([30; 32]))),
         file(26, BOB, 11),
         create(30, ALICE, 3, "design"),
         rename(31, BOB, 8, 30, "bob-renames"),
@@ -934,8 +991,26 @@ fn mixed_log() -> Vec<Message> {
         decline(73, BOB, 4, EVE),
         decline(74, CAROL, 2, FRANK),
         request(75, ALICE, 6, FRANK, "frank"),
-        op(76, BOB, 12, Content::Moderate { target: id(77) }),
+        op(
+            76,
+            BOB,
+            12,
+            Content::Moderate {
+                target: id(77),
+                author: who(CAROL),
+            },
+        ),
         text(77, CAROL, 15, "removed by a moderator"),
+        // A removal naming the wrong author removes nothing.
+        op(
+            89,
+            BOB,
+            13,
+            Content::Moderate {
+                target: id(1),
+                author: who(BOB),
+            },
+        ),
     ]
 }
 
@@ -987,7 +1062,7 @@ fn every_fold_is_independent_of_arrival_order() {
     );
     assert!(
         !reference.revisions.is_deleted(&id(1)),
-        "carol cannot delete alice's"
+        "carol cannot delete alice's, nor a removal naming bob as its author"
     );
     assert!(
         reference.revisions.is_deleted(&id(77)),
@@ -998,12 +1073,13 @@ fn every_fold_is_independent_of_arrival_order() {
         reference.emoji.get("parrot").map(|e| e.owner.clone()),
         Some(who(BOB))
     );
-    // #general: started, ended, started again; channel 30's room: started.
-    assert_eq!(reference.calls.lines.len(), 4);
+    // The lounge: started, ended, started again; the text channel 30 holds no call.
+    assert_eq!(reference.calls.lines.len(), 3);
     assert_eq!(
-        reference.calls.in_room(&ChannelId([30; 32])),
-        vec![who(BOB)]
+        reference.calls.in_room(&ChannelId([87; 32])),
+        vec![who(CAROL)]
     );
+    assert!(reference.calls.in_room(&ChannelId([30; 32])).is_empty());
     assert_eq!(
         names(&reference.channels),
         // "x" (renamed before-its-create) was filed under "Work", after the
@@ -1201,7 +1277,11 @@ fn deltas_name_what_changed() {
         vec![Delta::EmojiSetChanged]
     );
     assert_eq!(
-        model.apply(&call(7, ALICE, 8, CallEvent::Join)),
+        model.apply(&create_voice(70, ALICE, 7, "lounge")),
+        vec![Delta::ChannelsChanged]
+    );
+    assert_eq!(
+        model.apply(&call(7, ALICE, 8, CallEvent::Join(ChannelId([70; 32])))),
         vec![Delta::CallsChanged]
     );
     assert_eq!(
@@ -1218,16 +1298,25 @@ fn deltas_name_what_changed() {
         model.apply(&text(10, BOB, 11, "spam")),
         vec![Delta::PostInserted(id(10))]
     );
-    assert_eq!(
-        model.apply(&op(11, ALICE, 12, Content::Moderate { target: id(10) })),
-        vec![Delta::PostChanged(id(10))]
-    );
+    let removal = |author: u8| {
+        op(
+            11,
+            ALICE,
+            12,
+            Content::Moderate {
+                target: id(10),
+                author: who(author),
+            },
+        )
+    };
+    // One naming the wrong author counts for nothing, in either fold.
+    let mut wrong = model.clone();
+    assert!(wrong.apply(&removal(CAROL)).is_empty());
+    assert!(!wrong.revisions.is_deleted(&id(10)));
+    assert!(!fold_revisions(&[removal(CAROL), text(10, BOB, 11, "spam")]).is_deleted(&id(10)));
+    assert_eq!(model.apply(&removal(BOB)), vec![Delta::PostChanged(id(10))]);
     assert!(model.revisions.is_deleted(&id(10)));
-    assert!(fold_revisions(&[
-        op(11, ALICE, 12, Content::Moderate { target: id(10) }),
-        text(10, BOB, 11, "spam"),
-    ])
-    .is_deleted(&id(10)));
+    assert!(fold_revisions(&[removal(BOB), text(10, BOB, 11, "spam")]).is_deleted(&id(10)));
     // Erasing the post removes it and everything that hung off it.
     assert_eq!(model.erase(&id(1)), vec![Delta::PostRemoved(id(1))]);
     assert!(model.reactions.is_empty() && !model.revisions.is_deleted(&id(1)));

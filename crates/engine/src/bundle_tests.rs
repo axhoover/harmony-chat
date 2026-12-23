@@ -84,8 +84,26 @@ fn an_honest_bundle_leaves_call_ops_out() {
     a.engine
         .send_op(&space, Content::Post(Post::text("hello")), None, 500)
         .expect("post");
+    let voice = a
+        .engine
+        .send_op(
+            &space,
+            Content::Channel(harmony_core_types::ChannelChange::CreateVoice {
+                name: "lounge".into(),
+            }),
+            None,
+            550,
+        )
+        .expect("voice channel")
+        .events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::MessageReceived(m) => Some(ChannelId::created_by(&m.id)),
+            _ => None,
+        })
+        .expect("echo");
     a.engine
-        .send_op(&space, Content::Call(CallEvent::Join), None, 600)
+        .send_op(&space, Content::Call(CallEvent::Join(voice)), None, 600)
         .expect("join the call");
     assert!(has_call(&a, &space));
     let bundle = admit(&mut a, &mut b, &space, 1_000);
@@ -127,7 +145,7 @@ fn a_forged_call_op_in_a_bundle_is_never_stored_or_surfaced() {
         .seal_forged_bundle(
             &space,
             &[
-                op(Content::Call(CallEvent::JoinIn(forged_room)), u64::MAX - 1),
+                op(Content::Call(CallEvent::Join(forged_room)), u64::MAX - 1),
                 op(Content::Post(Post::text("invented")), 3),
             ],
         )

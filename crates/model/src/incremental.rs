@@ -90,8 +90,9 @@ struct EditOp {
 #[derive(Clone, Debug, Default)]
 struct TargetOps {
     edits: BTreeMap<OrderKey, EditOp>,
-    /// `None` marks a moderator's removal, which counts whoever wrote the post.
-    deletes: BTreeMap<OrderKey, Option<IdentityId>>,
+    /// Each delete or moderator's removal names whose post it removes; it counts
+    /// only if that is the post's author.
+    deletes: BTreeMap<OrderKey, IdentityId>,
     reactions: BTreeMap<OrderKey, (EmojiRef, IdentityId, ReactionOp)>,
     pins: BTreeMap<OrderKey, (IdentityId, PinOp)>,
     votes: BTreeMap<OrderKey, (IdentityId, Vec<u8>)>,
@@ -249,15 +250,15 @@ impl SpaceModel {
                     .entry(target.clone())
                     .or_default()
                     .deletes
-                    .insert(key, Some(op.author.clone()));
+                    .insert(key, op.author.clone());
                 Slot::Delete(target.clone())
             }
-            Content::Moderate { target } => {
+            Content::Moderate { target, author } => {
                 self.targets
                     .entry(target.clone())
                     .or_default()
                     .deletes
-                    .insert(key, None);
+                    .insert(key, author.clone());
                 Slot::Delete(target.clone())
             }
             Content::Reaction(reaction) => {
@@ -425,7 +426,15 @@ impl SpaceModel {
                     Vec::new()
                 } else {
                     self.channels = next;
-                    vec![Delta::ChannelsChanged]
+                    let mut deltas = vec![Delta::ChannelsChanged];
+                    // Only voice channels hold calls: a channel created, deleted
+                    // or arriving late can change who is in which call.
+                    let calls = self.fold_calls();
+                    if calls != self.calls {
+                        self.calls = calls;
+                        deltas.push(Delta::CallsChanged);
+                    }
+                    deltas
                 }
             }
             Slot::Leave => vec![Delta::DeparturesChanged],
@@ -545,10 +554,7 @@ impl SpaceModel {
     fn recompute_target(&mut self, target: &MessageId) -> bool {
         let (edit, deleted, groups) = match (self.posts.get(target), self.targets.get(target)) {
             (Some(post), Some(ops)) => {
-                let deleted = ops
-                    .deletes
-                    .values()
-                    .any(|author| author.as_ref().is_none_or(|a| *a == post.author));
+                let deleted = ops.deletes.values().any(|author| *author == post.author);
                 let edit = if deleted || !post.editable {
                     None
                 } else {
@@ -607,6 +613,7 @@ impl SpaceModel {
 
     fn fold_calls(&self) -> CallFold {
         fold_call_events(
+            &self.channels,
             self.call_ops
                 .values()
                 .map(|(id, author, event)| (id, author, *event)),

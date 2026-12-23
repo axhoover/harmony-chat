@@ -278,7 +278,8 @@ fn a_moderator_removes_someone_elses_message_for_everyone() {
         carol.engine.send_op(
             &ch,
             Content::Moderate {
-                target: bobs_id.clone()
+                target: bobs_id.clone(),
+                author: bob.id.clone(),
             },
             None,
             100_040
@@ -286,9 +287,29 @@ fn a_moderator_removes_someone_elses_message_for_everyone() {
         Err(EngineError::NotPermitted { .. })
     ));
     assert!(matches!(
-        bob.engine
-            .send_op(&ch, Content::Moderate { target: bobs_id }, None, 100_041),
-        Err(EngineError::NotRevisable { .. })
+        bob.engine.send_op(
+            &ch,
+            Content::Moderate {
+                target: bobs_id,
+                author: bob.id.clone(),
+            },
+            None,
+            100_041
+        ),
+        Err(EngineError::NotPermitted { .. })
+    ));
+    // Naming the wrong author is refused too.
+    assert!(matches!(
+        bob.engine.send_op(
+            &ch,
+            Content::Moderate {
+                target: target.clone(),
+                author: alice.id.clone(),
+            },
+            None,
+            100_042
+        ),
+        Err(EngineError::NotPermitted { .. }) | Err(EngineError::BadTarget { .. })
     ));
 
     // Bob removes Carol's post: gone from his log at once...
@@ -298,6 +319,7 @@ fn a_moderator_removes_someone_elses_message_for_everyone() {
             &ch,
             Content::Moderate {
                 target: target.clone(),
+                author: carol.id.clone(),
             },
             None,
             100_050,
@@ -334,6 +356,7 @@ fn a_removal_that_arrives_first_keeps_the_message_out() {
             &ch,
             Content::Moderate {
                 target: target.clone(),
+                author: carol.id.clone(),
             },
             None,
             100_020,
@@ -347,6 +370,38 @@ fn a_removal_that_arrives_first_keeps_the_message_out() {
         .iter()
         .any(|e| matches!(e, EngineEvent::MessageReceived(_))));
     assert!(!ids(&alice).contains(&target));
+}
+
+/// A moderator removes only posts of members they OUTRANK: never the owner's or a
+/// higher (or equal) role's. A modified client that sends such a removal anyway
+/// is dropped by every peer, and the post stays.
+#[test]
+fn a_moderator_cannot_remove_a_higher_ranked_members_post() {
+    let ch = space();
+    let (mut alice, mut bob, mut carol) = alice_bob_carol();
+    let owners = alice
+        .engine
+        .send_op(&ch, post("from the owner"), None, 100_000)
+        .unwrap();
+    let target = sent_id(&owners);
+    deliver(&owners, &mut bob, &alice.id, 100_010);
+    deliver(&owners, &mut carol, &alice.id, 100_010);
+    let removal = Content::Moderate {
+        target: target.clone(),
+        author: alice.id.clone(),
+    };
+    assert!(matches!(
+        bob.engine.send_op(&ch, removal.clone(), None, 100_020),
+        Err(EngineError::NotPermitted { .. })
+    ));
+    // Bob's client is modified to think he may.
+    bob.engine
+        .override_role_table_for_test(&ch, RoleTable::default());
+    let forged = bob.engine.send_op(&ch, removal, None, 100_030).unwrap();
+    deliver(&forged, &mut alice, &bob.id, 100_040);
+    deliver(&forged, &mut carol, &bob.id, 100_040);
+    assert!(ids(&alice).contains(&target));
+    assert!(ids(&carol).contains(&target));
 }
 
 #[test]
@@ -370,6 +425,7 @@ fn a_removal_by_someone_without_the_permission_is_dropped() {
             &ch,
             Content::Moderate {
                 target: target.clone(),
+                author: bob.id.clone(),
             },
             None,
             100_020,
@@ -563,6 +619,111 @@ fn a_private_channel_admits_only_whom_its_own_context_approved() {
         .history(&secret)
         .map(|h| h.is_empty())
         .unwrap_or(true));
+}
+
+/// Banning: the moderator without Ban members is refused; the owner bans Carol in
+/// ONE commit that removes her devices and lists her as banned for everyone; no
+/// member may then admit her, by invite or otherwise; unbanning lets an invite
+/// admit her again.
+#[test]
+fn a_ban_removes_the_member_and_keeps_them_out_until_lifted() {
+    use harmony_core_types::{Admission, InviteEntry, InviteKey, InviteRefusal};
+    let (mut alice, mut bob, mut carol) = alice_bob_carol();
+    let ch = space();
+    assert!(matches!(
+        bob.engine.ban_member(&ch, &carol.id, 60_000),
+        Err(EngineError::NotPermitted { .. })
+    ));
+    assert!(matches!(
+        alice.engine.ban_member(&ch, &alice.id, 60_000),
+        Err(EngineError::NotPermitted { .. })
+    ));
+    let ban = alice.engine.ban_member(&ch, &carol.id, 61_000).unwrap();
+    deliver(&ban, &mut bob, &alice.id, 61_000);
+    deliver(&ban, &mut carol, &alice.id, 61_000);
+    bob.engine.tick(62_100).unwrap();
+    alice.engine.tick(66_000).unwrap();
+    let mut left = vec![alice.id.clone(), bob.id.clone()];
+    left.sort();
+    assert_eq!(alice.engine.members(&ch), left);
+    assert_eq!(bob.engine.members(&ch), left);
+    assert_eq!(alice.engine.epoch(&ch), bob.engine.epoch(&ch));
+    for dev in [&alice, &bob] {
+        let context = dev.engine.space_context(&ch).unwrap();
+        let entry = context.ban(&carol.id).expect("carol is banned");
+        assert_eq!((entry.by.clone(), entry.at_ms), (alice.id.clone(), 61_000));
+    }
+
+    // An open invite admits anyone else, but never Carol, and nobody may approve
+    // her.
+    let key = InviteKey([0x42; 32]);
+    let creator = alice.id.clone();
+    edit(
+        &mut alice,
+        &mut [&mut bob],
+        ContextEdit::CreateInvite(InviteEntry {
+            key,
+            creator,
+            created_ms: 70_000,
+            expires_ms: None,
+            max_uses: None,
+            uses: 0,
+            approval: false,
+            label: String::new(),
+        }),
+        70_000,
+    );
+    let context = bob.engine.space_context(&ch).unwrap();
+    assert_eq!(
+        context.admission(&carol.id, Some(&key), 80_000),
+        Admission::Refused(InviteRefusal::Banned)
+    );
+    // Carol's device drops the space it was removed from, then asks to rejoin.
+    carol.engine.leave_space(&ch).unwrap();
+    let carol_kp = carol
+        .engine
+        .publish_key_package(&ch)
+        .unwrap()
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .expect("a key package");
+    let check = alice
+        .engine
+        .admission(&ch, &carol_kp, None, 80_000)
+        .unwrap();
+    assert_eq!(check.admission, Admission::Refused(InviteRefusal::Banned));
+    // Even the owner's engine refuses to make the add.
+    assert!(alice.engine.add_member(&ch, &carol_kp, 80_000).is_err());
+    assert!(matches!(
+        alice
+            .engine
+            .edit_space_context(&ch, &ContextEdit::Approve(carol.id.clone()), 80_000),
+        Err(EngineError::InvalidSpaceContext(_))
+    ));
+
+    // Bob cannot lift it; the owner can, and then the invite admits Carol again.
+    assert!(matches!(
+        bob.engine.unban_member(&ch, &carol.id, 90_000),
+        Err(EngineError::InvalidSpaceContext(_))
+    ));
+    edit(
+        &mut alice,
+        &mut [&mut bob],
+        ContextEdit::Unban(carol.id.clone()),
+        90_000,
+    );
+    assert!(!bob.engine.space_context(&ch).unwrap().is_banned(&carol.id));
+    assert_eq!(
+        bob.engine
+            .space_context(&ch)
+            .unwrap()
+            .admission(&carol.id, Some(&key), 100_000),
+        Admission::Admit { invite: Some(key) }
+    );
 }
 
 mod guard {
@@ -929,5 +1090,137 @@ mod guard {
             commit(&old, &old, BOUNCER, &[], &[NOBODY, HELPER]),
             Err(ContextRefusal::Removal)
         );
+    }
+
+    // ---- bans: in the context, refused on every add, removable by anyone ----
+
+    use harmony_core_types::BanEntry;
+
+    const BANNER: u8 = 5;
+
+    /// `base()` plus a "banner" role (ban members) BELOW the helper, held by 5.
+    fn with_banner() -> SpaceContext {
+        let mut old = base();
+        let mut table = harmony_engine::decode_roles(&old.roles).unwrap();
+        for edit in [
+            RolesEdit::CreateRole {
+                name: "banner".into(),
+                color: None,
+                permissions: Permissions::BAN_MEMBERS,
+            },
+            RolesEdit::Grant {
+                account: who(BANNER),
+                role: RoleId(1),
+            },
+        ] {
+            table = table.apply(&edit).unwrap();
+        }
+        old.roles = encode_roles(&table).unwrap();
+        old
+    }
+
+    fn banned(old: &SpaceContext, target: u8, by: u8) -> SpaceContext {
+        let mut new = old.clone();
+        new.banned.push(BanEntry {
+            account: who(target),
+            by: who(by),
+            at_ms: 1,
+        });
+        new
+    }
+
+    #[test]
+    fn a_ban_needs_ban_members_a_higher_rank_and_the_banners_own_name() {
+        let old = with_banner();
+        // Below the banner's rank, in their own name, with the removal: allowed.
+        assert_eq!(
+            commit(&old, &banned(&old, NOBODY, BANNER), BANNER, &[], &[NOBODY]),
+            Ok(())
+        );
+        // A ban alone (the account has no leaf) is a context change like any other.
+        assert_eq!(check(&old, &banned(&old, 60, BANNER), BANNER), Ok(()));
+        // Not in someone else's name.
+        assert_eq!(
+            check(&old, &banned(&old, NOBODY, OWNER), BANNER),
+            Err(ContextRefusal::Ban)
+        );
+        // Without the permission (the helper lacks it), or at or above one's rank.
+        assert_eq!(
+            check(&old, &banned(&old, NOBODY, HELPER), HELPER),
+            Err(ContextRefusal::Ban)
+        );
+        for target in [HELPER, BANNER, OWNER] {
+            assert_eq!(
+                check(&old, &banned(&old, target, BANNER), BANNER),
+                Err(ContextRefusal::Ban),
+                "banner may not ban {target}"
+            );
+        }
+        // The owner bans anyone else.
+        assert_eq!(check(&old, &banned(&old, HELPER, OWNER), OWNER), Ok(()));
+        // A ban never changes in place (no rewriting who banned or when).
+        let before = banned(&old, NOBODY, BANNER);
+        let mut rewritten = before.clone();
+        rewritten.banned[0].at_ms = 99;
+        assert_eq!(check(&before, &rewritten, OWNER), Err(ContextRefusal::Ban));
+    }
+
+    #[test]
+    fn lifting_a_ban_needs_ban_members() {
+        let old = banned(&with_banner(), 60, OWNER);
+        let lifted = with_banner();
+        assert_eq!(check(&old, &lifted, NOBODY), Err(ContextRefusal::Unban));
+        assert_eq!(check(&old, &lifted, HELPER), Err(ContextRefusal::Unban));
+        assert_eq!(check(&old, &lifted, BANNER), Ok(()));
+        assert_eq!(check(&old, &lifted, OWNER), Ok(()));
+    }
+
+    #[test]
+    fn no_commit_adds_a_banned_account_by_any_path() {
+        let mut old = banned(&with_banner(), 60, OWNER);
+        old.invites.push(invite(9, OWNER));
+        // Not through an invite use ...
+        let mut used = old.clone();
+        used.invites[0].uses = 1;
+        assert_eq!(
+            commit(&old, &used, NOBODY, &[newcomer(60)], &[]),
+            Err(ContextRefusal::BannedAdd)
+        );
+        // ... nor by an admitter or the owner, nor as a "new device" of a seated
+        // account. The ban in the OLD context still counts, so lifting it and
+        // re-adding the account take two commits.
+        assert_eq!(
+            commit(&old, &old, OWNER, &[newcomer(60)], &[]),
+            Err(ContextRefusal::BannedAdd)
+        );
+        let device = AddedLeaf {
+            account: who(60),
+            already_member: true,
+        };
+        assert_eq!(
+            commit(&old, &old, OWNER, &[device], &[]),
+            Err(ContextRefusal::BannedAdd)
+        );
+        let lifted = with_banner();
+        assert_eq!(
+            commit(&old, &lifted, OWNER, &[newcomer(60)], &[]),
+            Err(ContextRefusal::BannedAdd)
+        );
+        // A ban and an add of the same account in one commit: refused too.
+        let fresh = with_banner();
+        assert_eq!(
+            commit(
+                &fresh,
+                &banned(&fresh, 61, OWNER),
+                OWNER,
+                &[newcomer(61)],
+                &[]
+            ),
+            Err(ContextRefusal::BannedAdd)
+        );
+        // Anyone may remove a leftover leaf of a banned account.
+        assert_eq!(commit(&old, &old, NOBODY, &[], &[60]), Ok(()));
+        // A ban stops nobody else.
+        assert_eq!(commit(&old, &old, OWNER, &[newcomer(62)], &[]), Ok(()));
     }
 }

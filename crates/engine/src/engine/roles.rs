@@ -41,8 +41,17 @@ impl<S: EngineStore> Engine<S> {
         if self.deleted.contains_key(space) {
             return false;
         }
+        let table = self.role_table(space);
+        // A moderator's removal also needs a higher rank than the post's author.
+        if let Content::Moderate {
+            author: target_author,
+            ..
+        } = content
+        {
+            return table.may_moderate(author, target_author);
+        }
         let needed = permission_for(content);
-        needed.is_empty() || self.role_table(space).allows(author, needed)
+        needed.is_empty() || table.allows(author, needed)
     }
 
     /// [`Self::permitted`] for our own send, as a typed error.

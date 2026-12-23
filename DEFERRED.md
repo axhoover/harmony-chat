@@ -1186,9 +1186,22 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      permissions and colours, and an `everyone` set, all in the space context's `roles` slot;
      every member's engine checks each context change and each logged op against it. Not built
      or knowingly loose:
-     - **Ban.** Kick is built (`Engine::remove_member`, Remove members permission, checked
-       by every member on the commit), but a kicked account can come back with any valid
-       invite. A ban needs a list in the context that admission and `authorize_commit` refuse.
+     - **Bans are built (protocol 23)**: `SpaceContext::banned`, checked by every member on
+       every add (`authorize_commit`) and by admission; the banning commit removes the
+       account's devices. Loose ends: a ban is per ACCOUNT, so someone banned can come back
+       with a NEW account and a valid invite (revoke the invite they used, or turn approval
+       on); a ban does not reach the space's private channels (each is its own space, ban
+       there too); the list is capped at `MAX_BANS` = 256 (it rides every commit and
+       Welcome); bans carry no reason and nothing shows who banned whom beyond the
+       Members list; a banned account's role assignments stay in the table (harmless, it
+       cannot act); an honest admitter's `already_member` treats an account whose every
+       leaf is DEPARTING as a member, so `authorize_commit` lets a member add a new device of
+       an account that left without an invite (honest admission refuses it; the guard has
+       no knowledge of departures). A ban checks the OLD context's role table, so a member
+       who is promoted and bans in one commit is refused (two commits).
+     - **Moderator removal needs a higher rank** (protocol 23): `Content::Moderate` names the
+       target's author and needs `RoleTable::may_moderate`. A moderator still sees no audit
+       trail of removals (below).
      - **A departed or revoked device of ANOTHER account is removed only by someone who may
        kick it** (the owner, or a higher-ranked member with Remove members), because every
        member must be able to check a removal without local knowledge. While no such member
@@ -1224,11 +1237,12 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        members can see that a private channel exists and who was invited to it (not its name
        or content); there is no unlink op; and membership is managed in the private channel's
        own space (approve to add, kick to remove).
-     - **Voice channels are an app rule, not a protocol rule.** The app offers a call only
-       in a voice channel (`ChannelChange::CreateVoice`), but the engine accepts a call op
-       for any channel id, including `#general` (`CallEvent::Join`, which the runner's
-       `start_call(space)` and most call tests still use). Enforcing the kind on send and in
-       the call fold, and dropping the `#general` room, is a mechanical follow-up. A voice
+     - **Voice channels are enforced (protocol 23)** on send (`Engine::is_voice_channel`) and
+       in the call fold (a join outside a listed voice channel is ignored by every view); the
+       `#general` room is gone. The inbound path still STORES such an op (dropping it would
+       depend on whether the channel's create arrived first), and the runner's room filter
+       (`note_call_op`) still believes it, so a modified client that "joins" a text channel
+       only gets its own frames dropped by members of real rooms. A voice
        channel has no user limit, no "who may join" permission of its own (Join calls is
        space-wide) and no separate bitrate; a space created before this change (or by
        another client) has no voice channel until someone with Manage channels creates one.
@@ -1239,8 +1253,9 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        peer who drops out of a call without a `Leave` op stays listed until they go offline.
        Rooms are per ACCOUNT: two devices of one account cannot be in two rooms of a space
        (the older device hangs up); per-device rooms would need the device in the call op.
-       A `JoinIn` for a channel that does not exist or was deleted is accepted, like a post
-       in one (stored, never shown; the app only offers listed channels). Call ops never ride
+       A `Join` for a channel that does not exist or was deleted is stored like a post in
+       one, but never counted by the fold (deleting a voice channel ends its call for every
+       view). Call ops never ride
        a newcomer's history bundle, so a newcomer sees a running call only once its members
        announce their room again (they do, on the roster change) and sees no call lines from
        before it joined.
