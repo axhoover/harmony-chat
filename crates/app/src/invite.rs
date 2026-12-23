@@ -26,7 +26,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use harmony_core_types::SpaceId;
+use harmony_core_types::{DepotAccess, SpaceId};
 use harmony_transport::PeerAddr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -48,10 +48,16 @@ pub struct Invite {
     /// Transport addresses of members who can admit the joiner, inviter first.
     /// Never empty in a link this app creates; [`decode`] refuses an empty list.
     pub contacts: Vec<PeerAddr>,
+    /// The space's relay folder (its share link), when the inviter left the
+    /// "join while everyone is offline" switch on (docs/relay.md §8): the join
+    /// request then also waits there, so a member who comes online later admits
+    /// the joiner even if the two are never online together. Anyone holding the
+    /// link can reach that folder (never read it): see the docs' threat model.
+    pub relay: Option<DepotAccess>,
 }
 
-/// The invite-link format version (2 = invites v2: a secret and a name hint).
-pub const INVITE_VERSION: u8 = 2;
+/// The invite-link format version (3 = invites v2 plus the optional relay link).
+pub const INVITE_VERSION: u8 = 3;
 
 /// Why an invite link could not be decoded.
 #[derive(Debug, Error)]
@@ -114,6 +120,11 @@ pub fn decode(s: &str) -> Result<Invite, InviteError> {
     if invite.contacts.is_empty() {
         return Err(InviteError::NoContacts);
     }
+    // A relay link that fails the same checks as a space's relay (https, never a
+    // Nextcloud account URL) is dropped: the join still goes peer to peer.
+    if invite.relay.as_ref().is_some_and(|r| r.validate().is_err()) {
+        invite.relay = None;
+    }
     Ok(invite)
 }
 
@@ -137,7 +148,38 @@ mod tests {
             secret: [6; 32],
             name: "Rust Club".into(),
             contacts: vec![contact(7), contact(8), contact(9)],
+            relay: None,
         }
+    }
+
+    fn relay(url: &str) -> DepotAccess {
+        DepotAccess {
+            url: url.into(),
+            username: "anonymous".into(),
+            password: "share-pass".into(),
+        }
+    }
+
+    #[test]
+    fn the_relay_link_rides_along_and_a_bad_one_is_dropped() {
+        let good = Invite {
+            relay: Some(relay(
+                "https://cloud.example.com/public.php/dav/files/AbC123",
+            )),
+            contacts: (1..=4).map(contact).collect(),
+            ..sample()
+        };
+        let link = encode(&good).expect("encode");
+        assert!(link.len() < 1_200, "{} chars", link.len());
+        assert_eq!(decode(&link).expect("decode"), good);
+        // An account URL (the owner's whole Nextcloud) is never used.
+        let account = Invite {
+            relay: Some(relay("https://cloud.example.com/remote.php/dav/files/alex")),
+            ..sample()
+        };
+        let got = decode(&encode(&account).expect("encode")).expect("decode");
+        assert_eq!(got.relay, None);
+        assert_eq!(got.contacts, sample().contacts);
     }
 
     #[test]

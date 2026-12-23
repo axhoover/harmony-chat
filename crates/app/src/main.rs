@@ -6360,6 +6360,8 @@ fn AddSpaceModal() -> Element {
                 invite: Some(inv.secret),
                 name: my_name,
                 note: note.peek().trim().to_string(),
+                // The relay link, if the inviter included it (docs/relay.md §8).
+                relay: inv.relay.clone(),
             };
             busy.set(true);
             let mut ui = ui;

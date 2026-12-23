@@ -154,6 +154,9 @@ pub(crate) fn InviteModal() -> Element {
     let mut expiry = use_signal(|| DEFAULT_EXPIRY);
     let mut uses = use_signal(|| 0usize);
     let mut approval = use_signal(|| false);
+    // On by default (Alex, 2026-12-23): the link carries the space's relay link
+    // so a newcomer can join while nobody is online (docs/relay.md §8).
+    let mut via_relay = use_signal(|| true);
     let mut label = use_signal(String::new);
     let mut error = use_signal(String::new);
     let mut busy = use_signal(|| false);
@@ -164,6 +167,8 @@ pub(crate) fn InviteModal() -> Element {
     let name = space_label(ui, &space);
     let context = ui.contexts.read().get(&space).cloned();
     let now = crate::screen::now_ms();
+    let depot = context.as_ref().and_then(|c| c.depot.clone());
+    let has_relay = depot.is_some();
 
     let create_space = space.clone();
     let create = move |_| {
@@ -180,6 +185,10 @@ pub(crate) fn InviteModal() -> Element {
             label: label.peek().trim().to_string(),
         };
         let space = create_space.clone();
+        let relay = depot
+            .as_ref()
+            .filter(|_| *via_relay.peek())
+            .map(|d| d.access());
         busy.set(true);
         error.set(String::new());
         spawn(async move {
@@ -201,6 +210,7 @@ pub(crate) fn InviteModal() -> Element {
                     secret,
                     name: space_label(ui, &space),
                     contacts,
+                    relay,
                 })
                 .map_err(|e| e.to_string())
             }
@@ -252,7 +262,7 @@ pub(crate) fn InviteModal() -> Element {
                         let copy_link = link.clone();
                         rsx! {
                             p { class: "settings-hint",
-                                "Share this link or let them scan the code. It lists you and a few other members; the join completes as soon as one of you is online."
+                                "Share this link or let them scan the code. It lists you and a few other members; the join completes as soon as one of you is online, or through the space's relay if the link includes it."
                             }
                             div { class: "connstr",
                                 input { r#type: "text", readonly: true, value: "{link}" }
@@ -309,6 +319,19 @@ pub(crate) fn InviteModal() -> Element {
                                 onchange: move |e| approval.set(e.checked()),
                             }
                             span { "A member must approve each person who uses it" }
+                        }
+                        if has_relay {
+                            label { class: "field field-check",
+                                input {
+                                    r#type: "checkbox",
+                                    checked: via_relay(),
+                                    onchange: move |e| via_relay.set(e.checked()),
+                                }
+                                span { "Let them join while everyone is offline, through the space's relay" }
+                            }
+                            p { class: "settings-hint",
+                                "The link then includes the relay folder's share link. Anyone who gets the link can reach that folder (never read it), so turn this off for a link you post publicly."
+                            }
                         }
                         label { class: "field",
                             span { "Note for members (optional)" }

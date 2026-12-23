@@ -702,8 +702,7 @@ async fn an_approval_invite_through_the_relay_with_two_members_scanning() {
             }
         })
     };
-    let (ch, a, mut a_events, b, b_events) =
-        space_with_relay(&relay, DepotMode::DepotOnly).await;
+    let (ch, a, mut a_events, b, b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
     let seed = a
         .handle
         .create_invite(
@@ -742,22 +741,24 @@ async fn an_approval_invite_through_the_relay_with_two_members_scanning() {
         )
         .await
         .expect("join");
-    wait_long(&mut c_events, "C told it waits for approval", |e| {
-        matches!(e, EngineEvent::JoinAwaitingApproval { space } if space == &ch)
-    })
+    wait_long(
+        &mut c_events,
+        "C told it waits for approval",
+        |e| matches!(e, EngineEvent::JoinAwaitingApproval { space } if space == &ch),
+    )
     .await;
     // A member logged the request for the others to see.
-    let requested = |e: &EngineEvent| {
-        matches!(e, EngineEvent::MessageReceived(m) if matches!(m.content, Content::Admission(_)))
-    };
+    let requested = |e: &EngineEvent| matches!(e, EngineEvent::MessageReceived(m) if matches!(m.content, Content::Admission(_)));
     wait_long(&mut a_events, "a request logged", requested).await;
     a.handle
         .edit_space_context(ch.clone(), ContextEdit::Approve(c.id.clone()))
         .await
         .expect("approve");
-    wait_long(&mut c_events, "C joined after approval", |e| {
-        matches!(e, EngineEvent::SpaceJoined(s) if s == &ch)
-    })
+    wait_long(
+        &mut c_events,
+        "C joined after approval",
+        |e| matches!(e, EngineEvent::SpaceJoined(s) if s == &ch),
+    )
     .await;
     // Both members agree C is in (one add, applied by both).
     drop(b_events);
