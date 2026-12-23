@@ -2136,6 +2136,49 @@ fn late_joiner_learns_everyone_and_is_learned() {
     assert_eq!(b.engine.profile(&carol.id).unwrap().display_name, "carol");
 }
 
+/// 2b. A LATE JOINER WHO MISSED A RE-ANNOUNCE LIVE pulls it from ANOTHER member's
+///     catch-up. Found in the multi-instance GUI test: members re-announce when
+///     they see the add commit, before the newcomer is on the topic, and a member
+///     relayed only its OWN announces, so a newcomer whose catch-up went to the
+///     admitter never learned the other members' names. A received profile or
+///     account frame is now relay-buffered like a chat message.
+#[test]
+fn late_joiner_pulls_a_missed_reannounce_from_another_members_catch_up() {
+    let ch = space();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+    let b_set = b
+        .engine
+        .set_profile("bob", "#00bb00", "", None, 5_000)
+        .expect("b");
+    deliver_all(&b_set, &mut a, &b.id, 5_000);
+
+    let mut carol = node("carol");
+    let kp_c = first_key_package(&carol.engine.publish_key_package(&ch).expect("kp c"));
+    let a_add = a.engine.add_member(&ch, &kp_c, 6_000).expect("a adds c");
+    deliver_all(&a_add, &mut b, &a.id, 6_000);
+    let b_reannounce = b.engine.tick(7_000).expect("settle b"); // B re-announces
+    let a_final = a.engine.tick(8_000).expect("a finalize");
+    // A receives B's re-announce live; carol is not on the topic yet and misses it.
+    deliver_all(&b_reannounce, &mut a, &b.id, 8_000);
+    let welcome = first_welcome(&a_final);
+    carol
+        .engine
+        .join_from_welcome(&ch, &welcome, 8_000)
+        .expect("c joins");
+
+    // Carol catches up from A only, and still learns B.
+    let request = carol.engine.request_catch_up(&ch).expect("catch-up req");
+    let batch = deliver_all(&request, &mut a, &carol.id, 9_000);
+    let replayed = deliver_all(&batch, &mut carol, &a.id, 9_000);
+    assert_eq!(
+        profile_update_for(&replayed, &b.id).map(|p| p.0),
+        Some("bob"),
+        "A relays the profile frame it received from B"
+    );
+}
+
 /// 3. LAST-WRITER-WINS: A announces version 2, then a reordered stale version 1
 ///    arrives -> the v1 is ignored; the newest wins.
 #[test]

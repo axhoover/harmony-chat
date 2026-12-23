@@ -790,7 +790,11 @@ mod tests {
             }
             header.push('\n');
         }
-        assert!(open.is_empty(), "main.css ends with {} unclosed block(s)", open.len());
+        assert!(
+            open.is_empty(),
+            "main.css ends with {} unclosed block(s)",
+            open.len()
+        );
     }
 
     #[test]

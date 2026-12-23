@@ -596,11 +596,19 @@ impl<S: EngineStore> Engine<S> {
                             self.apply_presence(space, &sender, true, stamp, now_ms, step);
                         }
                     }
+                    // Profile and account announces are relay-buffered like chat,
+                    // so a newcomer who missed a member's re-announce live (it goes
+                    // out when the member sees the add commit, before the newcomer is
+                    // on the topic) can pull it from whichever member it asks.
                     AppPayload::Profile(record) => {
                         self.handle_profile_record(space, record, &sender, step)?;
+                        self.relay
+                            .observe(space, &sender, now_ms, FrameKind::App, mls);
                     }
                     AppPayload::Account(announce) => {
                         self.handle_account_announce(space, &announce.record, step)?;
+                        self.relay
+                            .observe(space, &sender, now_ms, FrameKind::App, mls);
                     }
                 }
             }
