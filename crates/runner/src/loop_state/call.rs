@@ -452,6 +452,13 @@ impl LoopState {
                 space,
             )));
         }
+        // Calls live only in voice channels (the engine refuses the join op
+        // anywhere else); refuse before touching media.
+        if !engine.is_voice_channel(&space, &channel)? {
+            return Err(RunnerError::Engine(
+                harmony_engine::EngineError::NotAVoiceChannel(channel),
+            ));
+        }
         // One room per space: moving to another channel's call leaves this one first.
         match self.call.rooms.get(&space) {
             Some(room) if *room == channel => return Ok(()),
@@ -518,7 +525,7 @@ impl LoopState {
         // Announce our presence in the call on the message plane (best-effort) so
         // every peer learns a call is active and who is in it (see
         // [`Self::emit_call_event`]). The local echo also updates our own indicator.
-        self.emit_call_event(engine, &space, CallEvent::join(channel))
+        self.emit_call_event(engine, &space, CallEvent::Join(channel))
             .await;
         self.call
             .media_peers
@@ -537,14 +544,10 @@ impl LoopState {
         if self.call.media_spaces.remove(&space) {
             // Broadcast the Leave BEFORE tearing down (the space is still joined here,
             // and on `do_leave` the MLS leave happens after this returns).
-            let room = self
-                .call
-                .rooms
-                .get(&space)
-                .copied()
-                .unwrap_or(ChannelId::GENERAL);
-            self.emit_call_event(engine, &space, CallEvent::leave(room))
-                .await;
+            if let Some(room) = self.call.rooms.get(&space).copied() {
+                self.emit_call_event(engine, &space, CallEvent::Leave(room))
+                    .await;
+            }
             if let Err(e) = engine.remove_local_track(&space, CALL_VOICE_TRACK) {
                 tracing::debug!(error = %e, ?space, "could not remove voice track");
             }
@@ -968,7 +971,7 @@ impl LoopState {
         }
         for space in follow_ups.announce {
             if let Some(room) = self.call.rooms.get(&space).copied() {
-                self.emit_call_event(engine, &space, CallEvent::join(room))
+                self.emit_call_event(engine, &space, CallEvent::Join(room))
                     .await;
             }
         }

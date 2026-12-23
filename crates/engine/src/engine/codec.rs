@@ -116,7 +116,7 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Policy(change) => (k::POLICY, postcard_body(change)?),
         Content::Leave => (k::LEAVE, Vec::new()),
         Content::Admission(op) => (k::ADMISSION, postcard_body(op)?),
-        Content::Moderate { target } => (k::MODERATE, postcard_body(target)?),
+        Content::Moderate { target, author } => (k::MODERATE, postcard_body(&(target, author))?),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
 }
@@ -147,9 +147,8 @@ pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Conten
         k::ADMISSION => {
             decode_body::<harmony_core_types::AdmissionOp>(&content_body).map(Content::Admission)
         }
-        k::MODERATE => {
-            decode_body::<MessageId>(&content_body).map(|target| Content::Moderate { target })
-        }
+        k::MODERATE => decode_body::<(MessageId, IdentityId)>(&content_body)
+            .map(|(target, author)| Content::Moderate { target, author }),
         _ => Err(EngineError::UnsendableContent(content_kind)),
     };
     // Canonical form only: postcard ignores trailing bytes, so two different bodies
@@ -480,12 +479,12 @@ mod payload_codec_tests {
                 image: file,
                 op: ReactionOp::Add,
             }),
-            Content::Call(CallEvent::Join),
-            Content::Call(CallEvent::JoinIn(ChannelId([6; 32]))),
-            Content::Call(CallEvent::LeaveIn(ChannelId([6; 32]))),
+            Content::Call(CallEvent::Join(ChannelId([6; 32]))),
+            Content::Call(CallEvent::Leave(ChannelId([6; 32]))),
             Content::Leave,
             Content::Moderate {
                 target: MessageId([7; 32]),
+                author: IdentityId([8; 32]),
             },
         ]
     }
@@ -514,7 +513,7 @@ mod payload_codec_tests {
         // are 9, votes 10, policies 11 and moderator removals 12.
         assert_eq!(
             kinds,
-            vec![0, 9, 10, 11, 7, 7, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 5, 5, 6, 12]
+            vec![0, 9, 10, 11, 7, 7, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 5, 6, 12]
         );
     }
 

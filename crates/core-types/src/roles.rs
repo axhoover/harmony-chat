@@ -80,6 +80,9 @@ impl Permissions {
     /// Join the space's call.
     pub const JOIN_CALLS: Permissions = Permissions(1 << 14);
     // Bit 15 is reserved for sharing a screen in a call.
+    /// Ban a lower-ranked account (removing its devices and keeping it out of
+    /// the space until unbanned), and lift any ban.
+    pub const BAN_MEMBERS: Permissions = Permissions(1 << 16);
 
     /// What a member with no role may do in a new space: take part, not manage.
     pub const DEFAULT_EVERYONE: Permissions = Permissions(
@@ -93,7 +96,7 @@ impl Permissions {
 
     /// Every permission this build knows AND ENFORCES, with its stable name, in
     /// display order. A permission is added here only together with its check.
-    pub const NAMED: [(Permissions, &'static str); 14] = [
+    pub const NAMED: [(Permissions, &'static str); 15] = [
         (Self::ADMINISTRATOR, "administrator"),
         (Self::MANAGE_SPACE, "manage_space"),
         (Self::MANAGE_ROLES, "manage_roles"),
@@ -101,6 +104,7 @@ impl Permissions {
         (Self::MANAGE_INVITES, "manage_invites"),
         (Self::ADMIT_MEMBERS, "admit_members"),
         (Self::KICK_MEMBERS, "kick_members"),
+        (Self::BAN_MEMBERS, "ban_members"),
         (Self::MANAGE_MESSAGES, "manage_messages"),
         (Self::SEND_MESSAGES, "send_messages"),
         (Self::ADD_REACTIONS, "add_reactions"),
@@ -419,6 +423,32 @@ impl RoleTable {
                 .permissions_of(actor)
                 .contains(Permissions::KICK_MEMBERS)
                 && self.outranks(actor, target))
+    }
+
+    /// Whether `actor` may BAN `target`: never oneself; otherwise
+    /// [`Permissions::BAN_MEMBERS`] and a strictly higher rank (so never the
+    /// owner). In an ownerless table anyone may ban anyone else.
+    pub fn may_ban(&self, actor: &IdentityId, target: &IdentityId) -> bool {
+        actor != target
+            && (self.owner.is_none()
+                || (self
+                    .permissions_of(actor)
+                    .contains(Permissions::BAN_MEMBERS)
+                    && self.outranks(actor, target)))
+    }
+
+    /// Whether `actor` may remove a post written by `author` for everyone (a
+    /// [`crate::Content::Moderate`]): never one's own (that is a delete);
+    /// otherwise [`Permissions::MANAGE_MESSAGES`] and a strictly higher rank, so a
+    /// moderator cannot erase the owner's or a higher role's posts. In an ownerless
+    /// table anyone may remove anyone else's.
+    pub fn may_moderate(&self, actor: &IdentityId, author: &IdentityId) -> bool {
+        actor != author
+            && (self.owner.is_none()
+                || (self
+                    .permissions_of(actor)
+                    .contains(Permissions::MANAGE_MESSAGES)
+                    && self.outranks(actor, author)))
     }
 
     /// Whether `actor` outranks `target` (strictly).

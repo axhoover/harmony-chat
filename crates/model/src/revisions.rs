@@ -92,10 +92,11 @@ pub fn fold_revisions(ops: &[Message]) -> Revisions {
                     out.deleted.insert(target.clone());
                 }
             }
-            // A moderator's removal: logged only if its author was allowed (the
-            // engine checks), so it counts whoever wrote the post.
-            Content::Moderate { target } => {
-                if targets.contains_key(target) {
+            // A moderator's removal: logged only if its sender was allowed to
+            // remove `author`'s posts (the engine checks), so it counts against
+            // a target `author` really wrote.
+            Content::Moderate { target, author } => {
+                if targets.get(target).is_some_and(|(by, _)| *by == author) {
                     out.deleted.insert(target.clone());
                 }
             }

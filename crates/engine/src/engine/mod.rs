@@ -164,7 +164,11 @@ pub const MAX_LOGICAL: u64 = 1 << 48;
 /// 21: `SpaceContext::deleted` (the owner deletes a space for everyone, DEFERRED.md
 /// #119).
 /// 22: the space context's `depot` slot (an always-on WebDAV relay, `docs/relay.md`).
-pub const PROTOCOL_VERSION: u32 = 22;
+/// 23: bans (`SpaceContext::banned`, `ContextEdit::{Ban, Unban}`,
+/// `InviteRefusal::Banned`, the `BAN_MEMBERS` permission bit) and calls only in
+/// voice channels (`CallEvent` is `Join(ChannelId)` / `Leave(ChannelId)`; the
+/// `#general` room is gone).
+pub const PROTOCOL_VERSION: u32 = 23;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)

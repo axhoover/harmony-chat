@@ -439,6 +439,7 @@ pub(crate) const ENTRIES: &[Entry] = &[
     e("space-roles", S::SpaceRoles, "Roles", "Highest first. A role can only be managed by someone whose own highest role is above it.", "roles permissions rank colour color everyone grant"),
     // --- Space: members ---
     e("space-members", S::SpaceMembers, "Members", "", "people member roster online remove kick owner"),
+    e("space-bans", S::SpaceMembers, "Banned", "A banned account can't rejoin, even with an invite, until the ban is lifted. Banning needs the Ban members permission.", "ban banned unban block kick moderation"),
     // --- Space: invites ---
     e("space-invite", S::SpaceInvites, "Invite people", "Links expire after 7 days by default; you can limit uses, require approval or revoke a link.", "invite link share join add qr approval revoke expiry"),
     e("space-invite-list", S::SpaceInvites, "Active invites", "", "invite links revoke requests approve decline waiting"),

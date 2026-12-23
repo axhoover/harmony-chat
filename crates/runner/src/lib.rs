@@ -1648,25 +1648,18 @@ impl RunnerHandle {
             .await?
     }
 
-    /// Start a media call on `space`: the runner marks it media-active, registers the
-    /// default shared track layout (voice + screen), forces the post-restart epoch
-    /// advance if needed, and dials + attests a media connection to every current other
-    /// member. Frames sent via [`Self::send_media`] then fan out over those
-    /// connections. [`RunnerError::Engine`] (`NotJoined`) if we are not an active member.
-    pub async fn start_call(&self, space: SpaceId) -> Result<(), RunnerError> {
-        self.start_call_in(space, ChannelId::GENERAL).await
-    }
-
-    /// [`Self::start_call`] in the call of `channel` (every channel of a space can
-    /// hold its own call, a voice ROOM). We are in at most one room per space: a
-    /// call already active in another channel of `space` is ended first. Only
-    /// members of the same room hear and see each other; a room is NOT a
-    /// confidentiality boundary (every member of the space holds the media keys).
-    pub async fn start_call_in(
-        &self,
-        space: SpaceId,
-        channel: ChannelId,
-    ) -> Result<(), RunnerError> {
+    /// Start a media call in the VOICE channel `channel` of `space` (each voice
+    /// channel holds its own call, a ROOM): the runner marks the space
+    /// media-active, registers the default shared track layout (voice + screen),
+    /// forces the post-restart epoch advance if needed, and dials + attests a media
+    /// connection to every current other member. Frames sent via
+    /// [`Self::send_media`] then fan out over those connections. We are in at most
+    /// one room per space: a call already active in another channel of `space` is
+    /// ended first. Only members of the same room hear and see each other; a room
+    /// is NOT a confidentiality boundary (every member of the space holds the
+    /// media keys). [`RunnerError::Engine`] with `NotJoined` if we are not an
+    /// active member, `NotAVoiceChannel` if `channel` is not a listed voice channel.
+    pub async fn start_call(&self, space: SpaceId, channel: ChannelId) -> Result<(), RunnerError> {
         self.request(|reply| Command::StartCall {
             space,
             channel,
