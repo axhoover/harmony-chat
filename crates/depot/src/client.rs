@@ -89,6 +89,11 @@ impl DepotClient {
         &self.keys
     }
 
+    /// The backend this client writes to (shared with the space's join folders).
+    pub fn backend(&self) -> Arc<dyn DepotBackend> {
+        Arc::clone(&self.backend)
+    }
+
     /// Refuse a root folder that holds anything Harmony did not put there (the
     /// folder must be dedicated: every member can read and delete all of it),
     /// and leave the explanatory note if it is missing.

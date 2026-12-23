@@ -130,6 +130,7 @@ async fn join(
         invite,
         name: "joiner".into(),
         note: String::new(),
+        relay: None,
     };
     h.join_space_with(ch.clone(), bootstrap, ticket).await
 }
@@ -4336,6 +4337,7 @@ async fn invites_v2_approval_mode_admits_after_approval() {
         invite: Some(seed),
         name: "Bob".into(),
         note: "from the meetup".into(),
+        relay: None,
     };
     timeout(
         T,
