@@ -17,13 +17,18 @@
 
 pub mod backend;
 pub mod client;
+pub mod join;
 pub mod layout;
 pub mod prune;
 pub mod reader;
 pub mod webdav;
 
 pub use backend::{BackendError, DepotBackend, DirListing, Entry, MemoryBackend};
-pub use client::{DepotClient, Fetched};
+pub use client::{check_root, DepotClient, Fetched};
+pub use join::{
+    JoinClaim, JoinClient, JoinKeys, JoinRequestFile, JoinScan, JoinStatus, JoinWelcome,
+    ScannedRequest,
+};
 pub use layout::{AckFile, DepotKeys, FrameFile, RunId, Tag, NOTE_FILE};
 pub use prune::{plan_prune, AckEntry, CommitFiles, PrunePlan, PrunePolicy};
 pub use reader::{FrameKey, Listing, Reader};

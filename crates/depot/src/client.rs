@@ -29,6 +29,31 @@ fn is_safe_name(name: &str) -> bool {
             .any(|c| matches!(c, '/' | '\\' | '?' | '#' | '%') || c.is_control())
 }
 
+/// Refuse a depot ROOT that holds anything Harmony did not put there (the folder
+/// must be dedicated: everyone holding its link can read and delete all of it),
+/// and leave the explanatory note if it is missing. Every client runs it before
+/// its first write: members ([`DepotClient::check_root`]) and joiners
+/// ([`crate::join::JoinClient`]).
+pub async fn check_root(backend: &dyn DepotBackend) -> Result<(), DepotError> {
+    let root = backend.list("").await?;
+    let foreign: Vec<String> = root
+        .entries
+        .iter()
+        .filter(|e| !is_depot_root_entry(&e.name, e.is_dir))
+        .map(|e| e.name.clone())
+        .take(MAX_FOREIGN_NAMES)
+        .collect();
+    if !foreign.is_empty() {
+        return Err(DepotError::NotDedicated(foreign));
+    }
+    if !root.entries.iter().any(|e| e.name == NOTE_FILE) {
+        backend
+            .put(NOTE_FILE, NOTE_TEXT.as_bytes().to_vec())
+            .await?;
+    }
+    Ok(())
+}
+
 /// A fetched frame file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fetched {
@@ -68,23 +93,7 @@ impl DepotClient {
     /// folder must be dedicated: every member can read and delete all of it),
     /// and leave the explanatory note if it is missing.
     pub async fn check_root(&self) -> Result<(), DepotError> {
-        let root = self.backend.list("").await?;
-        let foreign: Vec<String> = root
-            .entries
-            .iter()
-            .filter(|e| !is_depot_root_entry(&e.name, e.is_dir))
-            .map(|e| e.name.clone())
-            .take(MAX_FOREIGN_NAMES)
-            .collect();
-        if !foreign.is_empty() {
-            return Err(DepotError::NotDedicated(foreign));
-        }
-        if !root.entries.iter().any(|e| e.name == NOTE_FILE) {
-            self.backend
-                .put(NOTE_FILE, NOTE_TEXT.as_bytes().to_vec())
-                .await?;
-        }
-        Ok(())
+        check_root(self.backend.as_ref()).await
     }
 
     /// Check the root and make this space's folders (and `run`'s).
