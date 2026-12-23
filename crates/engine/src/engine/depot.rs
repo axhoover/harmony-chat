@@ -149,22 +149,30 @@ impl<S: EngineStore> Engine<S> {
             commits.sort_by_key(|&i| CommitId::of(&frames[i].mls));
             // The min-hash commit that MLS accepts wins (a refused one advances
             // nothing, and every member refuses it the same way).
-            for i in commits {
+            for &i in &commits {
                 self.apply_depot_one(space, &frames[i].mls, now_ms, &mut out.step)?;
                 if self.epoch(space) != Some(current) {
                     break;
                 }
             }
-            // Every commit of this epoch is now settled: the winner applied, the
-            // rest lost (or came after the window and are stale).
-            for p in pending.iter().filter(|p| p.epoch == current && p.is_commit) {
-                out.settled[p.index] = true;
+            if self.epoch(space) != Some(current) {
+                // The winner applied: every other commit of this epoch lost (or
+                // came after the window and is stale).
+                for p in pending.iter().filter(|p| p.epoch == current && p.is_commit) {
+                    out.settled[p.index] = true;
+                }
+                pending.retain(|p| !(p.epoch == current && p.is_commit));
+                continue;
             }
-            pending.retain(|p| !(p.epoch == current && p.is_commit));
-            if self.epoch(space) == Some(current) {
-                // No candidate applied: nothing of a later epoch can be either.
-                break;
+            // No candidate of the window applied (each was refused, as every
+            // member refuses it). Only those are settled: a commit stored after
+            // the window is still a candidate, with a window of its own, so a frame
+            // that merely LOOKS like a commit (anyone with the folder and the seal
+            // key can store one) cannot make us discard the real one after it.
+            for &i in &commits {
+                out.settled[i] = true;
             }
+            pending.retain(|p| !commits.contains(&p.index));
         }
         self.emit_sync_if_changed(space, &mut out.step);
         Ok(out)

@@ -132,7 +132,7 @@ covered in DEFERRED.md at the time of writing.
 | F5 | Low | Direct-channel `from` addresses are trusted and stored without limit | availability | new |
 | F6 | Low | No roles: any member can remove any other | G4 | new |
 | F7 | Medium | A gossip `CatchUpRequest` from anyone makes every member broadcast a batch | availability | new |
-| F8 | Low | A member can pin everyone's Lamport clock at `u64::MAX` | G3 (ordering) | new |
+| F8 | Low (fixed) | A member can pin everyone's Lamport clock at `u64::MAX` | G3 (ordering) | new |
 | F9 | Medium | No identity verification; display names can collide | G2 (as perceived) | new |
 | F10 | Low | The commit tie-break can be ground by a committer | G4 (fairness) | new |
 | F11 | Low | Profile and media servers reveal an endpoint's identity to anyone | privacy | new |
@@ -272,7 +272,12 @@ buffer to the whole topic. Fix: answer gossip requests only from members (sign t
 or move catch-up entirely onto the direct channel with an attested requester), and
 rate-limit per requester.
 
-### F8. Lamport clock saturation (Low, new)
+### F8. Lamport clock saturation (Low, new; FIXED)
+
+**Status: fixed** (December 2026 audit, [security-audit-2026-12.md](security-audit-2026-12.md)
+A3): an op stamped past `MAX_LOGICAL` ($2^{48}$) is dropped on receipt and skipped in a history
+bundle, before the clock observes it. The text below describes the original defect.
+
 
 `LamportClock::observe` takes `max(local, remote) + 1`, saturating
 (`crates/ordering/src/lib.rs`), and the engine observes every authenticated message's
@@ -345,6 +350,9 @@ member removes the leaver's leaves, but that is best-effort, and until the remov
 keep encrypting to them (#35); same-epoch forks are not detected (#6); channel names
 collide globally on gossip (#105). These are restated in section 5 so the capability table is
 complete.
+
+The December 2026 whole-app audit, with its findings and fixes, is in
+[security-audit-2026-12.md](security-audit-2026-12.md).
 
 ## 7. Recommendations
 
