@@ -29,7 +29,8 @@ use harmony_model::SpaceModel;
 use harmony_runner::ProfileView;
 
 use crate::helpers::{channel_in_view_now, select_channel, show_notice};
-use crate::state::Ui;
+use crate::icons::{Icon, IconName};
+use crate::state::{ChannelAction, ChannelPrompt, Ui};
 use crate::{fmt_time, jump_to_message, local_display_name, msg_anchor, profile};
 
 /// Which community panel is open, if any. One signal on [`Ui`] holds it.
@@ -159,43 +160,41 @@ fn send(ui: Ui, space: SpaceId, content: Content, failed: &'static str) {
 pub(crate) fn LineTools(
     space: SpaceId,
     id: MessageId,
-    own: bool,
     pinned: bool,
     threadable: bool,
     can_pin: bool,
 ) -> Element {
     let ui = use_context::<Ui>();
-    let class = if own { "line-tools own" } else { "line-tools" };
     let pin_space = space.clone();
     let pin_id = id.clone();
     let thread_space = space;
     let thread_id = id;
     rsx! {
-        div { class: "{class}",
             if threadable {
                 button {
-                    class: "line-tool",
+                    class: "msg-tool line-tool",
                     title: "Open thread",
+                    "aria-label": "Open thread",
                     onclick: move |_| {
                         let mut panels = ui.community;
                         panels.write().thread = Some((thread_space.clone(), thread_id.clone()));
                     },
-                    "🧵"
+                    Icon { name: IconName::MessageSquare, size: 18 }
                 }
             }
             if can_pin {
                 button {
-                    class: if pinned { "line-tool on" } else { "line-tool" },
+                    class: if pinned { "msg-tool line-tool on" } else { "msg-tool line-tool" },
                     title: if pinned { "Unpin" } else { "Pin to this channel" },
+                    "aria-label": if pinned { "Unpin" } else { "Pin to this channel" },
                     onclick: move |_| {
                         let op = if pinned { PinOp::Remove } else { PinOp::Add };
                         let change = PinChange { target: pin_id.clone(), op };
                         send(ui, pin_space.clone(), Content::Pin(change), "Couldn't change the pin");
                     },
-                    "📌"
+                    Icon { name: IconName::Pin, size: 18 }
                 }
             }
-        }
     }
 }
 
@@ -224,7 +223,10 @@ pub(crate) fn LineExtrasView(space: SpaceId, id: MessageId, extras: LineExtras) 
             }
         }
         if extras.pinned {
-            span { class: "msg-pinned", title: "Pinned to this channel", "📌 pinned" }
+            span { class: "msg-pinned", title: "Pinned to this channel",
+                Icon { name: IconName::Pin, size: 12 }
+                "pinned"
+            }
         }
     }
 }
@@ -319,7 +321,7 @@ fn panel_post(
         _ => post
             .attachments
             .first()
-            .map(|f| format!("📄 {}", f.name))
+            .map(|f| f.name.clone())
             .unwrap_or_default(),
     };
     Some(PanelPost {
@@ -405,8 +407,13 @@ pub(crate) fn ThreadPanel() -> Element {
     rsx! {
         aside { class: "thread-panel", "aria-label": "Thread",
             div { class: "thread-head",
-                span { class: "thread-title", "🧵 Thread" }
-                button { class: "thread-close", title: "Close thread", onclick: close, "✕" }
+                span { class: "thread-title",
+                    Icon { name: IconName::MessageSquare, size: 18 }
+                    "Thread"
+                }
+                button { class: "thread-close", title: "Close thread", "aria-label": "Close thread", onclick: close,
+                    Icon { name: IconName::X, size: 18 }
+                }
             }
             div { class: "thread-scroll",
                 match root_view {
@@ -511,10 +518,13 @@ pub(crate) fn PinsPanel() -> Element {
             },
         }
         div { class: "pins-panel", role: "dialog", "aria-label": "Pinned messages",
-            div { class: "mention-inbox-head", "📌 Pinned messages" }
+            div { class: "mention-inbox-head",
+                Icon { name: IconName::Pin, size: 16 }
+                "Pinned messages"
+            }
             if pinned.is_empty() {
                 div { class: "mention-inbox-empty",
-                    "Nothing is pinned in this channel yet. Members who can manage messages pin one by hovering it and pressing 📌."
+                    "Nothing is pinned in this channel yet. Members who can manage messages pin one by hovering it and pressing the pin button."
                 }
             }
             div { class: "mention-inbox-list",
@@ -543,6 +553,7 @@ pub(crate) fn PinsPanel() -> Element {
                                     button {
                                         class: "pin-row-unpin",
                                         title: "Unpin",
+                                        "aria-label": "Unpin",
                                         onclick: move |_| {
                                             let change = PinChange {
                                                 target: unpin_id.clone(),
@@ -550,7 +561,7 @@ pub(crate) fn PinsPanel() -> Element {
                                             };
                                             send(ui, unpin_space.clone(), Content::Pin(change), "Couldn't unpin");
                                         },
-                                        "✕"
+                                        Icon { name: IconName::X, size: 16 }
                                     }
                                 }
                             }
@@ -646,13 +657,14 @@ pub(crate) fn PollModal(space: SpaceId) -> Element {
                             button {
                                 class: "btn-ghost poll-modal-remove",
                                 title: "Remove option",
+                                "aria-label": "Remove option {index + 1}",
                                 onclick: move |_| {
                                     let mut opts = options.write();
                                     if index < opts.len() {
                                         opts.remove(index);
                                     }
                                 },
-                                "✕"
+                                Icon { name: IconName::X, size: 16 }
                             }
                         }
                     }
@@ -1034,7 +1046,10 @@ pub(crate) fn SearchPanel() -> Element {
             },
         }
         div { class: "pins-panel search-panel", role: "dialog", "aria-label": "Search results",
-            div { class: "mention-inbox-head", "🔍 {head}" }
+            div { class: "mention-inbox-head",
+                Icon { name: IconName::Search, size: 16 }
+                "{head}"
+            }
             if count == 0 {
                 div { class: "mention-inbox-empty",
                     "Try fewer words, or a filter: from:name, in:channel, has:file, has:image, has:link, has:poll, is:pinned, is:thread, @me."
@@ -1187,6 +1202,7 @@ pub(crate) fn ChannelEditModal(space: SpaceId, channel: ChannelId) -> Element {
         let mut panels = ui.community;
         panels.write().channel_edit = None;
     };
+    let rename_space = space.clone();
     let mover = move |up: bool| {
         let rank = {
             let models = ui.models.peek();
@@ -1245,8 +1261,50 @@ pub(crate) fn ChannelEditModal(space: SpaceId, channel: ChannelId) -> Element {
                     }
                     div { class: "channel-edit-move",
                         span { class: "settings-hint", "Position in its category" }
-                        button { class: "btn-ghost", onclick: move |_| move_up(true), "↑ Move up" }
-                        button { class: "btn-ghost", onclick: move |_| move_down(false), "↓ Move down" }
+                        button { class: "btn-ghost", onclick: move |_| move_up(true),
+                            Icon { name: IconName::ArrowUp, size: 16 }
+                            "Move up"
+                        }
+                        button { class: "btn-ghost", onclick: move |_| move_down(false),
+                            Icon { name: IconName::ArrowDown, size: 16 }
+                            "Move down"
+                        }
+                    }
+                    // Rename and delete live here (one gear per row in the channel
+                    // list, not three tools).
+                    div { class: "channel-edit-move",
+                        button {
+                            class: "btn-ghost",
+                            onclick: {
+                                let space = rename_space.clone();
+                                let name = current.name.clone();
+                                move |_| {
+                                    ui.community.clone().write().channel_edit = None;
+                                    ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                                        space: space.clone(),
+                                        action: ChannelAction::Rename(channel, name.clone()),
+                                    }));
+                                }
+                            },
+                            Icon { name: IconName::Pencil, size: 16 }
+                            "Rename…"
+                        }
+                        button {
+                            class: "btn-ghost danger",
+                            onclick: {
+                                let space = rename_space.clone();
+                                let name = current.name.clone();
+                                move |_| {
+                                    ui.community.clone().write().channel_edit = None;
+                                    ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                                        space: space.clone(),
+                                        action: ChannelAction::Delete(channel, name.clone()),
+                                    }));
+                                }
+                            },
+                            Icon { name: IconName::Trash, size: 16 }
+                            "Delete channel…"
+                        }
                     }
                 } else {
                     div { class: "settings-hint", "#general is always listed first. Any member can set its topic." }

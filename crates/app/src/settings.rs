@@ -570,6 +570,15 @@ pub struct Settings {
     /// Per-space notify level overrides, keyed by space name (`SpaceId.0`). Absent =
     /// [`Self::notify_level`]. A `BTreeMap` for stable serialization.
     pub space_notify: BTreeMap<String, NotifyLevel>,
+    /// Width of the channel list beside the space rail, in px (drag its edge).
+    /// Clamped to [`PANE_MIN_WIDTH`]..=[`PANE_MAX_WIDTH`] when used.
+    pub channel_pane_width: u32,
+    /// Width of the members list on the right, in px (drag its edge).
+    pub members_pane_width: u32,
+    /// The channel list is folded to its compact form (icons only).
+    pub channel_pane_compact: bool,
+    /// The members list is folded to its compact form (avatars only).
+    pub members_pane_compact: bool,
 }
 
 impl Settings {
@@ -643,6 +652,20 @@ impl Settings {
     }
 }
 
+/// Default width of the channel and members lists, in px.
+pub const DEFAULT_PANE_WIDTH: u32 = 240;
+/// Narrowest a side list can be dragged before it folds to its compact form.
+pub const PANE_MIN_WIDTH: u32 = 180;
+/// Widest a side list can be dragged.
+pub const PANE_MAX_WIDTH: u32 = 420;
+/// Width of a side list in its compact form, in px.
+pub const PANE_COMPACT_WIDTH: u32 = 64;
+
+/// A side list's width clamped to the draggable range.
+pub fn clamp_pane_width(width: u32) -> u32 {
+    width.clamp(PANE_MIN_WIDTH, PANE_MAX_WIDTH)
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -685,6 +708,10 @@ impl Default for Settings {
             notify_when_focused: false,
             notify_level: NotifyLevel::All,
             space_notify: BTreeMap::new(),
+            channel_pane_width: DEFAULT_PANE_WIDTH,
+            members_pane_width: DEFAULT_PANE_WIDTH,
+            channel_pane_compact: false,
+            members_pane_compact: false,
         }
     }
 }
@@ -815,6 +842,17 @@ mod tests {
     }
 
     #[test]
+    fn side_lists_default_to_full_width_and_clamp() {
+        let s = Settings::default();
+        assert_eq!(s.channel_pane_width, DEFAULT_PANE_WIDTH);
+        assert_eq!(s.members_pane_width, DEFAULT_PANE_WIDTH);
+        assert!(!s.channel_pane_compact && !s.members_pane_compact);
+        assert_eq!(clamp_pane_width(0), PANE_MIN_WIDTH);
+        assert_eq!(clamp_pane_width(u32::MAX), PANE_MAX_WIDTH);
+        assert_eq!(clamp_pane_width(300), 300);
+    }
+
+    #[test]
     fn round_trips_through_disk() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("settings.json");
@@ -858,6 +896,10 @@ mod tests {
             notify_when_focused: true,
             notify_level: NotifyLevel::Mentions,
             space_notify: BTreeMap::from([("noisy".to_string(), NotifyLevel::Nothing)]),
+            channel_pane_width: 300,
+            members_pane_width: 200,
+            channel_pane_compact: true,
+            members_pane_compact: false,
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);

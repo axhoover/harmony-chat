@@ -18,6 +18,7 @@ use harmony_core_types::SpaceId;
 use harmony_screen::{PixelFormat, RawFrame, ShareSource, ShareSourceId};
 
 use crate::helpers::start_screen_share;
+use crate::icons::{Icon, IconName};
 use crate::state::Ui;
 
 /// What the picker's loader thread reports.
@@ -251,7 +252,11 @@ fn SourceCard(
     } else {
         "share-card"
     };
-    let placeholder = if id.is_window() { "🗔" } else { "🖥" };
+    let placeholder = if id.is_window() {
+        IconName::PanelLeft
+    } else {
+        IconName::Monitor
+    };
     rsx! {
         button {
             class: "{class}",
@@ -264,7 +269,7 @@ fn SourceCard(
                 if let Some(url) = thumb {
                     img { src: "{url}", alt: "" }
                 } else {
-                    span { class: "share-card-placeholder", "aria-hidden": "true", "{placeholder}" }
+                    span { class: "share-card-placeholder", "aria-hidden": "true", Icon { name: placeholder, size: 32 } }
                 }
             }
             div { class: "share-card-title", "{source.title}" }
