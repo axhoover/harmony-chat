@@ -1344,3 +1344,14 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      - **A deleted space's relay is not cleaned up** (the folder stays until retention).
      - **The relay is per space, not per private channel** (each private channel is its own
        space and needs its own relay).
+
+121. **Security audit residuals (December 2026, docs/security-audit-2026-12.md).** Fixed in the
+     audit: commit update paths that change a leaf's account (A1), a forged relay commit that
+     discarded the real one (A2), Lamport saturation (A3, trust-model F8), the encoded
+     Nextcloud account URL (A4). Open:
+     - **Backdated emoji adds (B1).** The first `Add` of a custom emoji name by `(logical, id)`
+       wins, and `logical` is the sender's choice, so a modified client takes an existing name.
+     - **Revoked devices can still commit (B2)** until the designated member removes their leaf
+       (#111): the guard uses no local revocation knowledge, by design.
+     - **The relay URL may name loopback or LAN hosts (B3)**: a member with Manage space makes
+       every client send PROPFIND/GET there. Writes still need a Harmony-only WebDAV listing.

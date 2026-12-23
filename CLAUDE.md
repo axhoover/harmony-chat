@@ -524,6 +524,11 @@ that still binds new work:
   departed leaves (`remove_revoked_leaves`) is chosen among members who MAY remove them. An OWNER
   of a space with other members cannot leave (`EngineError::OwnerMustTransfer`): transfer first.
   The rule must stay deterministic: no clock, no local knowledge (revocations, departures).
+  Before the guard, crypto refuses a commit whose update path moves the committer's leaf to
+  ANOTHER account (RFC 9420 §5.3.1; OpenMLS does not check it), that carries any proposal but
+  Add / Remove / GroupContextExtensions, or that changes a group-context extension other than the
+  space context (`SpaceGroup::verify_commit_shape`), so `added` is the ONLY way a new account
+  enters. An op stamped past `MAX_LOGICAL` (2^48) is dropped on receipt (trust-model F8).
 - **The owner can hand a space over or DELETE it, and neither needs anyone else online (#119).**
   Ownership moves by `RolesEdit::TransferOwnership` (owner only, a normal roles commit). A
   deletion is `ContextEdit::Delete(SpaceDeletion { by, at_ms })` (`Engine::delete_space`,

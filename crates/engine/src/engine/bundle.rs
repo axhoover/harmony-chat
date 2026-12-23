@@ -300,6 +300,10 @@ impl<S: EngineStore> Engine<S> {
         messages.dedup_by(|a, b| a.id == b.id);
         let mut count = 0usize;
         for message in messages {
+            // Stamped past any honest clock (F8): skipped, and never observed.
+            if message.time.logical > MAX_LOGICAL {
+                continue;
+            }
             self.clock.observe(message.time.logical);
             if message.is_expired(now_ms)
                 || !travels_in_bundle(&message.content)
