@@ -176,7 +176,11 @@ append-only run folder per writer, and reads everyone else's; acks drive pruning
 folder is a dumb mailbox: commit order comes from a server-clock window plus the same
 min-hash rule as the resolver (`Engine::apply_depot_frames`), and authority still comes
 only from MLS. `harmony-depot` holds the sealing, layout, reader cursors, prune plan and
-the WebDAV client; the runner's `depot` service drives it.
+the WebDAV client; the runner's `depot` service drives it. Joins can go through it too
+(docs/relay.md §8): an invite may carry the relay link, the joiner leaves its request in
+the invite's own join folder (`harmony_depot::join`), a member admits it through the
+usual admission checks after claiming it (`depot_join` service), and the Welcome waits
+there with the topic key sealed under the Welcome epoch's exporter.
 
 ### `ordering` — Lamport clock
 Pure, deterministic causal ordering of the display log by logical clock + `MessageId`

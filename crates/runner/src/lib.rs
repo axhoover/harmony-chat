@@ -750,6 +750,32 @@ pub(crate) enum KxArtifact {
     CatchUpBatch { space: SpaceId, frame: Vec<u8> },
 }
 
+/// Where an admitted joiner's Welcome goes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum WelcomeRoute {
+    /// Over the direct channel to the joiner's address (with the topic key
+    /// beside it, protected by the QUIC channel).
+    Direct(PeerAddr),
+    /// Into the space's relay folder, as the answer to `request` in the join
+    /// folder of `invite` (docs/relay.md §8; the topic key goes SEALED).
+    Relay {
+        invite: harmony_core_types::InviteKey,
+        request: harmony_depot::Tag,
+    },
+}
+
+impl WelcomeRoute {
+    /// The opaque hint the engine keeps with the pending add commit.
+    pub(crate) fn hint(&self) -> PeerHint {
+        PeerHint(postcard::to_allocvec(self).unwrap_or_default())
+    }
+
+    /// Read back a hint made by [`Self::hint`] (`None` if corrupt: we wrote it).
+    pub(crate) fn from_hint(hint: &PeerHint) -> Option<Self> {
+        postcard::from_bytes(&hint.0).ok()
+    }
+}
+
 /// One queued join request awaiting its turn to be added to a space.
 ///
 /// Adds are serialized per space — only one membership commit (hence one
@@ -764,10 +790,10 @@ pub(crate) struct PendingInvite {
     /// Their published KeyPackage bytes, fed to [`Engine::add_member`].
     pub(crate) key_package: Vec<u8>,
     /// Where to send the Welcome once this add's commit finalizes.
-    pub(crate) reply: PeerAddr,
-    /// The QUIC-authenticated endpoint the request came from. Only a request
-    /// from the endpoint a mailbox Welcome is addressed to may redirect it
-    /// (DEFERRED.md #8).
+    pub(crate) route: WelcomeRoute,
+    /// The QUIC-authenticated endpoint a DIRECT request came from (unused for a
+    /// relay request). Only a request from the endpoint a mailbox Welcome is
+    /// addressed to may redirect it (DEFERRED.md #8).
     pub(crate) sender: [u8; 32],
     /// The joiner's proof that it holds an invite (DEFERRED.md #117), re-checked
     /// when the add is issued (the invite may have been revoked meanwhile).
@@ -785,6 +811,16 @@ pub struct JoinTicket {
     pub name: String,
     /// A short note for an approving member ("Sam from the meetup").
     pub note: String,
+    /// The space's relay folder, if the invite link carried it (docs/relay.md
+    /// §8): the join request also waits there, so a member who comes online
+    /// later can admit us while we are offline.
+    pub relay: Option<harmony_core_types::DepotAccess>,
+    /// The invite's check on the space's topic key
+    /// ([`harmony_depot::topic_check`]): a Welcome, direct or from the relay,
+    /// whose topic key does not match is refused, since anyone who sees our
+    /// KeyPackage could welcome it into a group of its own (docs/relay.md §8).
+    /// `None` only for joins with no invite (no check is made).
+    pub topic_check: Option<[u8; 32]>,
 }
 
 impl std::fmt::Debug for JoinTicket {
@@ -793,6 +829,8 @@ impl std::fmt::Debug for JoinTicket {
             .field("invite", &self.invite.map(|_| "<secret>"))
             .field("name", &self.name)
             .field("note", &self.note)
+            .field("relay", &self.relay)
+            .field("topic_check", &self.topic_check.is_some())
             .finish()
     }
 }
@@ -873,6 +911,12 @@ pub(crate) enum Command {
     SpaceContext {
         space: SpaceId,
         reply: oneshot::Sender<Option<harmony_core_types::SpaceContext>>,
+    },
+    /// The check every invite to `space` carries on its topic key, if we hold
+    /// the key (docs/relay.md §8).
+    InviteCheck {
+        space: SpaceId,
+        reply: oneshot::Sender<Option<[u8; 32]>>,
     },
     /// Try a relay config for `space` without saving it (docs/relay.md): the
     /// folder must be dedicated to Harmony and writable.
@@ -1275,6 +1319,13 @@ pub(crate) enum Internal {
     LeaveQuietly(SpaceId),
     /// A relay (depot) exchange finished (`loop_state::depot`).
     DepotDone(Box<crate::loop_state::depot::DepotJobResult>),
+    /// A pending join's look into the relay folder finished
+    /// (`loop_state::depot_join`).
+    DepotJoinPolled(Box<crate::loop_state::depot_join::JoinerPoll>),
+    /// A scan of a space's join folders finished.
+    DepotJoinScanned(Box<crate::loop_state::depot_join::MemberScanResult>),
+    /// A claim on a request in a join folder settled.
+    DepotJoinClaimed(Box<crate::loop_state::depot_join::ClaimResult>),
     /// Whether a pending join's KeyPackage reached the contact it was sent to
     /// (DEFERRED.md #8).
     JoinRequestSent { space: SpaceId, delivered: bool },
@@ -1426,6 +1477,14 @@ impl RunnerHandle {
         space: SpaceId,
     ) -> Result<Option<harmony_core_types::SpaceContext>, RunnerError> {
         self.request(|reply| Command::SpaceContext { space, reply })
+            .await
+    }
+
+    /// The check an invite link to `space` carries on the space's topic key
+    /// ([`harmony_depot::topic_check`]), so the joiner refuses a Welcome into
+    /// any other group (docs/relay.md §8). `None` if we hold no topic key for it.
+    pub async fn invite_check(&self, space: SpaceId) -> Result<Option<[u8; 32]>, RunnerError> {
+        self.request(|reply| Command::InviteCheck { space, reply })
             .await
     }
 

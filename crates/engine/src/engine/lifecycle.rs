@@ -4,6 +4,9 @@
 use super::*;
 use harmony_store::MembershipSlot;
 
+/// Decides whether an opened newcomer topic key is the invited space's.
+type TopicKeyCheck<'a> = &'a dyn Fn(&[u8; 32]) -> bool;
+
 /// The durable form of a [`Joining`] entry (DEFERRED.md #8): the pending member's
 /// key material (PRIVATE keys, stored like group state) and its KeyPackage.
 #[derive(Serialize, Deserialize)]
@@ -135,6 +138,41 @@ impl<S: EngineStore> Engine<S> {
         welcome: &[u8],
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        self.join_from_welcome_inner(space, welcome, None, now_ms)
+            .map(|(step, _)| step)
+    }
+
+    /// [`Self::join_from_welcome`] for a Welcome that came through a channel the
+    /// newcomer does not hold privately (the space's relay folder, docs/relay.md
+    /// §8): the space's topic key arrives SEALED under the Welcome epoch's
+    /// newcomer exporter ([`KeyExchange::Welcome::newcomer_key`]). The key is
+    /// opened from the joined group BEFORE anything is persisted and saved before
+    /// the group state (the same crash-safe order as a direct join), and returned.
+    /// A key that does not open, or that `accept` refuses (the invite's check on
+    /// the real space's topic key: anyone holding the invite can welcome our
+    /// KeyPackage into a group of its own), fails the join and leaves it in
+    /// progress.
+    pub fn join_from_sealed_welcome(
+        &mut self,
+        space: &SpaceId,
+        welcome: &[u8],
+        sealed_topic_key: &[u8],
+        accept: &dyn Fn(&[u8; 32]) -> bool,
+        now_ms: u64,
+    ) -> Result<(EngineStep, [u8; 32]), EngineError> {
+        let (step, key) =
+            self.join_from_welcome_inner(space, welcome, Some((sealed_topic_key, accept)), now_ms)?;
+        let key = key.ok_or_else(|| EngineError::NotJoining(space.clone()))?;
+        Ok((step, key))
+    }
+
+    fn join_from_welcome_inner(
+        &mut self,
+        space: &SpaceId,
+        welcome: &[u8],
+        sealed_topic_key: Option<(&[u8], TopicKeyCheck<'_>)>,
+        now_ms: u64,
+    ) -> Result<(EngineStep, Option<[u8; 32]>), EngineError> {
         let joining = match self.spaces.remove(space) {
             Some(SpaceEntry::Joining(p)) => p,
             Some(other) => {
@@ -144,11 +182,26 @@ impl<S: EngineStore> Engine<S> {
             }
             None => return Err(EngineError::NotJoining(space.clone())),
         };
-        let mut group = match joining.member.join_from_welcome(welcome) {
-            Ok(mut group) => {
+        let joined = joining
+            .member
+            .join_from_welcome(welcome)
+            .map_err(EngineError::from)
+            .and_then(|mut group| {
                 group.set_context_guard(super::space_context::context_guard);
-                group
-            }
+                let key = match sealed_topic_key {
+                    Some((sealed, accept)) => {
+                        let key = *group.open_newcomer_secret(sealed)?;
+                        if !accept(&key) {
+                            return Err(EngineError::NotTheInvitedSpace(space.clone()));
+                        }
+                        Some(key)
+                    }
+                    None => None,
+                };
+                Ok((group, key))
+            });
+        let (mut group, topic_key) = match joined {
+            Ok(joined) => joined,
             Err(e) => {
                 // The failed attempt consumed the in-memory key material (and may
                 // have touched it): restore the join from its durable record.
@@ -160,9 +213,14 @@ impl<S: EngineStore> Engine<S> {
                     self.spaces
                         .insert(space.clone(), SpaceEntry::Joining(Box::new(revived)));
                 }
-                return Err(e.into());
+                return Err(e);
             }
         };
+        // A sealed topic key is saved BEFORE the group state, so a revived member
+        // always has it (as the runner does for a direct join).
+        if let Some(key) = &topic_key {
+            self.store.save_topic_key(space, key)?;
+        }
         self.save_new_group(space, &mut group)?;
         self.store
             .delete_membership(MembershipSlot::PendingJoin, space)?;
@@ -192,7 +250,7 @@ impl<S: EngineStore> Engine<S> {
         // Establish the sync baseline for the just-joined space (a no-op flip: we
         // joined at the current epoch with nothing pending).
         self.emit_sync_if_changed(space, &mut step);
-        Ok(step)
+        Ok((step, topic_key))
     }
 
     /// Leave `space`, purging ALL local state for it: in-memory membership (any

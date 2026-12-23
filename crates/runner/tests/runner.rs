@@ -130,6 +130,8 @@ async fn join(
         invite,
         name: "joiner".into(),
         note: String::new(),
+        relay: None,
+        topic_check: None,
     };
     h.join_space_with(ch.clone(), bootstrap, ticket).await
 }
@@ -4406,6 +4408,8 @@ async fn invites_v2_approval_mode_admits_after_approval() {
         invite: Some(seed),
         name: "Bob".into(),
         note: "from the meetup".into(),
+        relay: None,
+        topic_check: None,
     };
     timeout(
         T,
@@ -4472,4 +4476,88 @@ async fn invites_v2_approval_mode_admits_after_approval() {
         .expect("a context");
     assert!(context.approved.is_empty(), "the approval was consumed");
     assert_eq!(context.invites[0].uses, 1);
+}
+
+/// Anyone who sees a joiner's KeyPackage can welcome it into a group of their
+/// own. The invite's topic check makes the joiner refuse a direct Welcome whose
+/// topic key is not the invited space's (docs/relay.md §8): here the check is
+/// wrong, which is what a fake group's Welcome looks like to the joiner. With the
+/// genuine check another joiner of the same invite gets in.
+#[tokio::test]
+async fn a_welcome_failing_the_invites_topic_check_is_refused() {
+    init_tracing();
+    let ch = SpaceId([0x3c; 32]);
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let c = spawn_peer("carol").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut c_events = c.handle.events().expect("c events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, a.handle.create_space_as(ch.clone(), "checked"))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    let seed = timeout(
+        T,
+        a.handle.create_invite(ch.clone(), InviteOptions::default()),
+    )
+    .await
+    .expect("invite timeout")
+    .expect("invite ok");
+    wait_for(&mut a_events, "invite landed", |e| {
+        matches!(e, EngineEvent::SpaceContextChanged { space, context } if space == &ch && context.invites.len() == 1)
+    })
+    .await;
+    let check = timeout(T, a.handle.invite_check(ch.clone()))
+        .await
+        .expect("check timeout")
+        .expect("check ok")
+        .expect("A holds the topic key");
+
+    let wrong = JoinTicket {
+        invite: Some(seed),
+        name: "Bob".into(),
+        note: String::new(),
+        relay: None,
+        topic_check: Some([0u8; 32]),
+    };
+    timeout(
+        T,
+        b.handle
+            .join_space_with(ch.clone(), vec![a_addr.clone()], wrong.clone()),
+    )
+    .await
+    .expect("join timeout")
+    .expect("join ok");
+    // A admits B and sends the Welcome; B must refuse it.
+    wait_for(&mut a_events, "A admitted B", |e| {
+        matches!(e, EngineEvent::SpaceContextChanged { space, context }
+            if space == &ch && context.invites.first().is_some_and(|i| i.uses == 1))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        timeout(T, b.handle.epoch(ch.clone()))
+            .await
+            .unwrap()
+            .unwrap(),
+        None,
+        "a Welcome failing the topic check is never joined"
+    );
+
+    // Control: with the genuine check, the same invite's Welcome is joined.
+    let genuine = JoinTicket {
+        name: "Carol".into(),
+        topic_check: Some(check),
+        ..wrong
+    };
+    timeout(
+        T,
+        c.handle.join_space_with(ch.clone(), vec![a_addr], genuine),
+    )
+    .await
+    .expect("join timeout")
+    .expect("join ok");
+    wait_for(&mut c_events, "C joined", |e| is_joined(e, &ch)).await;
 }

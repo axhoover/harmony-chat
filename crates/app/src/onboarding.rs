@@ -96,7 +96,7 @@ fn PendingJoins() -> Element {
         section { class: "home-joining", aria_label: "Waiting to join",
             h3 { class: "home-joining-title", "Waiting to join" }
             p { class: "home-text",
-                "Someone already in the space has to be online to let you in. This keeps trying in the background, even after you restart."
+                "Someone already in the space has to let you in. If your invite included the space's relay, they can do that while you are offline; otherwise you both need to be online at the same time. This keeps trying in the background, even after you restart."
             }
             ul { class: "home-joining-list",
                 for space in joining.iter() {

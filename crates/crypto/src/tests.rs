@@ -1468,6 +1468,41 @@ fn the_guard_sees_adds_and_removes_and_can_refuse_them() {
     assert_eq!(group_b.group_size(), 3);
 }
 
+#[test]
+fn newcomer_secret_opens_only_in_the_same_group_and_epoch() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (mut group_a, group_b) = two_member_group(&a, &b);
+    let secret = [9u8; 32];
+    let sealed = group_a.seal_newcomer_secret(&secret).expect("seal");
+    assert_eq!(sealed.len(), crate::NEWCOMER_SEALED_LEN);
+    assert_eq!(
+        *group_b.open_newcomer_secret(&sealed).expect("open"),
+        secret
+    );
+    // Any flipped byte, a wrong length, or another group refuses it.
+    for i in [0, 9, 40, sealed.len() - 1] {
+        let mut bad = sealed.clone();
+        bad[i] ^= 1;
+        assert!(group_b.open_newcomer_secret(&bad).is_err(), "byte {i}");
+    }
+    assert!(group_b.open_newcomer_secret(&sealed[1..]).is_err());
+    let (_, other_b, _) = three_member_group(&a, &b, &c);
+    assert!(other_b.open_newcomer_secret(&sealed).is_err());
+    // A later epoch can no longer open it (the key is per epoch).
+    group_a.self_update(&a.signer).expect("stage");
+    group_a.merge_pending().expect("merge");
+    assert!(matches!(
+        group_a.open_newcomer_secret(&sealed),
+        Err(CryptoError::SignalEpochUnknown(_))
+    ));
+    // It is not a state bundle or a signal either.
+    let mut group_b = group_b;
+    assert!(group_b.open_bundle(&sealed).is_err());
+    assert!(group_b.open_signal(&sealed).is_err());
+}
+
 /// RFC 9420 §5.3.1: when a commit's update path REPLACES a member's credential,
 /// the application must check that the new credential is a valid successor of
 /// the old one. Harmony never changes a leaf's account, so a member must not be
