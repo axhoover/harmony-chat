@@ -26,7 +26,7 @@
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use harmony_core_types::{DepotAccess, SpaceId};
+use harmony_core_types::{InviteRelay, SpaceId};
 use harmony_transport::PeerAddr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -53,7 +53,9 @@ pub struct Invite {
     /// request then also waits there, so a member who comes online later admits
     /// the joiner even if the two are never online together. Anyone holding the
     /// link can reach that folder (never read it): see the docs' threat model.
-    pub relay: Option<DepotAccess>,
+    /// It also carries a check on the space's topic key, so a Welcome into any
+    /// other group is refused.
+    pub relay: Option<InviteRelay>,
 }
 
 /// The invite-link format version (3 = invites v2 plus the optional relay link).
@@ -122,7 +124,11 @@ pub fn decode(s: &str) -> Result<Invite, InviteError> {
     }
     // A relay link that fails the same checks as a space's relay (https, never a
     // Nextcloud account URL) is dropped: the join still goes peer to peer.
-    if invite.relay.as_ref().is_some_and(|r| r.validate().is_err()) {
+    if invite
+        .relay
+        .as_ref()
+        .is_some_and(|r| r.access.validate().is_err())
+    {
         invite.relay = None;
     }
     Ok(invite)
@@ -152,11 +158,14 @@ mod tests {
         }
     }
 
-    fn relay(url: &str) -> DepotAccess {
-        DepotAccess {
-            url: url.into(),
-            username: "anonymous".into(),
-            password: "share-pass".into(),
+    fn relay(url: &str) -> InviteRelay {
+        InviteRelay {
+            access: harmony_core_types::DepotAccess {
+                url: url.into(),
+                username: "anonymous".into(),
+                password: "share-pass".into(),
+            },
+            topic_check: [3; 32],
         }
     }
 

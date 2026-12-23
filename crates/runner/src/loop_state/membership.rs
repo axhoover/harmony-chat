@@ -260,6 +260,19 @@ impl LoopState {
             tracing::warn!(space = ?space, "welcome for a channel we are already in; ignored");
             return;
         }
+        // An invite with a relay link also carries a check on the real space's
+        // topic key: a Welcome into any other group is refused (docs/relay.md §8).
+        if let Some(relay) = self
+            .admission
+            .tickets
+            .get(&space)
+            .and_then(|t| t.relay.as_ref())
+        {
+            if harmony_depot::topic_check(&topic_key.0, &space.0) != relay.topic_check {
+                tracing::warn!(space = ?space, "welcome for another group than the invited space; ignored");
+                return;
+            }
+        }
         if let Err(e) = engine.save_topic_key(&space, &topic_key.0) {
             tracing::warn!(error = %e, space = ?space, "could not persist topic key; welcome not applied");
             return;

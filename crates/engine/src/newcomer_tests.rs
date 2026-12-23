@@ -6,7 +6,7 @@ use harmony_core_types::SpaceId;
 use harmony_identity::Keystore;
 use harmony_store::MemoryStore;
 
-use crate::{Engine, EngineConfig, EngineStep, KeyExchange};
+use crate::{Engine, EngineConfig, EngineError, EngineStep, KeyExchange};
 
 fn node(name: &str) -> Engine<MemoryStore> {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -74,7 +74,7 @@ fn a_sealed_topic_key_opens_while_joining_and_is_saved() {
         "never in the clear"
     );
     let (_, key) = b
-        .join_from_sealed_welcome(&space, &welcome, &sealed, 6_000)
+        .join_from_sealed_welcome(&space, &welcome, &sealed, &|_| true, 6_000)
         .expect("join");
     assert_eq!(key, topic);
     assert_eq!(b.topic_key(&space).expect("load"), Some(topic));
@@ -94,7 +94,7 @@ fn a_bad_sealed_key_fails_the_join_and_keeps_it_pending() {
         *last ^= 1;
     }
     assert!(b
-        .join_from_sealed_welcome(&space, &welcome, &bad, 6_000)
+        .join_from_sealed_welcome(&space, &welcome, &bad, &|_| true, 6_000)
         .is_err());
     assert!(b.epoch(&space).is_none());
     assert_eq!(b.topic_key(&space).expect("load"), None);
@@ -110,10 +110,33 @@ fn a_bad_sealed_key_fails_the_join_and_keeps_it_pending() {
                 }
                 good
             },
+            &|k| *k == [5u8; 32],
             6_000,
         )
         .expect("join with the genuine key");
     assert_eq!(key, [5u8; 32]);
+}
+
+#[test]
+fn a_welcome_into_another_group_than_the_invited_one_is_refused() {
+    // Anyone holding the invite can welcome our KeyPackage into a group of its
+    // own; the invite's topic-key check is what tells the real space apart.
+    let space = SpaceId::from_label("s");
+    let mut a = node("alice");
+    let mut b = node("bob");
+    a.create_space(&space, "test").expect("create");
+    a.save_topic_key(&space, &[5u8; 32]).expect("save key");
+    let (welcome, sealed) = admit(&mut a, &mut b, &space);
+    let sealed = sealed.expect("sealed");
+    let refused =
+        b.join_from_sealed_welcome(&space, &welcome, &sealed, &|k| *k == [9u8; 32], 6_000);
+    assert!(matches!(refused, Err(EngineError::NotTheInvitedSpace(_))));
+    assert!(b.epoch(&space).is_none());
+    assert_eq!(b.topic_key(&space).expect("load"), None);
+    // Still joining: the matching check accepts the same Welcome.
+    b.join_from_sealed_welcome(&space, &welcome, &sealed, &|k| *k == [5u8; 32], 6_000)
+        .expect("join");
+    assert!(b.epoch(&space).is_some());
 }
 
 #[test]

@@ -66,6 +66,17 @@ fn first16(hash: [u8; 32]) -> [u8; 16] {
     out
 }
 
+/// The check an invite carries on `space`'s topic key (`InviteRelay::topic_check`):
+/// a joiner accepts a relay Welcome only if the topic key sealed in it matches.
+/// One-way, and under its own context, so it reveals nothing about the key or the
+/// space's folder name.
+pub fn topic_check(topic_key: &[u8; 32], space: &[u8; 32]) -> [u8; 32] {
+    let mut input = [0u8; 64];
+    input[..32].copy_from_slice(topic_key);
+    input[32..].copy_from_slice(space);
+    blake3::derive_key("harmony-chat 2026-12-23 invite topic check v1", &input)
+}
+
 /// The keys and names of ONE invite's join folder.
 #[derive(Clone)]
 pub struct JoinKeys {
@@ -536,6 +547,15 @@ mod tests {
             name: "Bob".into(),
             note: "hi".into(),
         }
+    }
+
+    #[test]
+    fn the_topic_check_binds_key_and_space() {
+        let check = topic_check(&[1; 32], &[2; 32]);
+        assert_eq!(check, topic_check(&[1; 32], &[2; 32]));
+        assert_ne!(check, topic_check(&[3; 32], &[2; 32]));
+        assert_ne!(check, topic_check(&[1; 32], &[4; 32]));
+        assert_ne!(check, [1; 32]);
     }
 
     #[test]

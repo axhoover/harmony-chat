@@ -254,12 +254,27 @@ an invite holder:
 - a status or a claim carries no authority. A joiner shows a status but never ends its join
   on one; a forged claim only delays the join until it goes stale.
 
+**A Welcome into the wrong group.** A KeyPackage can be welcomed into ANY MLS group, and the
+joiner's KeyPackage sits in the join folder, so an invite holder could write a Welcome into
+a group of its own that claims to be the space, and the joiner would then post there. So an
+invite with the relay link also carries `topic_check` = BLAKE3 derive-key
+(`"harmony-chat 2026-12-23 invite topic check v1"`, topic key ‖ space id)
+(`harmony_core_types::InviteRelay`, `harmony_depot::topic_check`), and the joiner accepts a
+Welcome, from the relay or a direct one, only if the topic key it opens matches
+(`Engine::join_from_sealed_welcome`'s check refuses with `EngineError::NotTheInvitedSpace`
+and leaves the join pending). The check reveals nothing about the topic key, and only
+someone who knows the key (a member, or a removed member: residual, DEFERRED.md #120) can
+build a fake group that passes it. An invite WITHOUT the relay link has no check; its
+direct path accepts a Welcome from whichever contact answers, as before (relay joins add no
+new exposure there).
+
 **What a leaked invite allows.** Before relay joins, a leaked invite let its holder ask to
 join (and be admitted, unless the invite needs approval) and see the space's card. With the
 relay link in it, the holder can also do what a removed member can (§7): reach the folder,
 delete or fill it, and watch sizes and timing. It still cannot read anything: every file is
 sealed under the topic key (which reaches only admitted members) or the invite key (which
-protects only join requests). Revoking the invite stops members from reading its join
+protects only join requests), and a Welcome into a group of its own fails the invite's
+topic check (above). Revoking the invite stops members from reading its join
 folder, but does NOT take back the relay link: if an invite with the relay link leaked,
 replace the share link (§7). For a link you post publicly (the Discover list, a domain's
 records), turn the switch off.

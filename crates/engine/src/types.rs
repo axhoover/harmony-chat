@@ -761,6 +761,11 @@ pub enum EngineError {
     NoSpaceContext(SpaceId),
     #[error("no pending key package for channel {0:?}")]
     NotJoining(SpaceId),
+    /// A relay Welcome's topic key does not match the invite's check: the
+    /// Welcome is for a group someone else made, not the invited space
+    /// (docs/relay.md §8).
+    #[error("this welcome is not for the space the invite names: {0:?}")]
+    NotTheInvitedSpace(SpaceId),
     #[error("a commit is already in flight for channel {0:?}; finalize or resolve it first")]
     CommitInFlight(SpaceId),
     /// A commit (or the Welcome of an add) came out bigger than its carrier can

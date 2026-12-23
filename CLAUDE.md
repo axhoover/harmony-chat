@@ -612,7 +612,7 @@ that still binds new work:
   that. A removed member keeps the share link (availability, not confidentiality: docs/relay.md
   §7). Residuals: DEFERRED.md #120.
   **Joins through the relay (protocol v23, docs/relay.md §8).** An invite link (version 3) may
-  carry the relay link (`DepotAccess`; on by default per invite, Alex 2026-12-23, with a switch
+  carry the relay link (`InviteRelay { access, topic_check }`, from `RunnerHandle::invite_relay`; on by default per invite, Alex 2026-12-23, with a switch
   for public links). The joiner leaves its request in the invite's own join folder
   (`harmony_depot::join`, names and seal key from space id + invite key id); members scan the
   live invites' folders (`loop_state/depot_join.rs`), run the SAME `Engine::admission` and add
@@ -621,6 +621,9 @@ that still binds new work:
   goes into the folder in the clear: it rides sealed under the Welcome epoch's exporter
   (`KeyExchange::Welcome::newcomer_key`, `Engine::join_from_sealed_welcome`). Statuses and
   claims in a join folder are unauthenticated hints: never end a join or decide anything on one.
+  Any invite holder can welcome the joiner's KeyPackage into a FAKE group, so the joiner accepts
+  a Welcome (relay or direct) only if its topic key matches the invite's `topic_check`
+  (`harmony_depot::topic_check`; refused as `EngineError::NotTheInvitedSpace`, join kept).
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
   `Invite { version, space, secret, name, contacts, relay }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so

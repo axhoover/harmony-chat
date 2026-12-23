@@ -814,7 +814,7 @@ pub struct JoinTicket {
     /// The space's relay folder, if the invite link carried it (docs/relay.md
     /// §8): the join request also waits there, so a member who comes online
     /// later can admit us while we are offline.
-    pub relay: Option<harmony_core_types::DepotAccess>,
+    pub relay: Option<harmony_core_types::InviteRelay>,
 }
 
 impl std::fmt::Debug for JoinTicket {
@@ -904,6 +904,12 @@ pub(crate) enum Command {
     SpaceContext {
         space: SpaceId,
         reply: oneshot::Sender<Option<harmony_core_types::SpaceContext>>,
+    },
+    /// What an invite to `space` carries for a join through its relay, if it
+    /// has one (docs/relay.md §8).
+    InviteRelay {
+        space: SpaceId,
+        reply: oneshot::Sender<Option<harmony_core_types::InviteRelay>>,
     },
     /// Try a relay config for `space` without saving it (docs/relay.md): the
     /// folder must be dedicated to Harmony and writable.
@@ -1464,6 +1470,18 @@ impl RunnerHandle {
         space: SpaceId,
     ) -> Result<Option<harmony_core_types::SpaceContext>, RunnerError> {
         self.request(|reply| Command::SpaceContext { space, reply })
+            .await
+    }
+
+    /// What an invite link to `space` should carry so a newcomer can join through
+    /// the space's relay while nobody is online (docs/relay.md §8): the relay's
+    /// share link and a check on the space's topic key. `None` if the space has
+    /// no relay.
+    pub async fn invite_relay(
+        &self,
+        space: SpaceId,
+    ) -> Result<Option<harmony_core_types::InviteRelay>, RunnerError> {
+        self.request(|reply| Command::InviteRelay { space, reply })
             .await
     }
 

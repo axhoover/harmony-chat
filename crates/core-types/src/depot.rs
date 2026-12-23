@@ -234,6 +234,27 @@ impl DepotAccess {
     }
 }
 
+/// What an invite link carries for a join through the relay (docs/relay.md §8):
+/// how to reach the folder, and a CHECK on the space's topic key, so the joiner
+/// can tell a Welcome from the real space from one an invite holder made for a
+/// group of its own (anyone holding the invite can write into the join folder,
+/// and a KeyPackage can be welcomed into any group). The check is a one-way
+/// derivation of the topic key (`harmony_depot::join::topic_check`), which only
+/// members hold.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InviteRelay {
+    pub access: DepotAccess,
+    pub topic_check: [u8; 32],
+}
+
+impl std::fmt::Debug for InviteRelay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InviteRelay")
+            .field("access", &self.access)
+            .finish_non_exhaustive()
+    }
+}
+
 impl DepotConfig {
     /// The URL and login of this depot (what an invite link carries).
     pub fn access(&self) -> DepotAccess {

@@ -4,6 +4,9 @@
 use super::*;
 use harmony_store::MembershipSlot;
 
+/// Decides whether an opened newcomer topic key is the invited space's.
+type TopicKeyCheck<'a> = &'a dyn Fn(&[u8; 32]) -> bool;
+
 /// The durable form of a [`Joining`] entry (DEFERRED.md #8): the pending member's
 /// key material (PRIVATE keys, stored like group state) and its KeyPackage.
 #[derive(Serialize, Deserialize)]
@@ -145,16 +148,20 @@ impl<S: EngineStore> Engine<S> {
     /// newcomer exporter ([`KeyExchange::Welcome::newcomer_key`]). The key is
     /// opened from the joined group BEFORE anything is persisted and saved before
     /// the group state (the same crash-safe order as a direct join), and returned.
-    /// A key that does not open fails the join and leaves it in progress.
+    /// A key that does not open, or that `accept` refuses (the invite's check on
+    /// the real space's topic key: anyone holding the invite can welcome our
+    /// KeyPackage into a group of its own), fails the join and leaves it in
+    /// progress.
     pub fn join_from_sealed_welcome(
         &mut self,
         space: &SpaceId,
         welcome: &[u8],
         sealed_topic_key: &[u8],
+        accept: &dyn Fn(&[u8; 32]) -> bool,
         now_ms: u64,
     ) -> Result<(EngineStep, [u8; 32]), EngineError> {
         let (step, key) =
-            self.join_from_welcome_inner(space, welcome, Some(sealed_topic_key), now_ms)?;
+            self.join_from_welcome_inner(space, welcome, Some((sealed_topic_key, accept)), now_ms)?;
         let key = key.ok_or_else(|| EngineError::NotJoining(space.clone()))?;
         Ok((step, key))
     }
@@ -163,7 +170,7 @@ impl<S: EngineStore> Engine<S> {
         &mut self,
         space: &SpaceId,
         welcome: &[u8],
-        sealed_topic_key: Option<&[u8]>,
+        sealed_topic_key: Option<(&[u8], TopicKeyCheck<'_>)>,
         now_ms: u64,
     ) -> Result<(EngineStep, Option<[u8; 32]>), EngineError> {
         let joining = match self.spaces.remove(space) {
@@ -182,7 +189,13 @@ impl<S: EngineStore> Engine<S> {
             .and_then(|mut group| {
                 group.set_context_guard(super::space_context::context_guard);
                 let key = match sealed_topic_key {
-                    Some(sealed) => Some(*group.open_newcomer_secret(sealed)?),
+                    Some((sealed, accept)) => {
+                        let key = *group.open_newcomer_secret(sealed)?;
+                        if !accept(&key) {
+                            return Err(EngineError::NotTheInvitedSpace(space.clone()));
+                        }
+                        Some(key)
+                    }
                     None => None,
                 };
                 Ok((group, key))

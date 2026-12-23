@@ -46,10 +46,6 @@ fn memory_backends(relay: &Arc<MemoryBackend>) -> DepotBackends {
     }))
 }
 
-fn runner_config(relay: &Arc<MemoryBackend>) -> RunnerConfig {
-    runner_config_with(memory_backends(relay))
-}
-
 fn runner_config_with(depot_backends: DepotBackends) -> RunnerConfig {
     RunnerConfig {
         tick_interval: Duration::from_millis(50),
@@ -107,10 +103,6 @@ impl Started {
             _dir: dir,
         }
     }
-}
-
-async fn start(keystore: Keystore, store_path: &PathBuf, relay: &Arc<MemoryBackend>) -> Started {
-    start_with(keystore, store_path, memory_backends(relay)).await
 }
 
 async fn start_with(keystore: Keystore, store_path: &PathBuf, backends: DepotBackends) -> Started {
@@ -601,6 +593,12 @@ async fn a_newcomer_joins_through_the_relay_while_nobody_is_online() {
             if space == &ch && context.invites.len() == 2)
     })
     .await;
+    let invite_relay = a
+        .handle
+        .invite_relay(ch.clone())
+        .await
+        .expect("invite relay")
+        .expect("the space has a relay");
     let a_addr = a.handle.local_peer_addr();
     let mut a = Some(a);
     let mut b = Some(b);
@@ -618,7 +616,7 @@ async fn a_newcomer_joins_through_the_relay_while_nobody_is_online() {
                 invite: Some(seed),
                 name: "carol".into(),
                 note: "from the relay".into(),
-                relay: Some(relay_config(DepotMode::DepotAndPeers).access()),
+                relay: Some(invite_relay.clone()),
             },
         )
         .await
@@ -737,6 +735,12 @@ async fn an_approval_invite_through_the_relay_with_two_members_scanning() {
             if space == &ch && context.invites.len() == 2)
     })
     .await;
+    let invite_relay = a
+        .handle
+        .invite_relay(ch.clone())
+        .await
+        .expect("invite relay")
+        .expect("the space has a relay");
     // C's only listed contact is gone, so only the relay can carry its request.
     let gone = spawn_peer("dave", &relay).await;
     let gone_addr = gone.handle.local_peer_addr();
@@ -753,7 +757,7 @@ async fn an_approval_invite_through_the_relay_with_two_members_scanning() {
                 invite: Some(seed),
                 name: "carol".into(),
                 note: "let me in".into(),
-                relay: Some(relay_config(DepotMode::DepotOnly).access()),
+                relay: Some(invite_relay.clone()),
             },
         )
         .await
@@ -909,6 +913,12 @@ async fn real_webdav_a_newcomer_joins_while_nobody_is_online() {
     .await;
     // Let B read the invite commit from the relay before everyone leaves.
     tokio::time::sleep(Duration::from_secs(25)).await;
+    let invite_relay = a
+        .handle
+        .invite_relay(ch.clone())
+        .await
+        .expect("invite relay")
+        .expect("the space has a relay");
     let a_addr = a.handle.local_peer_addr();
     drop(a_events);
     drop(b_events);
@@ -926,7 +936,7 @@ async fn real_webdav_a_newcomer_joins_while_nobody_is_online() {
                 invite: Some(seed),
                 name: "carol".into(),
                 note: "via the real relay".into(),
-                relay: Some(config.access()),
+                relay: Some(invite_relay.clone()),
             },
         )
         .await

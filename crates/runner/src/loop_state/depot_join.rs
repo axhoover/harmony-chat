@@ -125,10 +125,11 @@ impl LoopState {
         let Some(ticket) = self.admission.tickets.get(space) else {
             return;
         };
-        let (Some(access), Some(seed)) = (ticket.relay.clone(), ticket.invite) else {
+        let (Some(relay), Some(seed)) = (ticket.relay.clone(), ticket.invite) else {
             return;
         };
-        let Some(client) = self.join_client(space, &access, InviteSecret::from_seed(seed).public())
+        let Some(client) =
+            self.join_client(space, &relay.access, InviteSecret::from_seed(seed).public())
         else {
             return;
         };
@@ -360,12 +361,27 @@ impl LoopState {
             self.withdraw_depot_join(&space);
             return;
         }
+        // Anyone holding the invite can write a Welcome here, and a KeyPackage can
+        // be welcomed into any group: only a topic key that matches the invite's
+        // check proves the Welcome is from the real space.
+        let Some(check) = self
+            .admission
+            .tickets
+            .get(&space)
+            .and_then(|t| t.relay.as_ref())
+            .map(|r| r.topic_check)
+        else {
+            return;
+        };
+        let space_bytes = space.0;
+        let accept = move |key: &[u8; 32]| harmony_depot::topic_check(key, &space_bytes) == check;
         // The topic key opens only from the joined group (it is sealed under the
         // Welcome's epoch), and the engine saves it before the group state.
         let (step, key) = match engine.join_from_sealed_welcome(
             &space,
             &welcome.welcome,
             &welcome.newcomer_key,
+            &accept,
             now_ms(),
         ) {
             Ok(joined) => joined,
