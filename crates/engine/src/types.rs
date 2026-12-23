@@ -401,7 +401,12 @@ pub enum EngineEvent {
     /// revocation of this device). The group can no longer send or read, so the
     /// host should leave `space` quietly (no `Leave`: we have no leaf to send it
     /// from) and tell the person. Emitted once, in place of `MembershipChanged`.
-    RemovedFromSpace { space: SpaceId, by: IdentityId },
+    /// `by` is `None` when the removal was found at startup
+    /// ([`crate::Engine::removed_spaces`]), where the remover is not known.
+    RemovedFromSpace {
+        space: SpaceId,
+        by: Option<IdentityId>,
+    },
     /// A foreign membership/self-update commit was applied; membership changed.
     MembershipChanged { space: SpaceId },
     /// `space`'s context (name, description, icon, invites, approvals) is now

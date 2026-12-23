@@ -1798,7 +1798,7 @@ fn a_removed_member_learns_it_was_removed() {
             _ => None,
         })
         .collect();
-    assert_eq!(removed, vec![(ch.clone(), a.id.clone())]);
+    assert_eq!(removed, vec![(ch.clone(), Some(a.id.clone()))]);
     assert_eq!(count(&at_b, is_membership_changed), 0);
     // A member that stays is not told it was removed.
     let finalized = a.engine.tick(60_000).expect("a finalizes");
@@ -1806,6 +1806,12 @@ fn a_removed_member_learns_it_was_removed() {
         .events
         .iter()
         .any(|e| matches!(e, EngineEvent::RemovedFromSpace { .. })));
+    assert!(a.engine.removed_spaces().is_empty());
+
+    // Stopped before the host left: a restart still finds the removal.
+    let (keystore, store) = b.engine.into_parts();
+    let b = Engine::new(keystore, store, config(), relay_instance()).expect("rebuild");
+    assert_eq!(b.removed_spaces(), vec![ch]);
 }
 
 // === 8. Inviter-side duplicate-member guard (the primitive the runner uses) ===

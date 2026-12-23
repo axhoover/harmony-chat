@@ -666,7 +666,7 @@ impl<S: EngineStore> Engine<S> {
                 self.finalize_pending(space, now_ms, step)?;
             }
             LiveAction::Lost { committer, intent } => {
-                if self.removed_us(space, &committer, step) {
+                if self.removed_us(space, &committer, step)? {
                     return Ok(());
                 }
                 // `mls` IS the winning foreign commit (crypto returns the inbound

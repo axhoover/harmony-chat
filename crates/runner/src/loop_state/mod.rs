@@ -197,6 +197,18 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // Offline invites (DEFERRED.md #8): resume joins still waiting for a Welcome
     // and Welcomes not delivered yet.
     state.resume_membership(&mut engine);
+    // A space whose stored group no longer seats us (removed while we were
+    // stopping): leave it quietly and tell the app, as if the removal were live.
+    let removed = engine.removed_spaces();
+    if !removed.is_empty() {
+        let mut step = EngineStep::default();
+        step.events.extend(
+            removed
+                .into_iter()
+                .map(|space| EngineEvent::RemovedFromSpace { space, by: None }),
+        );
+        state.drain(step).await;
+    }
     // Relays (docs/relay.md): start a link for every space whose context names one.
     state.sync_all_depots(&engine);
 

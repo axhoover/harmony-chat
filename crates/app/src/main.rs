@@ -992,8 +992,18 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
         if let EngineEvent::RemovedFromSpace { space, by } = &event {
             if ui.spaces.peek().contains(space) {
                 let name = space_label(ui, space);
-                let by = roles_ui::display_name(ui, by);
-                show_notice(ui, format!("{by} removed you from {name}."));
+                show_notice(
+                    ui,
+                    match by {
+                        Some(by) => {
+                            format!(
+                                "{} removed you from {name}.",
+                                roles_ui::display_name(ui, by)
+                            )
+                        }
+                        None => format!("You were removed from {name}."),
+                    },
+                );
             }
         }
         match event {
