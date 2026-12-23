@@ -122,11 +122,11 @@ impl<S: EngineStore> Engine<S> {
         for space in settle_ready {
             self.resolve_passive_settle(&space, now_ms, &mut step)?;
         }
-        // Hand the relay the CURRENT roster of every active space so commit
-        // retention can hold a commit until EVERY member (even one that joined but
-        // never originated) has acked past it — only the TTL reaps a vanished
-        // member. The roster crosses as plain IdentityIds; the relay never parses
-        // MLS. App-frame retention stays best-effort and ignores the roster.
+        // Hand the relay the CURRENT roster of every active space so retention can
+        // hold a frame (commit or application) until EVERY member (even one that
+        // joined but never originated) has acked past it — only the TTL or the byte
+        // cap reaps a vanished member's backlog. The roster crosses as plain
+        // IdentityIds; the relay never parses MLS.
         let rosters: HashMap<SpaceId, Vec<IdentityId>> = self
             .spaces
             .iter()
