@@ -1776,6 +1776,38 @@ fn membership_and_authorship_are_bound_to_the_keystore_identity() {
     assert!(received(&at_b).is_none(), "evicted B cannot read on");
 }
 
+/// A removed member is TOLD: applying the commit that removes this device emits
+/// `RemovedFromSpace` naming the remover (so the host can leave and say why),
+/// instead of a `MembershipChanged` that would leave a space it can no longer use.
+#[test]
+fn a_removed_member_learns_it_was_removed() {
+    let ch = space();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let removal = a.engine.remove_member(&ch, &b.id, 7_000).expect("remove b");
+    // B gets the commit live; a passive member settles it after the window.
+    let mut at_b = deliver_all(&removal, &mut b, &a.id, 7_100);
+    absorb(&mut at_b, b.engine.tick(60_000).expect("b settles"));
+    let removed: Vec<_> = at_b
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::RemovedFromSpace { space, by } => Some((space.clone(), by.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(removed, vec![(ch.clone(), a.id.clone())]);
+    assert_eq!(count(&at_b, is_membership_changed), 0);
+    // A member that stays is not told it was removed.
+    let finalized = a.engine.tick(60_000).expect("a finalizes");
+    assert!(!finalized
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::RemovedFromSpace { .. })));
+}
+
 // === 8. Inviter-side duplicate-member guard (the primitive the runner uses) ===
 
 /// The inviter dedup primitive: once B is a member, A recognizes B's key package

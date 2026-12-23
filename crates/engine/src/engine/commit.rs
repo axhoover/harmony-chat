@@ -192,6 +192,9 @@ impl<S: EngineStore> Engine<S> {
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
+        if self.removed_us(space, &committer, step) {
+            return Ok(());
+        }
         // Observe the WINNER so catch-up serves the converged commit, not a loser.
         self.observe_commit(space, &committer, now_ms, commit_bytes)?;
         self.persist_group(space)?;
@@ -207,6 +210,31 @@ impl<S: EngineStore> Engine<S> {
         // now at the converged epoch every peer can decrypt.
         self.flush_pending_sends(space, now_ms, step)?;
         Ok(())
+    }
+
+    /// Whether the commit by `committer` we just merged removed this device from
+    /// `space`. If so, emit [`EngineEvent::RemovedFromSpace`] and drop any queued
+    /// sends (they can never be encrypted now); the caller then skips the usual
+    /// after-commit work, which needs a seat in the group.
+    pub(super) fn removed_us(
+        &mut self,
+        space: &SpaceId,
+        committer: &IdentityId,
+        step: &mut EngineStep,
+    ) -> bool {
+        let active = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => a.group.is_active(),
+            _ => return false,
+        };
+        if active {
+            return false;
+        }
+        self.pending_sends.remove(space);
+        step.events.push(EngineEvent::RemovedFromSpace {
+            space: space.clone(),
+            by: committer.clone(),
+        });
+        true
     }
 
     /// Resolve a PASSIVE peer's same-epoch foreign-commit settle buffer at window

@@ -999,7 +999,7 @@ impl LoopState {
             }
             Internal::LeaveQuietly(space) => {
                 if let Err(e) = self.do_leave(engine, space.clone(), false).await {
-                    tracing::warn!(error = %e, space = ?space, "could not follow our account's leave");
+                    tracing::warn!(error = %e, space = ?space, "could not leave quietly");
                 }
             }
             Internal::ConnectivityUp(space) => {
@@ -1146,12 +1146,13 @@ impl LoopState {
                     tracing::warn!(space = ?space, "could not queue a deleted space's hang-up");
                 }
                 EngineEvent::AccountLeftSpace(space)
+                | EngineEvent::RemovedFromSpace { space, .. }
                     if self
                         .internal_tx
                         .try_send(Internal::LeaveQuietly(space.clone()))
                         .is_err() =>
                 {
-                    tracing::warn!(space = ?space, "could not queue our account's leave");
+                    tracing::warn!(space = ?space, "could not queue a quiet leave");
                 }
                 _ => {}
             }

@@ -397,6 +397,11 @@ pub enum EngineEvent {
     /// Leaving is per account, so the host should leave `space` on this device
     /// too, WITHOUT sending another `Leave`.
     AccountLeftSpace(SpaceId),
+    /// A commit by `by` removed THIS device from `space` (a kick, a ban, or a
+    /// revocation of this device). The group can no longer send or read, so the
+    /// host should leave `space` quietly (no `Leave`: we have no leaf to send it
+    /// from) and tell the person. Emitted once, in place of `MembershipChanged`.
+    RemovedFromSpace { space: SpaceId, by: IdentityId },
     /// A foreign membership/self-update commit was applied; membership changed.
     MembershipChanged { space: SpaceId },
     /// `space`'s context (name, description, icon, invites, approvals) is now

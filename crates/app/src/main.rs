@@ -987,6 +987,15 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 show_notice(ui, format!("{by} deleted the space {name}."));
             }
         }
+        // Someone removed us (a kick or a ban): the runner leaves the space
+        // quietly and its `SpaceLeft` clears it; say why it went away.
+        if let EngineEvent::RemovedFromSpace { space, by } = &event {
+            if ui.spaces.peek().contains(space) {
+                let name = space_label(ui, space);
+                let by = roles_ui::display_name(ui, by);
+                show_notice(ui, format!("{by} removed you from {name}."));
+            }
+        }
         match event {
             EngineEvent::MessageReceived(message) => {
                 let space = message.space.clone();
@@ -1703,7 +1712,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             EngineEvent::DeviceSignedOut => ui.account_alert.set(Some(AccountAlert::SignedOut)),
             // Another of our devices left a space: the runner leaves it here too and
             // the resulting `SpaceLeft` clears the UI.
-            EngineEvent::AccountLeftSpace(_) => {}
+            EngineEvent::AccountLeftSpace(_) | EngineEvent::RemovedFromSpace { .. } => {}
         }
     }
 }
