@@ -663,3 +663,122 @@ async fn a_newcomer_joins_through_the_relay_while_nobody_is_online() {
     c2.handle.shutdown().await;
     timeout(T, c2.join).await.expect("c2 ended").expect("clean");
 }
+
+async fn wait_long(rx: &mut StateEvents, label: &str, pred: impl Fn(&EngineEvent) -> bool) {
+    timeout(Duration::from_secs(120), async {
+        loop {
+            match rx.recv().await {
+                Some(ev) if pred(&ev) => return,
+                Some(_) => continue,
+                None => panic!("event stream closed before {label}"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {label}"));
+}
+
+/// An invite that needs approval, used through the relay while TWO members scan
+/// it: the request shows as waiting for approval, a member approves, and exactly
+/// one of the two admits (the claim), with C never reachable directly (its only
+/// contact is gone).
+#[tokio::test]
+async fn an_approval_invite_through_the_relay_with_two_members_scanning() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
+    let relay = Arc::new(MemoryBackend::new());
+    // The relay's clock runs (commits read from it apply once its commit window
+    // has passed by the SERVER's clock).
+    let clock = {
+        let relay = Arc::clone(&relay);
+        tokio::spawn(async move {
+            let start = std::time::Instant::now();
+            loop {
+                let elapsed = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                relay.set_now(1_000_000 + elapsed);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    };
+    let (ch, a, mut a_events, b, b_events) =
+        space_with_relay(&relay, DepotMode::DepotOnly).await;
+    let seed = a
+        .handle
+        .create_invite(
+            ch.clone(),
+            InviteOptions {
+                valid_for_ms: None,
+                approval: true,
+                ..InviteOptions::default()
+            },
+        )
+        .await
+        .expect("invite");
+    wait_for(&mut a_events, "the invite landed", |e| {
+        matches!(e, EngineEvent::SpaceContextChanged { space, context }
+            if space == &ch && context.invites.len() == 2)
+    })
+    .await;
+    // C's only listed contact is gone, so only the relay can carry its request.
+    let gone = spawn_peer("dave", &relay).await;
+    let gone_addr = gone.handle.local_peer_addr();
+    let mut gone = Some(gone);
+    let _ = stop(&mut gone).await;
+
+    let c = spawn_peer("carol", &relay).await;
+    let mut c_events = c.handle.events().expect("c events");
+    c.handle
+        .join_space_with(
+            ch.clone(),
+            vec![gone_addr],
+            JoinTicket {
+                invite: Some(seed),
+                name: "carol".into(),
+                note: "let me in".into(),
+                relay: Some(relay_config(DepotMode::DepotOnly).access()),
+            },
+        )
+        .await
+        .expect("join");
+    wait_long(&mut c_events, "C told it waits for approval", |e| {
+        matches!(e, EngineEvent::JoinAwaitingApproval { space } if space == &ch)
+    })
+    .await;
+    // A member logged the request for the others to see.
+    let requested = |e: &EngineEvent| {
+        matches!(e, EngineEvent::MessageReceived(m) if matches!(m.content, Content::Admission(_)))
+    };
+    wait_long(&mut a_events, "a request logged", requested).await;
+    a.handle
+        .edit_space_context(ch.clone(), ContextEdit::Approve(c.id.clone()))
+        .await
+        .expect("approve");
+    wait_long(&mut c_events, "C joined after approval", |e| {
+        matches!(e, EngineEvent::SpaceJoined(s) if s == &ch)
+    })
+    .await;
+    // Both members agree C is in (one add, applied by both).
+    drop(b_events);
+    for (peer, who) in [(&a, "A"), (&b, "B")] {
+        timeout(Duration::from_secs(60), async {
+            loop {
+                let members = peer.handle.members(ch.clone()).await.expect("members");
+                if members.contains(&c.id) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{who} never saw C as a member"));
+    }
+    // Exactly one Welcome was written.
+    assert_eq!(join_files(&relay, "w").len(), 0, "C withdrew it once in");
+    for peer in [a, b, c] {
+        peer.handle.shutdown().await;
+        timeout(T, peer.join).await.expect("ended").expect("clean");
+    }
+    clock.abort();
+}
