@@ -574,7 +574,7 @@ pub(crate) fn SpaceIconPicker(space: SpaceId) -> Element {
     let choose = move |_| {
         let space = upload_space.clone();
         spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new()
+            let Some(file) = crate::file_dialog::AsyncFileDialog::new()
                 .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
                 .set_title("Choose a picture for this space")
                 .pick_file()
