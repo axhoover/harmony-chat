@@ -912,8 +912,8 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
     engine records it per `(channel, identity)`, reorder-guarded by `sent_ms`, and emits a flip-only
     `EngineEvent::StatusChanged`; the runner re-advertises on (re)connect + the version cadence; the app
     persists the choice in `Settings.{status_state,status_custom}`, colours the members dot
-    (`helpers::member_dot`), shows the custom line, and surfaces a subtle once-per-transition "X went offline"
-    feed line (`build_feed`). DEFERRED / chosen edges to revisit:
+    (`helpers::member_dot`), shows the custom line (the "X went offline" feed line was removed 2026-12-24 at
+    Alex's request: presence puts nothing in the feed). DEFERRED / chosen edges to revisit:
     - **App RETAINS a peer's last status across an offline blip** (rather than the dispatch's literal "clear on
       offline"): the combine logic (`member_dot`) HIDES the overlay while offline (offline wins), and the stored
       value is dropped only on `ChannelLeft`. This is deliberate — the engine's `StatusChanged` is FLIP-ONLY, so

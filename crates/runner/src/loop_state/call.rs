@@ -582,6 +582,8 @@ impl LoopState {
         // clears the space's speaking set on end_call / leave).
         self.call.speaking.remove(&space);
         self.call.self_vad.remove(&space);
+        // A phone that left the screen during the call goes offline now.
+        self.goodbye_if_off_screen(engine).await;
     }
 
     /// Broadcast a voice-call presence transition ([`CallEvent`]) on the message plane

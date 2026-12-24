@@ -499,6 +499,68 @@ fn CallPanel() -> Element {
     }
 }
 
+/// The active call on a PHONE (and any window too narrow to show the channel list):
+/// a strip under the top bar with where the call is, Mute and Leave, so nobody has to
+/// open the drawer to hang up. CSS shows it only where the side pane, which holds the
+/// [`CallPanel`], is a drawer. Tapping the call's name goes to its voice channel.
+#[component]
+pub(crate) fn CallStrip() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(space) = ui.calls.read().iter().next().cloned() else {
+        return rsx! {};
+    };
+    let room = ui.call_rooms.read().get(&space).copied();
+    let people = room.map_or(0, |room| call_room_members(ui, &space, &room).len());
+    let room_name = {
+        let models = ui.models.read();
+        room.and_then(|room| {
+            models
+                .get(&space)
+                .and_then(|m| m.channels.get(&room))
+                .map(|c| c.name.clone())
+        })
+        .unwrap_or_else(|| harmony_core_types::ChannelId::GENERAL_NAME.to_string())
+    };
+    let open_space = space.clone();
+    let here = room.is_some_and(|room| {
+        ui.selected.read().as_ref() == Some(&space)
+            && crate::helpers::channel_in_view(
+                &ui.selected_channel.read(),
+                &ui.models.read(),
+                &space,
+            ) == room
+    });
+    let who = if people == 1 {
+        "just you".to_string()
+    } else {
+        format!("{people} here")
+    };
+    let label = format!("In a call in {room_name}, {who}. Go to the call");
+    rsx! {
+        section { class: "call-strip", aria_label: "Voice call",
+            button {
+                class: "call-strip-open",
+                "aria-label": "{label}",
+                "aria-current": if here { "page" } else { "false" },
+                onclick: move |_| {
+                    if let Some(room) = room {
+                        select_channel(ui, open_space.clone(), room);
+                    } else {
+                        select_space(ui, open_space.clone());
+                    }
+                },
+                span { class: "call-panel-dot", aria_hidden: "true" }
+                Icon { name: IconName::Volume, size: 16 }
+                span { class: "call-strip-room", "{room_name}" }
+                span { class: "call-strip-count", "{who}" }
+            }
+            div { class: "call-strip-controls",
+                crate::CallControls { space }
+            }
+        }
+    }
+}
+
 /// Your own avatar, name and status, with Settings beside it.
 #[component]
 fn UserPanel() -> Element {

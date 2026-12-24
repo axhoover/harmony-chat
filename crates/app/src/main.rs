@@ -34,6 +34,8 @@ mod feed;
 mod icons;
 mod inbox;
 mod invite;
+#[cfg(target_os = "ios")]
+mod ios_keyboard;
 mod keyboard;
 mod layout;
 mod nav;
@@ -57,7 +59,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
+use dioxus::desktop::{use_asset_handler, Config, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
@@ -163,9 +165,14 @@ fn main() {
 
     let window = WindowBuilder::new()
         .with_title("harmony")
-        .with_window_icon(window_icon())
-        .with_inner_size(LogicalSize::new(1280.0, 800.0))
-        .with_min_inner_size(LogicalSize::new(760.0, 480.0));
+        .with_window_icon(window_icon());
+    // On iOS tao gives the window (and so the webview) these sizes too, which put the
+    // page in a 1280x800 frame on a phone: the content sat off screen and the phone
+    // showed only the background. iOS keeps the screen's size.
+    #[cfg(not(target_os = "ios"))]
+    let window = window
+        .with_inner_size(dioxus::desktop::LogicalSize::new(1280.0, 800.0))
+        .with_min_inner_size(dioxus::desktop::LogicalSize::new(760.0, 480.0));
 
     let config = Config::new()
         .with_window(window)
@@ -179,6 +186,8 @@ fn main() {
     // iPhone (docs/ios.md): the page runs edge to edge and `ios.css` keeps it inside the
     // safe area and above the keyboard; `touch.rs` adds the swipes. The window sizes
     // above are ignored on iOS.
+    #[cfg(target_os = "ios")]
+    ios_keyboard::hide_form_accessory_bar();
     #[cfg(target_os = "ios")]
     let config = config.with_custom_head(format!("{IOS_HEAD}<script>{}</script>", touch::SWIPE_JS));
 
@@ -199,13 +208,54 @@ const IOS_HEAD: &str = r#"<meta name="viewport" content="width=device-width, ini
   root.dataset.platform = "ios";
   const vv = window.visualViewport;
   if (!vv) return;
+  // Measured on an iPhone (iOS 27): with the keyboard up `visualViewport.height` drops to
+  // what is left (475 of 844) while `innerHeight` stays at 844, but the resize event can
+  // come before the keyboard has finished sliding in, so one reading at the event saw no
+  // keyboard and the composer stayed under it. Re-measure for a second after every event
+  // and after focus moves, and keep the last value that differs.
+  let last = -1;
   const update = () => {
-    const covered = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
-    root.style.setProperty("--keyboard-inset", covered + "px");
+    const covered = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+    if (covered !== last) {
+      last = covered;
+      root.style.setProperty("--keyboard-inset", covered + "px");
+    }
     if (vv.offsetTop > 0) window.scrollTo(0, 0);
   };
-  vv.addEventListener("resize", update);
-  vv.addEventListener("scroll", update);
+  let settle = 0;
+  const soon = () => {
+    update();
+    clearInterval(settle);
+    let n = 0;
+    settle = setInterval(() => { update(); if (++n >= 10) clearInterval(settle); }, 100);
+  };
+  vv.addEventListener("resize", soon);
+  vv.addEventListener("scroll", soon);
+  window.addEventListener("resize", soon);
+  document.addEventListener("focusin", soon);
+  document.addEventListener("focusout", soon);
+  update();
+
+  // Put the keyboard away by tapping the messages or dragging them up or down, as in
+  // other chat apps (there is no Done bar: `ios_keyboard.rs`). A sideways move is left
+  // to the swipes (`touch.rs`), and buttons in the feed still work after the blur.
+  let t = null;
+  const typing = () => {
+    const a = document.activeElement;
+    return !!a && (a.tagName === "TEXTAREA" || a.tagName === "INPUT" || a.isContentEditable);
+  };
+  const dismiss = () => { if (typing()) document.activeElement.blur(); t = null; };
+  document.addEventListener("touchstart", (e) => {
+    t = e.target instanceof Element && e.target.closest(".feed") && e.touches.length === 1
+      ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null;
+  }, { passive: true });
+  document.addEventListener("touchmove", (e) => {
+    if (!t) return;
+    const dx = e.touches[0].clientX - t.x, dy = e.touches[0].clientY - t.y;
+    if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) dismiss();
+    else if (Math.abs(dx) > 10) t = null;
+  }, { passive: true });
+  document.addEventListener("touchend", () => { if (t) dismiss(); }, { passive: true });
 })();
 </script>"#;
 
@@ -255,7 +305,7 @@ fn App() -> Element {
         members: use_signal(HashMap::new),
         presence: use_signal(HashMap::new),
         member_status: use_signal(HashMap::new),
-        offline_notices: use_signal(HashMap::new),
+        feed_notices: use_signal(HashMap::new),
         files_held: use_signal(HashSet::new),
         file_state: use_signal(HashMap::new),
         notice: use_signal(|| None),
@@ -1378,7 +1428,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.members.write().remove(&space);
                 ui.presence.write().remove(&space);
                 ui.member_status.write().remove(&space);
-                ui.offline_notices.write().remove(&space);
+                ui.feed_notices.write().remove(&space);
                 ui.connections.write().remove(&space);
                 ui.syncing.write().remove(&space);
                 ui.applying.write().remove(&space);
@@ -1552,34 +1602,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 {
                     watching::on_share_changed(ui, &space, &identity, false);
                 }
-                // Were they ONLINE before this event? (Read before the insert below.)
-                // Only a genuine online→offline transition surfaces the offline notice;
-                // a first-ever "offline" sighting (e.g. an opening goodbye) does not.
-                let was_online = ui
-                    .presence
-                    .peek()
-                    .get(&space)
-                    .and_then(|m| m.get(&identity))
-                    .copied();
                 // A peer that drops offline can no longer be in a call (it may have
                 // crashed without sending a Leave). Evict it from every call set so a
                 // phantom participant does not linger in the indicator count.
                 if !online {
-                    // Subtle, once-per-transition "X went offline" feed line. ONLY on a
-                    // real online→offline flip (no spam): a member we never saw online
-                    // gets no line, and a repeat offline event (presence is flip-only,
-                    // but be defensive) gets none either. Offline only — no "online" line.
-                    if was_online == Some(true) {
-                        ui.offline_notices
-                            .write()
-                            .entry(space.clone())
-                            .or_default()
-                            .push(OfflineNotice {
-                                wall_clock_ms: screen::now_ms(),
-                                identity: identity.clone(),
-                                kind: NoticeKind::WentOffline,
-                            });
-                    }
                     let mut map = ui.call_participants.write();
                     for set in map.values_mut() {
                         set.remove(&identity);
@@ -2548,6 +2574,8 @@ fn Shell() -> Element {
             nav::SidePane {}
             layout::PaneHandle { side: layout::PaneSide::Channels, drag: pane_drag }
             TopBar {}
+            // Phones and narrow windows: the call's Mute and Leave under the top bar.
+            nav::CallStrip {}
             Feed {}
             if with_members {
                 // An open thread of the selected space takes the members column.
@@ -2964,7 +2992,17 @@ fn ChannelRows(space: SpaceId) -> Element {
                                 class: "rail-channel-open",
                                 "aria-label": "{label}",
                                 "aria-current": if is_open { "page" } else { "false" },
-                                onclick: move |_| select_channel(ui, open_space.clone(), id),
+                                onclick: move |_| {
+                                    select_channel(ui, open_space.clone(), id);
+                                    // Discord-style: clicking a voice channel joins its
+                                    // call (moving from another call). Only a click
+                                    // does: opening the app on it or arrowing past it
+                                    // never starts a call.
+                                    if is_voice {
+                                        let space = open_space.clone();
+                                        spawn(async move { start_call(ui, &space, id).await });
+                                    }
+                                },
                             span { class: "rail-hash", "aria-hidden": "true", Icon { name: icon, size: 18 } }
                             span { class: "rail-name", title: "{name}", "{name}" }
                             // The compact (folded) list shows the name's first letters
@@ -3192,6 +3230,9 @@ fn TopBar() -> Element {
     // Phones (≤ 559 px): the search field folds into a button and, opened, takes the
     // whole bar.
     let mut searching = use_signal(|| false);
+    // Phones (≤ 559 px): members, pins, the inbox and "about this space" fold into
+    // one "More" menu, so the bar keeps only search and that button on the right.
+    let mut more_open = use_signal(|| false);
     let popover_open = *ui.status_popover.read();
     let nav_open = *ui.nav_drawer.read();
     let members_open = *ui.members_drawer.read();
@@ -3282,7 +3323,10 @@ fn TopBar() -> Element {
                         }
                         if let Some(state) = state {
                             button {
-                                class: "status-chip {tone_class(state.tone())}",
+                                // "Only you are here" is not news on a phone's
+                                // narrow bar: CSS hides it there (it stays in
+                                // More → About this space, with its Invite button).
+                                class: if state == status::SpaceStatus::Alone { "status-chip alone {tone_class(state.tone())}" } else { "status-chip {tone_class(state.tone())}" },
                                 title: "{state.detail(inputs.relay)}",
                                 aria_expanded: "{popover_open}",
                                 onclick: move |_| ui.status_popover.clone().set(!popover_open),
@@ -3392,6 +3436,107 @@ fn TopBar() -> Element {
                     aria_pressed: "{members_compact}",
                     onclick: move |_| layout::toggle_compact(ui, layout::PaneSide::Members),
                     Icon { name: IconName::PanelRight, size: 20 }
+                }
+            }
+            // Phones only (CSS): one menu for what wider windows show as separate
+            // buttons. It sits BEFORE the bell, so CSS can hide the bell after it.
+            if has_space {
+                div { class: "topbar-more-wrap",
+                    button {
+                        class: "topbar-more",
+                        title: "More",
+                        aria_label: if total_mentions > 0 { format!("More, {total_mentions} unread mentions and direct messages") } else { "More".to_string() },
+                        aria_haspopup: "menu",
+                        aria_expanded: "{more_open()}",
+                        onclick: move |_| more_open.set(!more_open()),
+                        Icon { name: IconName::More, size: 20 }
+                        if total_mentions > 0 {
+                            span { class: "topbar-bell-badge", aria_hidden: "true", "{mention_label}" }
+                        }
+                    }
+                    if more_open() {
+                        div {
+                            class: "context-menu-scrim topbar-more-scrim",
+                            aria_hidden: "true",
+                            onclick: move |_| more_open.set(false),
+                        }
+                        div {
+                            class: "context-menu topbar-more-menu",
+                            id: "topbar-more-menu",
+                            role: "menu",
+                            aria_label: "More",
+                            onkeydown: move |e| {
+                                if a11y::is_escape(&e) {
+                                    more_open.set(false);
+                                }
+                            },
+                            a11y::FocusScope { id: "topbar-more-menu", kind: a11y::ScopeKind::Menu }
+                            button {
+                                class: "context-menu-item",
+                                role: "menuitem",
+                                onclick: move |_| {
+                                    more_open.set(false);
+                                    ui.nav_drawer.clone().set(false);
+                                    ui.members_drawer.clone().set(true);
+                                },
+                                if let Some(person) = dm_person.clone() {
+                                    Icon { name: IconName::User, size: 18 }
+                                    "About {person}"
+                                } else {
+                                    Icon { name: IconName::Users, size: 18 }
+                                    "Members"
+                                }
+                            }
+                            button {
+                                class: "context-menu-item",
+                                role: "menuitem",
+                                onclick: move |_| {
+                                    more_open.set(false);
+                                    let mut panels = ui.community;
+                                    panels.write().pins = true;
+                                },
+                                Icon { name: IconName::Pin, size: 18 }
+                                "Pinned messages"
+                            }
+                            button {
+                                class: "context-menu-item",
+                                role: "menuitem",
+                                onclick: move |_| {
+                                    more_open.set(false);
+                                    ui.mention_inbox.clone().set(true);
+                                },
+                                Icon { name: IconName::Inbox, size: 18 }
+                                "Inbox"
+                                if total_mentions > 0 {
+                                    span { class: "topbar-more-count", "{mention_label}" }
+                                }
+                            }
+                            if dm_person.is_none() {
+                                button {
+                                    class: "context-menu-item",
+                                    role: "menuitem",
+                                    onclick: move |_| {
+                                        more_open.set(false);
+                                        ui.status_popover.clone().set(true);
+                                    },
+                                    Icon { name: IconName::Info, size: 18 }
+                                    "About this space"
+                                }
+                            }
+                            // The floating bug button would sit over the feed on
+                            // a phone, so there it lives here instead (CSS).
+                            button {
+                                class: "context-menu-item",
+                                role: "menuitem",
+                                onclick: move |_| {
+                                    more_open.set(false);
+                                    open_bug_report();
+                                },
+                                Icon { name: IconName::Bug, size: 18 }
+                                "Report a bug"
+                            }
+                        }
+                    }
                 }
             }
             // The mentions-inbox bell (#89): toggles the aggregated "your mentions"
@@ -5045,15 +5190,15 @@ fn Feed() -> Element {
     // messages, and cloning them on every render cost more than folding them.
     let messages = ui.messages.read();
     let list: &[Message] = messages.get(&space).map_or(&[], Vec::as_slice);
-    let notices = ui.offline_notices.read();
-    let offline_notices: &[OfflineNotice] = notices.get(&space).map_or(&[], Vec::as_slice);
+    let notices = ui.feed_notices.read();
+    let feed_notices: &[FeedNotice] = notices.get(&space).map_or(&[], Vec::as_slice);
     let models = ui.models.read();
     let empty_model = harmony_model::SpaceModel::default();
     let model = models.get(&space).unwrap_or(&empty_model);
     let channel = channel_in_view(&ui.selected_channel.read(), &models, &space);
-    // "X went offline" notices are space-wide; they show in #general.
-    let offline_notices = if channel.is_general() {
-        offline_notices
+    // Local feed notices are space-wide; they show in #general.
+    let feed_notices = if channel.is_general() {
+        feed_notices
     } else {
         &[]
     };
@@ -5084,7 +5229,7 @@ fn Feed() -> Element {
         &settings.status,
         &ui.profiles.read(),
         &ui.send_status.read(),
-        offline_notices,
+        feed_notices,
         channel,
         first_shown,
         feed::today(),
@@ -7636,7 +7781,7 @@ fn open_invite(ui: Ui, space: SpaceId) {
 }
 
 /// Add a local feed notice about `identity` (redesign R7) to every space we know
-/// them in. Session-only, like the "went offline" lines.
+/// them in. Session-only, never logged or sent.
 /// Members who left `space` (or were removed) still hold its relay share link:
 /// tell the members who can replace it (docs/relay.md §7). Local feed lines only.
 fn note_relay_link_holders(ui: Ui, space: &SpaceId, before: &[IdentityId]) {
@@ -7656,11 +7801,11 @@ fn note_relay_link_holders(ui: Ui, space: &SpaceId, before: &[IdentityId]) {
         return;
     }
     let now = screen::now_ms();
-    let mut notices = ui.offline_notices;
+    let mut notices = ui.feed_notices;
     let mut notices = notices.write();
     let lines = notices.entry(space.clone()).or_default();
     for identity in gone {
-        lines.push(OfflineNotice {
+        lines.push(FeedNotice {
             wall_clock_ms: now,
             identity,
             kind: NoticeKind::RelayLinkHeld,
@@ -7690,10 +7835,10 @@ fn push_member_notice(ui: Ui, identity: &IdentityId, kind: NoticeKind) {
         .map(|(space, _)| space.clone())
         .collect();
     let now = screen::now_ms();
-    let mut notices = ui.offline_notices;
+    let mut notices = ui.feed_notices;
     let mut notices = notices.write();
     for space in spaces {
-        notices.entry(space).or_default().push(OfflineNotice {
+        notices.entry(space).or_default().push(FeedNotice {
             wall_clock_ms: now,
             identity: identity.clone(),
             kind,
@@ -8377,7 +8522,7 @@ fn feed_scroll_js(force: bool) -> String {
 /// Only messages at index `>= first_shown` in `list` produce items (the feed window,
 /// see [`FEED_WINDOW_MESSAGES`]); earlier ones still feed the call-state, reaction and
 /// reply-preview folds, so a shown line renders exactly as it would in a full build.
-/// Offline notices timed before the first shown message are dropped with them.
+/// Local feed notices timed before the first shown message are dropped with them.
 /// Whether `message` is a line of `channel`'s feed: a post in that channel, a call
 /// line of that (voice) channel's call, or (in `#general` only) a "left the space"
 /// line or an unsupported-message placeholder. Edits, deletes, reactions, emoji, channel changes, pins and votes are
@@ -8424,7 +8569,7 @@ fn feed_window_start(list: &[Message], channel: &ChannelId, window: usize) -> (u
 }
 
 // A pure render fold over many independent display inputs (the local profile fields,
-// the profile/send-status maps, and the local offline notices); bundling them into a
+// the profile/send-status maps, and the local feed notices); bundling them into a
 // struct would not make the call sites clearer.
 #[allow(clippy::too_many_arguments)]
 fn build_feed(
@@ -8437,7 +8582,7 @@ fn build_feed(
     my_status: &str,
     profiles: &HashMap<IdentityId, ProfileView>,
     send_status: &HashMap<MessageId, SendStatus>,
-    offline_notices: &[OfflineNotice],
+    feed_notices: &[FeedNotice],
     channel: ChannelId,
     first_shown: usize,
     today: Option<jiff::civil::Date>,
@@ -8466,10 +8611,10 @@ fn build_feed(
         }
         current_day = Some(current_day.map_or(day, |d| d.max(day)));
     };
-    // LOCAL "X went offline" notices to interleave by wall-clock time (sorted
+    // LOCAL feed notices (account events) to interleave by wall-clock time (sorted
     // defensively; appended in arrival order, so already ~increasing). Folded in as
     // grey system lines exactly like the call open/close lines.
-    let mut notices: Vec<&OfflineNotice> = offline_notices.iter().collect();
+    let mut notices: Vec<&FeedNotice> = feed_notices.iter().collect();
     notices.sort_by_key(|n| n.wall_clock_ms);
     let mut notice_idx = 0usize;
 
@@ -8494,7 +8639,7 @@ fn build_feed(
     for (index, message) in list.iter().enumerate() {
         // Outside the feed window: fold state only, emit nothing (see doc).
         let shown = index >= first_shown;
-        // Flush any offline notices that belong before this message in the timeline.
+        // Flush any feed notices that belong before this message in the timeline.
         while notice_idx < notices.len()
             && notices[notice_idx].wall_clock_ms <= message.time.wall_clock_ms
         {
@@ -8715,8 +8860,8 @@ fn build_feed(
             lines: vec![line],
         }));
     }
-    // Any offline notices after the last loaded message (the common case: a peer went
-    // offline "now") trail the feed in order.
+    // Any feed notices after the last loaded message (the common case: an account
+    // event "now") trail the feed in order.
     while notice_idx < notices.len() {
         let n = notices[notice_idx];
         day_break(&mut items, &mut current_author, n.wall_clock_ms);
@@ -9166,7 +9311,7 @@ mod tests {
         assert!(!group.lines[1].revise.edited);
     }
 
-    /// `build_feed` interleaves LOCAL "X went offline" notices as grey system lines by
+    /// `build_feed` interleaves LOCAL feed notices as grey system lines by
     /// wall-clock time: one whose stamp falls between two messages lands between them,
     /// and one stamped after the last message trails the feed.
     /// Account events (R7) render as their own lines, and only a fork is a warning.
@@ -9174,7 +9319,7 @@ mod tests {
     fn build_feed_shows_account_notices_and_flags_forks() {
         let me = IdentityId([9; 32]);
         let list = vec![msg(1_000, 1, 1, "hi")];
-        let notice = |kind| OfflineNotice {
+        let notice = |kind| FeedNotice {
             wall_clock_ms: 2_000,
             identity: IdentityId([1; 32]),
             kind,
@@ -9218,23 +9363,23 @@ mod tests {
     }
 
     #[test]
-    fn build_feed_interleaves_offline_notices() {
+    fn build_feed_interleaves_feed_notices() {
         let me = IdentityId([9; 32]);
         let profiles = HashMap::new();
         let send_status = HashMap::new();
         let list = vec![msg(1_000, 1, 1, "first"), msg(3_000, 2, 1, "second")];
         let notices = vec![
             // Between the two messages (1_000 < 2_000 < 3_000).
-            OfflineNotice {
+            FeedNotice {
                 wall_clock_ms: 2_000,
                 identity: IdentityId([1; 32]),
-                kind: NoticeKind::WentOffline,
+                kind: NoticeKind::DevicesRemoved(1),
             },
             // After the last message -> trails the feed.
-            OfflineNotice {
+            FeedNotice {
                 wall_clock_ms: 9_000,
                 identity: IdentityId([1; 32]),
-                kind: NoticeKind::WentOffline,
+                kind: NoticeKind::DevicesRemoved(1),
             },
         ];
         let items = build_feed(
@@ -9260,8 +9405,10 @@ mod tests {
                 FeedItem::Group(_) | FeedItem::Day { .. } | FeedItem::New => None,
             })
             .collect();
-        assert_eq!(systems.len(), 2, "both offline notices surface");
-        assert!(systems.iter().all(|s| s.ends_with("went offline")));
+        assert_eq!(systems.len(), 2, "both notices surface");
+        assert!(systems
+            .iter()
+            .all(|s| s.ends_with("signed out one of their devices")));
         // The mid-timeline notice splits the two messages into TWO author groups (it
         // breaks grouping); the trailing notice comes after the second group.
         let kinds: Vec<&str> = items
@@ -9346,7 +9493,7 @@ mod tests {
     }
 
     /// The feed window (`first_shown`): messages before it emit NOTHING (no lines,
-    /// no call lines, no earlier offline notices), yet still drive the folds, so the
+    /// no call lines, no earlier feed notices), yet still drive the folds, so the
     /// shown tail renders exactly as in a full build. Item keys are identical in both
     /// builds, so sliding the window never re-keys a still-shown item.
     #[test]
@@ -9369,16 +9516,16 @@ mod tests {
         ];
         let notices = vec![
             // Before the window: dropped with the hidden messages.
-            OfflineNotice {
+            FeedNotice {
                 wall_clock_ms: 1_500,
                 identity: IdentityId([1; 32]),
-                kind: NoticeKind::WentOffline,
+                kind: NoticeKind::DevicesRemoved(1),
             },
             // Inside the window: kept.
-            OfflineNotice {
+            FeedNotice {
                 wall_clock_ms: 5_500,
                 identity: IdentityId([1; 32]),
-                kind: NoticeKind::WentOffline,
+                kind: NoticeKind::DevicesRemoved(1),
             },
         ];
         let build = |first| {
@@ -9416,7 +9563,7 @@ mod tests {
                 "group:1".to_string(),
                 "Call ended".to_string(),
                 format!(
-                    "{} went offline",
+                    "{} signed out one of their devices",
                     profile::short_label(&IdentityId([1; 32]))
                 ),
                 "group:1".to_string(),

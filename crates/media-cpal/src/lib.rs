@@ -14,8 +14,10 @@
 //!
 //! # This crate is IMPURE (and that is expected)
 //! It does real device I/O on dedicated OS threads. Our OWN code still denies the
-//! panic family and `#![forbid(unsafe_code)]` (cpal uses `unsafe` internally — that
-//! is cpal's, not ours); every fallible device path returns [`MediaCpalError`].
+//! panic family and denies `unsafe_code` (cpal uses `unsafe` internally — that is
+//! cpal's, not ours); the ONE exception is the iOS-only audio-session island in
+//! [`ios_session`] (Objective-C calls through objc2, scoped `#[allow(unsafe_code)]`).
+//! Every fallible device path returns [`MediaCpalError`].
 //!
 //! # The `cpal::Stream` is `!Send` (the load-bearing constraint)
 //! cpal deliberately makes `Stream` `!Send`, so it can never be a field of a value
@@ -44,7 +46,7 @@
 //! here; the device path is validated by the manual bring-up checklist (the
 //! `media-live` milestone notes in DEFERRED.md / the report).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -56,6 +58,7 @@ mod backend;
 mod convert;
 mod device;
 mod error;
+mod ios_session;
 mod pump;
 mod resample;
 mod sink;
@@ -64,6 +67,7 @@ mod source;
 pub use backend::{CpalBackend, DeviceSelection};
 pub use device::{input_devices, output_devices};
 pub use error::MediaCpalError;
+pub use ios_session::{microphone_access, request_microphone_access, MicrophoneAccess};
 pub use sink::CpalAudioSink;
 pub use source::CpalAudioSource;
 
