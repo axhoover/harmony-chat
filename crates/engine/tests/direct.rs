@@ -729,3 +729,104 @@ fn a_message_waits_in_the_relay_folder_across_epochs() {
     assert_eq!(read.settled, vec![true]);
     assert_eq!(texts(&b, &DM), vec!["while you were away"]);
 }
+
+/// Security review of PR 64, finding 1: a request whose conversation id is a
+/// space Bob is in must not turn that space into a "conversation" (its posts
+/// would leave as envelopes, and deleting or expiring the request would wipe it).
+#[test]
+fn a_request_naming_a_real_space_is_ignored() {
+    let mut m = node("mallory");
+    let mut b = node("bob");
+    let mut c = node("carol");
+    let now = 1_000_000;
+    shared_space(&mut [&mut m, &mut b], "club", now);
+    let private = shared_space(&mut [&mut b, &mut c], "private-space", now);
+    let t = now + 10_000;
+    let start = m.engine.start_direct(&private, KEY, &b.id, t).unwrap();
+    pump(&mut [&mut m, &mut b], 0, start, t);
+    assert!(!b.engine.is_direct(&private));
+    assert!(b.engine.direct_conversations().is_empty());
+    b.engine
+        .tick(t + harmony_engine::REQUEST_EXPIRY_MS)
+        .unwrap();
+    assert!(b.engine.active_spaces().contains(&private));
+    // Bob's posts there still reach Carol.
+    let sent = b
+        .engine
+        .send_op(&private, post("still a space"), None, t + 1)
+        .unwrap();
+    pump(&mut [&mut b, &mut c], 0, sent, t + 1);
+    assert_eq!(texts(&c, &private), vec!["still a space"]);
+}
+
+/// Deleting a request we received forgets only the request: no space of that
+/// id is touched, and nothing else goes.
+#[test]
+fn deleting_a_received_request_only_forgets_it() {
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let now = 1_000_000;
+    let club = shared_space(&mut [&mut a, &mut b], "club", now);
+    let t = now + 10_000;
+    let start = a.engine.start_direct(&DM, KEY, &b.id, t).unwrap();
+    pump(&mut [&mut a, &mut b], 0, start, t);
+    assert!(matches!(
+        status(&b, &DM),
+        Some(DirectStatus::RequestReceived { .. })
+    ));
+    let removed = b.engine.remove_direct(&DM).unwrap();
+    assert!(removed
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::DirectRemoved { conversation } if conversation == &DM)));
+    assert!(status(&b, &DM).is_none());
+    assert!(b.engine.active_spaces().contains(&club));
+    // A space can never be created under a conversation's id either.
+    assert!(matches!(
+        a.engine.create_space(&DM, "sneaky"),
+        Err(EngineError::AlreadyJoined(_))
+    ));
+}
+
+/// Finding 2: the other party holds our KeyPackage and the conversation key,
+/// so it could welcome us into a group of its own making (an ordinary space,
+/// where it may then add a third account). The Welcome is refused unless the
+/// group is exactly our conversation.
+#[test]
+fn a_welcome_into_anything_but_the_conversation_is_refused() {
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let now = 1_000_000;
+    shared_space(&mut [&mut a, &mut b], "club", now);
+    let t = now + 10_000;
+    let start = a.engine.start_direct(&DM, KEY, &b.id, t).unwrap();
+    pump(&mut [&mut a, &mut b], 0, start, t);
+    // Bob has Alice's KeyPackage from the request (the same one she re-emits
+    // while she waits)…
+    let kp = key_package(&a.engine.publish_key_package(&DM).unwrap());
+    // …and welcomes it into an ordinary space of the same id.
+    let mut forger = node("bob-forger");
+    forger
+        .engine
+        .create_space(&DM, "not a conversation")
+        .unwrap();
+    forger.engine.add_member(&DM, &kp, t).unwrap();
+    let finalized = forger.engine.tick(t + 2_000).unwrap();
+    let welcome = finalized
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .expect("welcome");
+    assert!(a
+        .engine
+        .join_from_welcome(&DM, &welcome, t + 2_000)
+        .is_err());
+    assert!(matches!(
+        status(&a, &DM),
+        Some(DirectStatus::RequestSent { .. })
+    ));
+    assert!(!a.engine.active_spaces().contains(&DM));
+}

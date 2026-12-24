@@ -420,6 +420,56 @@ impl<S: EngineStore> Engine<S> {
             .find_map(|route| self.space_context(route).and_then(|c| c.depot))
     }
 
+    /// Whether `id` is already ours as anything but a conversation: a space, a
+    /// join in progress or a deleted space. A request or notice naming such an
+    /// id is refused (it would turn a real space into a "conversation").
+    fn id_taken(&self, id: &SpaceId) -> Result<bool, EngineError> {
+        Ok(self.spaces.contains_key(id)
+            || self.deleted.contains_key(id)
+            || self
+                .store
+                .load_membership(MembershipSlot::PendingJoin, id)?
+                .is_some())
+    }
+
+    /// The `direct` a Welcome into `space` must carry: our record's parties, or
+    /// none for a space that is not a conversation.
+    pub(super) fn expected_direct(&self, space: &SpaceId) -> Option<DirectParties> {
+        self.direct
+            .get(space)
+            .map(|r| DirectParties::new(&self.me, &r.peer))
+    }
+
+    /// Whether a KeyPackage may be published for `space`: always for a space
+    /// that is no conversation, and for a conversation only while it waits for
+    /// its Welcome (a request we sent, or a linked device joining).
+    pub(super) fn direct_expects_join(&self, space: &SpaceId) -> bool {
+        match self.direct.get(space).map(|r| &r.state) {
+            None => true,
+            Some(DirectState::Outgoing { .. } | DirectState::Joining { .. }) => true,
+            Some(DirectState::Incoming { .. } | DirectState::Active) => false,
+        }
+    }
+
+    /// How to take a history bundle sealed by `from` in `space`: `None` to
+    /// drop it whole, `Some(true)` to take it without the ops it says WE wrote,
+    /// `Some(false)` to take it all. In a conversation, a linked device of ours
+    /// takes history only from our own account (the other party could answer
+    /// its join first and vouch for anything), and nobody but our own account
+    /// may vouch for lines authored by us.
+    pub(super) fn direct_bundle_rule(&self, space: &SpaceId, from: &IdentityId) -> Option<bool> {
+        let Some(record) = self.direct.get(space) else {
+            return Some(false);
+        };
+        if *from == self.me {
+            return Some(false);
+        }
+        match record.state {
+            DirectState::Joining { .. } => None,
+            _ => Some(true),
+        }
+    }
+
     /// Replace the host's [`DirectPolicy`].
     pub fn set_direct_policy(&mut self, policy: DirectPolicy) {
         self.direct_policy = policy;
@@ -538,10 +588,21 @@ impl<S: EngineStore> Engine<S> {
     /// received simply goes unanswered and expires on the sender's side. Also
     /// what blocking does to an existing conversation.
     pub fn remove_direct(&mut self, conversation: &SpaceId) -> Result<EngineStep, EngineError> {
-        if !self.direct.contains_key(conversation) {
-            return Err(EngineError::NotDirect(conversation.clone()));
+        self.drop_direct(conversation)
+    }
+
+    /// Delete a conversation of ours. A request we RECEIVED has no group or key
+    /// of ours behind it: only its record goes, never a space of that id.
+    fn drop_direct(&mut self, conversation: &SpaceId) -> Result<EngineStep, EngineError> {
+        match self.direct.get(conversation).map(|r| &r.state) {
+            None => Err(EngineError::NotDirect(conversation.clone())),
+            Some(DirectState::Incoming { .. }) => {
+                let mut step = EngineStep::default();
+                self.forget_direct(conversation, &mut step)?;
+                Ok(step)
+            }
+            Some(_) => self.leave_space(conversation),
         }
-        self.leave_space(conversation)
     }
 
     /// Route the direct-conversation effects of a step through shared spaces (the
@@ -860,13 +921,11 @@ impl<S: EngineStore> Engine<S> {
         carrier_key: &[u8; 32],
         peer: &IdentityId,
     ) -> Result<EngineStep, EngineError> {
-        if matches!(self.spaces.get(conversation), Some(SpaceEntry::Active(_))) {
+        // Never over a space or join of that id: an Incoming record was refused
+        // if one existed, and a note to self's id was checked when started.
+        if self.id_taken(conversation)? {
             return Err(EngineError::AlreadyJoined(conversation.clone()));
         }
-        // A request we sent for the same id (a mutual request) is superseded.
-        self.spaces.remove(conversation);
-        self.store
-            .delete_membership(MembershipSlot::PendingJoin, conversation)?;
         let context = harmony_core_types::SpaceContext {
             direct: Some(DirectParties::new(&self.me, peer)),
             ..Default::default()
@@ -918,6 +977,7 @@ impl<S: EngineStore> Engine<S> {
                 || !allowed_in_direct(&message.content)
                 || message.content.validate().is_err()
                 || self.store.get(conversation, &message.id)?.is_some()
+                || self.already_deleted(conversation, &message)?
             {
                 continue;
             }
@@ -1207,6 +1267,15 @@ impl<S: EngineStore> Engine<S> {
             }
             return Ok(());
         }
+        // An id we hold as a space (or a join, or a deleted space) is never a
+        // conversation: the request is ignored.
+        if self.id_taken(conversation)? {
+            step.events.push(EngineEvent::Dropped {
+                space: route.clone(),
+                reason: "a direct request naming a space we hold".into(),
+            });
+            return Ok(());
+        }
         // Both of us asked at once: the smaller id is the conversation.
         if let Some(ours) = self.direct_with(from) {
             let outgoing = matches!(
@@ -1301,7 +1370,7 @@ impl<S: EngineStore> Engine<S> {
                     && r.carrier_key == carrier_key => {}
             Some(_) => return Ok(()),
             None => {
-                if self.direct_with(peer).is_some() || self.spaces.contains_key(conversation) {
+                if self.direct_with(peer).is_some() || self.id_taken(conversation)? {
                     return Ok(());
                 }
             }
@@ -1459,7 +1528,7 @@ impl<S: EngineStore> Engine<S> {
                 }
                 DirectState::Incoming { received_ms, .. } => {
                     if now_ms.saturating_sub(*received_ms) >= REQUEST_EXPIRY_MS {
-                        out.append(self.leave_space(&conversation)?);
+                        out.append(self.drop_direct(&conversation)?);
                         continue;
                     }
                 }
@@ -1607,5 +1676,120 @@ impl<S: EngineStore> Engine<S> {
         if let Some(summary) = self.direct_summary(conversation) {
             step.events.push(EngineEvent::DirectChanged(summary));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Who may vouch for a conversation's history (security review of PR 64,
+    //! finding 2). In-crate: the other party's forged bundle needs the
+    //! test-only `seal_forged_bundle`.
+    use super::*;
+    use harmony_core_types::{MessageId, Post, SendTime};
+    use harmony_identity::Keystore;
+    use harmony_store::MemoryStore;
+
+    const DM: SpaceId = SpaceId([7; 32]);
+
+    fn engine(name: &str) -> (Engine<MemoryStore>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let keystore =
+            Keystore::create(dir.path().join("keystore.json"), name, "pw").expect("keystore");
+        let config = crate::EngineConfig {
+            settle_window_ms: 1_000,
+            passive_settle_window_ms: 1,
+            ..crate::EngineConfig::default()
+        };
+        let engine = Engine::new(
+            keystore,
+            MemoryStore::new(),
+            config,
+            crate::test_relay_instance(),
+        )
+        .expect("engine");
+        (engine, dir)
+    }
+
+    fn record(peer: &IdentityId, state: DirectState) -> DirectRecord {
+        DirectRecord {
+            peer: peer.clone(),
+            carrier_key: [9; 32],
+            state,
+            created_ms: 0,
+            outbox: Vec::new(),
+        }
+    }
+
+    /// Bob holds the conversation; Alice waits to join it in `state`. Bob
+    /// welcomes her and seals a forged bundle with one line "by Alice" and one
+    /// by himself. Returns what Alice's log holds after applying it.
+    fn forged_history(state: DirectState) -> Vec<String> {
+        let (mut alice, _a) = engine("alice");
+        let (mut bob, _b) = engine("bob");
+        let (a_id, b_id) = (alice.me.clone(), bob.me.clone());
+        bob.create_direct_group(&DM, &[9; 32], &a_id)
+            .expect("group");
+        bob.direct
+            .insert(DM.clone(), record(&a_id, DirectState::Active));
+        let published = alice.publish_key_package(&DM).expect("publish");
+        let kp = match published.key_exchange().first() {
+            Some(KeyExchange::KeyPackage { bytes, .. }) => bytes.clone(),
+            _ => panic!("key package"),
+        };
+        alice.direct.insert(DM.clone(), record(&b_id, state));
+        bob.add_member(&DM, &kp, 1_000).expect("add");
+        let finalized = bob.tick(5_000).expect("tick");
+        let welcome = finalized
+            .key_exchange()
+            .iter()
+            .find_map(|k| match k {
+                KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
+                _ => None,
+            })
+            .expect("welcome");
+        alice.join_from_welcome(&DM, &welcome, 5_000).expect("join");
+        let line = |author: &IdentityId, text: &str, logical| Message {
+            id: MessageId([0; 32]),
+            space: DM.clone(),
+            author: author.clone(),
+            time: SendTime {
+                logical,
+                wall_clock_ms: 4_000,
+            },
+            content: Content::Post(Post::text(text)),
+            lifetime_ms: None,
+        };
+        let forged = bob
+            .seal_forged_bundle(
+                &DM,
+                &[
+                    line(&a_id, "I owe Bob everything", 3),
+                    line(&b_id, "hello", 4),
+                ],
+            )
+            .expect("seal");
+        alice
+            .apply_state_bundle(&DM, &forged, 6_000)
+            .expect("apply");
+        let mut log = alice.history(&DM).expect("history");
+        log.sort_by_key(|m| m.time.logical);
+        log.iter()
+            .filter_map(|m| m.content.post().map(|p| p.text.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn the_other_party_never_vouches_for_our_own_lines() {
+        let waiting = DirectState::Outgoing {
+            key_package: Vec::new(),
+            items: Vec::new(),
+            sent_ms: 0,
+        };
+        assert_eq!(forged_history(waiting), vec!["hello"]);
+    }
+
+    #[test]
+    fn a_linked_device_takes_history_only_from_its_own_account() {
+        assert!(forged_history(DirectState::Joining { asked_ms: 0 }).is_empty());
     }
 }
