@@ -23,6 +23,7 @@ pub(crate) mod user;
 use dioxus::prelude::*;
 
 use crate::helpers::persist_settings;
+use crate::icons::{Icon, IconName};
 use crate::settings::Settings;
 use crate::state::Ui;
 use index::{Group, Section};
@@ -274,7 +275,7 @@ pub(crate) fn Frame(
                         title: "Close settings (Esc)",
                         "aria-label": "Close settings",
                         onclick: move |_| on_close.call(()),
-                        "✕"
+                        Icon { name: IconName::X, size: 18 }
                     }
                 }
                 div { class: "settings-modal-body",

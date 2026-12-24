@@ -16,6 +16,7 @@ use harmony_core_types::{
 use super::app::SpaceLevelSelect;
 use super::index::{Section, SPACE_SECTIONS};
 use super::{ctl, Block, Frame, Row, Search, SectionBlock};
+use crate::icons::{Icon, IconName};
 use crate::state::{ChannelAction, ChannelPrompt, InvitePrompt, Ui};
 use crate::{file_asset, helpers, profile, roles_ui};
 
@@ -208,14 +209,17 @@ fn ChannelsSection(space: SpaceId) -> Element {
                             let (rename_space, delete_space) = (space.clone(), space.clone());
                             let (rename_ch, delete_ch) = (channel.clone(), channel.clone());
                             let icon = if channel.kind == harmony_core_types::ChannelKind::Voice {
-                                "🔊"
+                                IconName::Volume
                             } else {
-                                "#"
+                                IconName::Hash
                             };
                             rsx! {
                                 li { key: "{channel_key(&channel.id)}", class: "settings-list-item",
                                     div { class: "settings-list-text",
-                                        span { class: "settings-list-name", "{icon} {channel.name}" }
+                                        span { class: "settings-list-name",
+                                            Icon { name: icon, size: 16 }
+                                            "{channel.name}"
+                                        }
                                         span { class: "settings-hint", "{by}" }
                                     }
                                     if mine {
