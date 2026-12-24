@@ -302,6 +302,13 @@ pub(crate) const ENTRIES: &[Entry] = &[
     // --- Appearance ---
     e("appearance-theme", S::Appearance, "Theme", "", "dark light mode colour color scheme system"),
     e(
+        "appearance-density",
+        S::Appearance,
+        "Message density",
+        "How tightly messages are packed. Automatic is compact on a phone and cozy on a wider window.",
+        "compact cozy dense spacing avatar size phone mobile",
+    ),
+    e(
         "appearance-name-colors",
         S::Appearance,
         "Coloured names",

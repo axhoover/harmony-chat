@@ -46,6 +46,8 @@ pub(crate) enum IconName {
     Minimize,
     Monitor,
     MonitorOff,
+    /// Three dots in a row: a menu of more actions.
+    More,
     PanelLeft,
     PanelRight,
     Pencil,
@@ -164,6 +166,11 @@ impl IconName {
                 "M12 19v3",
             ],
             IconName::Minimize => &["M4 14h6v6", "M20 10h-6V4", "m14 10 7-7", "m3 21 7-7"],
+            IconName::More => &[
+                "M12 11a1 1 0 1 0 0 2a1 1 0 1 0 0-2z",
+                "M19 11a1 1 0 1 0 0 2a1 1 0 1 0 0-2z",
+                "M5 11a1 1 0 1 0 0 2a1 1 0 1 0 0-2z",
+            ],
             IconName::Monitor => &[
                 "M4 3h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
                 "M8 21h8",
@@ -312,6 +319,7 @@ mod tests {
         IconName::Minimize,
         IconName::Monitor,
         IconName::MonitorOff,
+        IconName::More,
         IconName::PanelLeft,
         IconName::PanelRight,
         IconName::Pencil,
