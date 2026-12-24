@@ -1416,3 +1416,27 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      - **Not removed:** what the pixels or audio themselves reveal, encoder/library strings inside
        codec bitstreams, and a video's per-track `hdlr` names. File NAMES are sent as chosen.
      - The app still reads a whole file into memory before the size check (300 MiB cap).
+
+## Direct messages (see docs/direct-messages.md)
+
+123. **Direct messages, part 1 (protocol 26) leaves these for later:**
+     - **No relay-folder lane.** Envelopes ride gossip and the in-memory direct lane of route
+       members (14 days, 8 MiB per space); the WebDAV relay does not keep them yet (planned:
+       a `d/` lane with its own budget, deleted on a delivered receipt). Until then two people
+       who are never online with a third member of a shared space wait for an overlap.
+     - **No delivered / read receipts** (planned `KIND_RECEIPT`); "sent" means it reached a
+       live overlay of a route space, as for space messages.
+     - **No attachments.** The relay file buffer is keyed from a SPACE's topic key, which other
+       members hold; DM files need a per-file key. Calls and screen share are not offered in a
+       conversation either.
+     - **No personal relay folder** for notes to self between one's own devices; with no shared
+       space with another of one's devices a note stays on this device.
+     - **The block list is local** (`DirectPolicy`, kept by the app) and is not synced across
+       one's own devices.
+     - **Re-requesting while a conversation is active** (the peer deleted theirs) makes a second
+       conversation; nothing merges the two. Either party may also remove the other's leaves
+       (the guard allows any party), which ends the conversation for them; there is no UI for it.
+     - **Crossing requests** settle on the smaller id only when each side's request reaches the
+       other; a request lost on one side leaves two conversations until it is re-sent (6 h).
+     - **Carrier metadata:** route members see envelope sizes and times, and which envelopes share
+       a tag within one UTC day on one route (docs/direct-messages.md §6).

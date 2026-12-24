@@ -1748,6 +1748,11 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // Another of our devices left a space: the runner leaves it here too and
             // the resulting `SpaceLeft` clears the UI.
             EngineEvent::AccountLeftSpace(_) | EngineEvent::RemovedFromSpace { .. } => {}
+            // Direct conversations (docs/direct-messages.md): not shown yet; the
+            // interface comes in its own change.
+            EngineEvent::DirectChanged(_)
+            | EngineEvent::DirectRemoved { .. }
+            | EngineEvent::DirectWaiting { .. } => {}
         }
     }
 }
