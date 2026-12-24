@@ -14,8 +14,14 @@ jobs:
         env:
           RUST_LOG: harmony_runner=debug,harmony_transport=debug,iroh_gossip=debug,harmony_engine=debug
         run: |
+          python3 - <<'PY'
+          p='crates/runner/tests/runner.rs'
+          s=open(p).read()
+          s=s.replace("Some(_) => continue,", "Some(ev) => { eprintln!(\"[{label}] skipped {ev:?}\"); continue }", 1)
+          open(p,'w').write(s)
+          PY
           cargo test -p harmony-runner --test runner --locked --no-run
           for i in 1 2 3; do
             cargo test -p harmony-runner --test runner --locked reconnected_peer_can_still_send -- --nocapture > run$i.log 2>&1 && echo "run $i ok" || echo "run $i FAILED"
           done
-          for i in 1 2 3; do echo "=== run $i"; tail -400 run$i.log; done
+          for i in 1 2 3; do echo "=== run $i"; grep -E "skipped|WARN|ERROR|panicked" run$i.log | cut -c1-600; done
