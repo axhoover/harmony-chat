@@ -440,3 +440,110 @@ fn a_remembered_credential_does_not_shield_a_revoked_device() {
     assert!(!bob.engine.device_is_valid(&laptop.id, &phone_key));
     assert_eq!(bob.engine.admitted_credentials_for_test(), remembered);
 }
+
+/// Every message text in `step`'s events, in order.
+fn texts(step: &EngineStep) -> Vec<String> {
+    step.events
+        .iter()
+        .filter_map(|e| match e {
+            EngineEvent::MessageReceived(m) => m
+                .content
+                .text_and_mentions()
+                .map(|(t, _)| t.to_string()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Sync model F2 (docs/sync-model.md): the peer buffer holds a frame until every
+/// DEVICE of the roster has acknowledged it. When acknowledgements were counted
+/// per ACCOUNT, the laptop's reply acknowledged Bob's message for the phone too,
+/// so Bob pruned it and the phone, back online, could never catch up on it.
+#[test]
+fn a_sibling_does_not_acknowledge_frames_for_an_offline_device() {
+    let ch = space();
+    let (mut laptop, mut phone, mut bob) = alice_two_devices_and_bob();
+
+    // The phone is offline. Bob writes; the laptop reads it and answers.
+    let m = bob
+        .engine
+        .send_op(
+            &ch,
+            Content::Post(Post::text("while you were out")),
+            None,
+            30_000,
+        )
+        .unwrap();
+    deliver(&m, &mut laptop, &bob.id, 30_000);
+    let n = laptop
+        .engine
+        .send_op(&ch, Content::Post(Post::text("seen it")), None, 31_000)
+        .unwrap();
+    deliver(&n, &mut bob, &laptop.id, 31_000);
+    // Bob's buffer prunes on its tick.
+    bob.engine.tick(32_000).unwrap();
+
+    // The phone comes back and catches up from Bob.
+    let request = phone.engine.request_catch_up(&ch).unwrap();
+    let batch = deliver(&request, &mut bob, &phone.id, 33_000);
+    let replayed = deliver(&batch, &mut phone, &bob.id, 33_000);
+    let got = texts(&replayed);
+    assert!(
+        got.contains(&"while you were out".to_string()),
+        "the phone must still get Bob's message; got {got:?}"
+    );
+    assert!(got.contains(&"seen it".to_string()), "and its sibling's reply");
+}
+
+/// Sync model F4 (docs/sync-model.md): member state is kept per DEVICE and shown
+/// per account as a join. When it was keyed per account, the phone's goodbye
+/// (sent as iOS suspends the app) marked Alice offline while her laptop was
+/// still online, and the phone's heartbeat (not sharing) ended the laptop's
+/// screen share on every watcher's screen.
+#[test]
+fn sibling_devices_do_not_overwrite_each_others_member_state() {
+    let ch = space();
+    let (mut laptop, mut phone, mut bob) = alice_two_devices_and_bob();
+
+    // The laptop is online and shares its screen.
+    let online = laptop.engine.send_member_state(&ch, true, 40_000).unwrap();
+    let at_bob = deliver(&online, &mut bob, &laptop.id, 40_000);
+    assert!(at_bob.events.iter().any(|e| matches!(
+        e,
+        EngineEvent::PresenceChanged { identity, online: true, .. } if identity == &laptop.id
+    )));
+    let share = laptop.engine.send_screen_share(&ch, true, 41_000).unwrap();
+    let at_bob = deliver(&share, &mut bob, &laptop.id, 41_000);
+    assert!(at_bob.events.iter().any(|e| matches!(
+        e,
+        EngineEvent::ScreenShareChanged { identity, sharing: true, .. } if identity == &laptop.id
+    )));
+
+    // The phone beats (not sharing), then says goodbye as it goes to the background.
+    let beat = phone.engine.send_member_state(&ch, true, 42_000).unwrap();
+    let at_bob = deliver(&beat, &mut bob, &phone.id, 42_000);
+    let bye = phone.engine.send_member_state(&ch, false, 43_000).unwrap();
+    let after_bye = deliver(&bye, &mut bob, &phone.id, 43_000);
+    for e in at_bob.events.iter().chain(after_bye.events.iter()) {
+        assert!(
+            !matches!(e, EngineEvent::ScreenShareChanged { sharing: false, .. }),
+            "the phone's beat must not end the laptop's share: {e:?}"
+        );
+        assert!(
+            !matches!(e, EngineEvent::PresenceChanged { online: false, .. }),
+            "Alice is still online on her laptop: {e:?}"
+        );
+    }
+    assert!(bob
+        .engine
+        .presence(&ch)
+        .contains(&(laptop.id.clone(), true)));
+
+    // Once the laptop says goodbye too, Alice is offline and no longer sharing.
+    let bye = laptop.engine.send_member_state(&ch, false, 44_000).unwrap();
+    let at_bob = deliver(&bye, &mut bob, &laptop.id, 44_000);
+    assert!(at_bob.events.iter().any(|e| matches!(
+        e,
+        EngineEvent::PresenceChanged { identity, online: false, .. } if identity == &laptop.id
+    )));
+}

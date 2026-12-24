@@ -17,7 +17,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use harmony_core_types::{IdentityId, SpaceId};
+use harmony_core_types::{DeviceId, IdentityId, SpaceId};
 use harmony_relay::{
     frame_relay, AppliedBatch, BufferedFrame, CatchUpCursor, FrameKind, Relay, RelayInstance,
     RelayMsg, StoreForwardError, DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE, DEFAULT_TTL_MS,
@@ -44,7 +44,7 @@ fn relay() -> Relay {
 
 /// An empty roster map: commit retention then falls back to the best-effort
 /// application rule. Tests that only exercise application frames use this.
-fn no_rosters() -> HashMap<SpaceId, Vec<IdentityId>> {
+fn no_rosters() -> HashMap<SpaceId, Vec<DeviceId>> {
     HashMap::new()
 }
 
@@ -147,7 +147,7 @@ fn request_cursors(relay: &Relay, space: &SpaceId) -> Vec<CatchUpCursor> {
 fn cursors_are_per_space_not_global() {
     let x = SpaceId::from_label("x");
     let y = SpaceId::from_label("y");
-    let a = IdentityId([1; 32]);
+    let a = DeviceId([1; 16]);
 
     let mut server = relay();
     server.observe(&x, &a, 0, FrameKind::App, b"x1".to_vec()); // X seq 1
@@ -176,7 +176,7 @@ fn cursors_are_per_space_not_global() {
 #[test]
 fn catch_up_is_incremental_from_the_cursor() {
     let ch = space();
-    let a = IdentityId([1; 32]);
+    let a = DeviceId([1; 16]);
     let mut server = relay();
     for i in 1u8..=5 {
         server.observe(&ch, &a, 0, FrameKind::App, vec![i]); // seq 1..5
@@ -208,7 +208,7 @@ fn catch_up_is_incremental_from_the_cursor() {
 #[test]
 fn disabled_relay_serves_nothing() {
     let ch = space();
-    let a = IdentityId([1; 32]);
+    let a = DeviceId([1; 16]);
     let mut server = relay();
     server.observe(&ch, &a, 0, FrameKind::App, b"f1".to_vec());
     server.observe(&ch, &a, 0, FrameKind::App, b"f2".to_vec());
@@ -230,8 +230,8 @@ fn disabled_relay_serves_nothing() {
 #[test]
 fn prune_drops_frames_every_member_has_acked_past() {
     let ch = space();
-    let a = IdentityId([1; 32]);
-    let b = IdentityId([2; 32]);
+    let a = DeviceId([1; 16]);
+    let b = DeviceId([2; 16]);
 
     let mut relay = relay();
     relay.observe(&ch, &a, 0, FrameKind::App, vec![1]); // seq 1, origin A -> acked A=1
@@ -262,8 +262,8 @@ fn prune_reaps_un_acked_frames_past_the_ttl() {
     assert_eq!(relay().ttl_ms(), DEFAULT_TTL_MS);
 
     let ch = space();
-    let a = IdentityId([1; 32]);
-    let lurker = IdentityId([2; 32]);
+    let a = DeviceId([1; 16]);
+    let lurker = DeviceId([2; 16]);
 
     let ttl = 1_000u64;
     let mut relay = Relay::with_config(fresh_instance(), true, ttl);
@@ -308,9 +308,9 @@ fn prune_reaps_un_acked_frames_past_the_ttl() {
 #[test]
 fn commit_is_retained_for_a_quiet_roster_member() {
     let ch = space();
-    let a = IdentityId([1; 32]); // talker (the committer)
-    let b = IdentityId([2; 32]); // talker
-    let c = IdentityId([3; 32]); // joined, but never originates (the quiet member)
+    let a = DeviceId([1; 16]); // talker (the committer)
+    let b = DeviceId([2; 16]); // talker
+    let c = DeviceId([3; 16]); // joined, but never originates (the quiet member)
 
     // Observe the SAME stream into two relays: a COMMIT, then app frames from the
     // two talkers — who thereby ack PAST the commit. C never originates.
@@ -371,8 +371,8 @@ fn commit_is_retained_for_a_quiet_roster_member() {
 #[test]
 fn app_frames_are_retained_for_a_quiet_roster_member() {
     let ch = space();
-    let a = IdentityId([1; 32]); // the founder, the only talker so far
-    let b = IdentityId([2; 32]); // just added, has not originated yet
+    let a = DeviceId([1; 16]); // the founder, the only talker so far
+    let b = DeviceId([2; 16]); // just added, has not originated yet
     let mut rosters = HashMap::new();
     rosters.insert(ch.clone(), vec![a.clone(), b.clone()]);
 
@@ -529,9 +529,9 @@ fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
     // A buffering server observes the three frames in that exact order: one
     // per-space sequence over BOTH app frames and the commit.
     let mut server = relay();
-    let s0 = server.observe(&ch, &a_id, 0, FrameKind::App, app0.clone());
-    let s1 = server.observe(&ch, &a_id, 0, FrameKind::Commit, commit.clone());
-    let s2 = server.observe(&ch, &a_id, 0, FrameKind::App, app1.clone());
+    let s0 = server.observe(&ch, &DeviceId([1; 16]), 0, FrameKind::App, app0.clone());
+    let s1 = server.observe(&ch, &DeviceId([1; 16]), 0, FrameKind::Commit, commit.clone());
+    let s2 = server.observe(&ch, &DeviceId([1; 16]), 0, FrameKind::App, app1.clone());
     assert_eq!((s0, s1, s2), (1, 2, 3));
 
     // B was offline (still at base): it pulls everything and applies in seq order.
@@ -578,7 +578,7 @@ fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
 fn forget_space_drops_only_that_space() {
     let x = SpaceId::from_label("x");
     let y = SpaceId::from_label("y");
-    let a = IdentityId([1; 32]);
+    let a = DeviceId([1; 16]);
 
     let mut server = relay();
     server.observe(&x, &a, 0, FrameKind::App, b"x1".to_vec());
@@ -625,7 +625,7 @@ fn buffer_byte_cap_defaults_and_counter_tracks_pushes() {
     );
 
     let ch = space();
-    let a = IdentityId([1; 32]);
+    let a = DeviceId([1; 16]);
     let mut relay = relay();
     relay.set_max_buffered_bytes(1_000); // generous; not tripped here
     assert_eq!(relay.max_buffered_bytes(), 1_000);
@@ -645,7 +645,7 @@ fn buffer_byte_cap_defaults_and_counter_tracks_pushes() {
 #[test]
 fn observe_evicts_oldest_app_frames_before_commits_over_the_cap() {
     let ch = space();
-    let a = IdentityId([1; 32]);
+    let a = DeviceId([1; 16]);
     let mut relay = relay();
     relay.set_max_buffered_bytes(30); // holds ~3 ten-byte frames
 
@@ -703,8 +703,8 @@ fn observe_evicts_oldest_app_frames_before_commits_over_the_cap() {
 #[test]
 fn prune_keeps_the_byte_counter_accurate() {
     let ch = space();
-    let a = IdentityId([1; 32]);
-    let b = IdentityId([2; 32]);
+    let a = DeviceId([1; 16]);
+    let b = DeviceId([2; 16]);
     let mut relay = relay();
 
     relay.observe(&ch, &a, 0, FrameKind::App, vec![0u8; 10]); // seq 1, acked A=1
@@ -774,7 +774,7 @@ fn apply_batch_at_the_cap_still_applies_in_order() {
 #[test]
 fn handle_request_caps_the_served_frame_count_and_requester_follows_more() {
     let ch = space();
-    let a = IdentityId([1; 32]);
+    let a = DeviceId([1; 16]);
     let mut server = relay();
     let total = MAX_CATCH_UP_BATCH_FRAMES + 10;
     for i in 0..total {
@@ -808,7 +808,7 @@ fn handle_request_caps_the_served_frame_count_and_requester_follows_more() {
 #[test]
 fn catch_up_from_a_restarted_peer_after_a_far_along_peer_misses_nothing() {
     let ch = space();
-    let origin = IdentityId([1; 32]);
+    let origin = DeviceId([1; 16]);
     let mut a = relay();
     for i in 0..5_000u32 {
         a.observe(&ch, &origin, 0, FrameKind::App, i.to_be_bytes().to_vec());
@@ -843,7 +843,7 @@ fn catch_up_from_a_restarted_peer_after_a_far_along_peer_misses_nothing() {
 #[test]
 fn a_forged_max_seq_batch_cannot_disable_catch_up_from_honest_peers() {
     let ch = space();
-    let origin = IdentityId([1; 32]);
+    let origin = DeviceId([1; 16]);
     let mut honest = relay();
     for i in 1u8..=5 {
         honest.observe(&ch, &origin, 0, FrameKind::App, vec![i]);
@@ -875,7 +875,7 @@ fn a_forged_max_seq_batch_cannot_disable_catch_up_from_honest_peers() {
 #[test]
 fn an_impossible_cursor_for_a_real_instance_self_heals() {
     let ch = space();
-    let origin = IdentityId([1; 32]);
+    let origin = DeviceId([1; 16]);
     let mut honest = relay();
     for i in 1u8..=4 {
         honest.observe(&ch, &origin, 0, FrameKind::App, vec![i]);
@@ -1041,7 +1041,7 @@ fn cursor_set_is_bounded_with_lru_eviction() {
 #[test]
 fn request_cursor_count_is_capped_and_only_our_own_entry_counts() {
     let ch = space();
-    let origin = IdentityId([1; 32]);
+    let origin = DeviceId([1; 16]);
     let mut server = relay();
     for i in 1u8..=3 {
         server.observe(&ch, &origin, 0, FrameKind::App, vec![i]);
@@ -1090,7 +1090,7 @@ fn wire_len(msg: &RelayMsg) -> usize {
 #[test]
 fn byte_bounded_windows_fit_the_budget_and_deliver_everything_in_order() {
     let ch = space();
-    let origin = IdentityId([1; 32]);
+    let origin = DeviceId([1; 16]);
     let mut server = relay();
     let mut expected = Vec::new();
     for i in 0..200u32 {
@@ -1127,7 +1127,7 @@ fn byte_bounded_windows_fit_the_budget_and_deliver_everything_in_order() {
 #[test]
 fn byte_budget_accounting_is_exact() {
     let ch = space();
-    let origin = IdentityId([1; 32]);
+    let origin = DeviceId([1; 16]);
     let mut server = relay();
     for i in 0..300u32 {
         server.observe(
@@ -1183,7 +1183,7 @@ fn byte_budget_accounting_is_exact() {
 #[test]
 fn an_oversized_frame_is_served_alone_never_skipped() {
     let ch = space();
-    let origin = IdentityId([1; 32]);
+    let origin = DeviceId([1; 16]);
     let mut server = relay();
     server.observe(&ch, &origin, 0, FrameKind::App, vec![1; 5_000]);
     server.observe(&ch, &origin, 0, FrameKind::App, vec![2; 10]);
@@ -1206,7 +1206,7 @@ fn an_oversized_frame_is_served_alone_never_skipped() {
 #[test]
 fn a_far_behind_peer_catches_up_through_a_gossip_sized_budget() {
     let ch = space();
-    let origin = IdentityId([1; 32]);
+    let origin = DeviceId([1; 16]);
     let mut server = relay();
     for i in 0..2_000u32 {
         server.observe(&ch, &origin, 0, FrameKind::App, vec![(i & 0xff) as u8; 900]);
@@ -1225,7 +1225,7 @@ fn a_far_behind_peer_catches_up_through_a_gossip_sized_budget() {
 #[test]
 fn direct_envelopes_are_served_in_order_and_kept_apart_on_replay() {
     let ch = space();
-    let a = IdentityId([1; 32]);
+    let a = DeviceId([1; 16]);
     let mut server = relay();
     server.observe(&ch, &a, 0, FrameKind::App, vec![1]);
     server.observe_direct(&ch, 0, vec![2]);
@@ -1248,7 +1248,7 @@ fn direct_envelopes_are_served_in_order_and_kept_apart_on_replay() {
 #[test]
 fn direct_envelopes_ignore_acks_and_live_for_their_own_ttl() {
     let ch = space();
-    let a = IdentityId([1; 32]);
+    let a = DeviceId([1; 16]);
     let mut relay = relay();
     relay.observe_direct(&ch, 0, vec![9]);
     relay.observe(&ch, &a, 0, FrameKind::App, vec![1]);
@@ -1267,7 +1267,7 @@ fn direct_envelopes_ignore_acks_and_live_for_their_own_ttl() {
 #[test]
 fn the_direct_lane_has_its_own_budget() {
     let ch = space();
-    let a = IdentityId([1; 32]);
+    let a = DeviceId([1; 16]);
     let mut relay = relay();
     relay.set_max_buffered_bytes(10);
     relay.observe(&ch, &a, 0, FrameKind::App, vec![0; 8]);

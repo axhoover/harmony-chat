@@ -391,7 +391,7 @@ impl<S: EngineStore> Engine<S> {
             _ => return Ok(()),
         };
         self.relay
-            .observe(space, &self.me, now_ms, FrameKind::App, mls.clone());
+            .observe(space, &self.device_id(), now_ms, FrameKind::App, mls.clone());
         // `encrypt_app` advanced our sender ratchet: persist it (as for chat).
         self.persist_group(space)?;
         step.push(Outbound::broadcast(space.clone(), frame_live(&mls)));

@@ -291,6 +291,42 @@ struct MemberStatus {
     sent_ms: u64,
 }
 
+/// One account's manual status on a space: each device's newest beat, plus the
+/// value last shown (so [`EngineEvent::StatusChanged`] stays flip-only when the
+/// view is recomputed after any device's beat or presence change).
+#[derive(Clone, Default)]
+struct AccountStatus {
+    devices: BTreeMap<DeviceId, MemberStatus>,
+    shown: Option<(PresenceState, String)>,
+}
+
+/// The status an account shows, from its devices' beats (docs/sync-model.md, F4):
+/// only devices that are online count, unless none is; among those, Do not
+/// disturb wins over Active, which wins over Away (a person busy anywhere is
+/// busy; a person active anywhere is not away); a tie goes to the lowest
+/// [`DeviceId`], so every peer picks the same device whatever order beats came in.
+fn account_status_view(
+    devices: &BTreeMap<DeviceId, MemberStatus>,
+    online: impl Fn(&DeviceId) -> bool,
+) -> Option<(PresenceState, String)> {
+    let rank = |state: PresenceState| match state {
+        PresenceState::Dnd => 2,
+        PresenceState::Active => 1,
+        PresenceState::Away => 0,
+    };
+    let any_online = devices.keys().any(&online);
+    let mut best: Option<&MemberStatus> = None;
+    for (device, status) in devices {
+        if any_online && !online(device) {
+            continue;
+        }
+        if best.is_none_or(|b| rank(status.state) > rank(b.state)) {
+            best = Some(status);
+        }
+    }
+    best.map(|s| (s.state, s.custom.clone()))
+}
+
 /// A locally-issued, staged-but-unmerged commit awaiting finalization.
 ///
 /// DURABLE (DEFERRED.md #6c): every save of the space's group state also saves
@@ -583,18 +619,25 @@ pub struct Engine<S> {
     /// Per-space, per-member presence (last heartbeat). In-memory only and
     /// ephemeral: a restart starts empty and re-learns presence from live beats.
     /// Never persisted, never buffered for catch-up (see [`MemberState`]).
-    presence: HashMap<SpaceId, HashMap<IdentityId, MemberPresence>>,
+    ///
+    /// Kept per DEVICE and shown per account as a join (any device online means
+    /// the account is online): docs/sync-model.md, F4. Keyed per account, a
+    /// phone's goodbye marked its owner offline while the laptop was online.
+    presence: HashMap<SpaceId, HashMap<IdentityId, BTreeMap<DeviceId, MemberPresence>>>,
     /// Per-space, per-member MANUAL status (from [`MemberState`] beats): the presentation
     /// overlay (Active/Away/Dnd + custom). In-memory only and ephemeral, exactly like
     /// [`Self::presence`]: never persisted, logged, or relay-observed. Reorder-guarded
     /// by the beat's `sent_ms`; drives the FLIP-ONLY [`EngineEvent::StatusChanged`].
-    status: HashMap<SpaceId, HashMap<IdentityId, MemberStatus>>,
+    /// Per device, like [`Self::presence`]; the account's shown status is
+    /// [`account_status_view`] over its devices.
+    status: HashMap<SpaceId, HashMap<IdentityId, AccountStatus>>,
     /// Per-space, per-member last-applied screen-share state (from
     /// [`MemberState`] beats, ours included): `(sharing, sent_ms)`. In-memory only and
     /// ephemeral, exactly like [`Self::status`]: never persisted, logged, or
     /// relay-observed. Reorder-guarded by `sent_ms`; drives
     /// [`EngineEvent::ScreenShareChanged`] (DEFERRED.md #85a).
-    screen_share: HashMap<SpaceId, HashMap<IdentityId, (bool, u64)>>,
+    /// Per device; the account shares while ANY of its devices does.
+    screen_share: HashMap<SpaceId, HashMap<IdentityId, BTreeMap<DeviceId, (bool, u64)>>>,
     /// Per-space, per-member last-advertised wire-protocol version (from inbound
     /// [`MemberState`] beats; Compat-M3, DEFERRED.md #93). The recorded value derives the
     /// "is this peer AHEAD of us?" boolean, so [`EngineEvent::PeerVersionAhead`] stays
