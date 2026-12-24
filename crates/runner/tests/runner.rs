@@ -4023,6 +4023,151 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
     phone.shutdown().await;
 }
 
+/// Wait until `events` reports the file `hash` held locally.
+async fn wait_file_available(events: &mut StateEvents, what: &str, hash: [u8; 32]) {
+    wait_for(
+        events,
+        what,
+        |e| matches!(e, EngineEvent::FileAvailable { hash: h } if *h == hash),
+    )
+    .await;
+}
+
+/// A photo sent from one device of an account reaches the account's OTHER
+/// device: live, it is fetched with no click (the bug: the auto-fetch skipped
+/// every message authored by our own account, so a picture sent from the
+/// laptop never showed on a newly linked phone), and one sent before the link
+/// (in the transferred history) downloads on request from the sibling.
+#[tokio::test]
+async fn a_linked_device_gets_the_files_its_sibling_sends() {
+    use harmony_runner::link::{open_link, NewDeviceLink};
+
+    init_tracing();
+    let laptop = spawn_peer("alice").await;
+    let ch = space();
+    timeout(T, found(&laptop.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    let photo = |seed: &str| {
+        let bytes = format!("harmony-sibling-photo-{seed}-")
+            .repeat(4_000)
+            .into_bytes();
+        let hash = *blake3::hash(&bytes).as_bytes();
+        (bytes, hash)
+    };
+    let send_photo = |bytes: Vec<u8>, name: &str| {
+        laptop.handle.send_file(
+            ch.clone(),
+            harmony_core_types::ChannelId::GENERAL,
+            RawFile {
+                bytes,
+                name: name.to_string(),
+            },
+            None,
+        )
+    };
+    let (before, before_hash) = photo("before");
+    timeout(T, send_photo(before, "before.jpg"))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    let before_id = timeout(T, laptop.handle.history(ch.clone()))
+        .await
+        .expect("history timeout")
+        .expect("history ok")
+        .into_iter()
+        .find(|m| m.content.file_refs().iter().any(|f| f.hash == before_hash))
+        .map(|m| m.id)
+        .expect("the laptop logged its photo");
+
+    // Link a phone and bring it into the space.
+    let phone_link = NewDeviceLink::start(NetMode::Local, "phone".into())
+        .await
+        .expect("start link");
+    let code = phone_link.code();
+    let phone_side = tokio::spawn(phone_link.connected());
+    let request = timeout(T, open_link(NetMode::Local, &code))
+        .await
+        .expect("dial timeout")
+        .expect("dial ok");
+    let linking = phone_side.await.expect("join").expect("phone connected");
+    let receiving = tokio::spawn(linking.receive());
+    timeout(T, request.approve(&laptop.handle, Vec::new()))
+        .await
+        .expect("approve timeout")
+        .expect("approve ok");
+    let linked = receiving.await.expect("join").expect("received");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (keystore, state) = linked
+        .finish(dir.path().join("keystore.json"), PASSWORD)
+        .expect("finish keystore");
+    let mut store = RedbStore::open(dir.path().join("store.redb")).expect("store");
+    state.import_history(&mut store).expect("import");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        Arc::new(engine.keystore().attestation_signer().expect("signer")),
+    )
+    .await
+    .expect("transport");
+    let (phone, _phone_join) = Runner::spawn(engine, transport, runner_config());
+    let mut phone_events = phone.events().expect("phone events");
+    timeout(T, join(&phone, &ch, vec![state.bootstrap.clone()]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut phone_events, "phone joined", |e| is_joined(e, &ch)).await;
+
+    // Live: the laptop posts a photo and the phone pulls it with no click.
+    let (live, live_hash) = photo("live");
+    timeout(T, send_photo(live.clone(), "live.jpg"))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_file_available(
+        &mut phone_events,
+        "phone auto-fetches the live photo",
+        live_hash,
+    )
+    .await;
+    let read = timeout(T, phone.file_bytes(live_hash))
+        .await
+        .expect("read timeout")
+        .expect("read ok")
+        .expect("the phone holds the photo");
+    assert_eq!(read, live, "the photo reads back byte-identically");
+
+    // From the linked history: the Download button pulls it from the laptop.
+    assert!(
+        !timeout(T, phone.has_file(before_hash))
+            .await
+            .expect("has_file timeout")
+            .expect("has_file ok"),
+        "a file from the transferred history is not held yet"
+    );
+    timeout(T, phone.fetch_file(ch.clone(), before_id))
+        .await
+        .expect("fetch timeout")
+        .expect("fetch ok");
+    wait_file_available(
+        &mut phone_events,
+        "phone fetches the earlier photo",
+        before_hash,
+    )
+    .await;
+
+    phone.shutdown().await;
+    laptop.handle.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Voice processing (DEFERRED.md #69): echo cancellation end to end.
 // ---------------------------------------------------------------------------

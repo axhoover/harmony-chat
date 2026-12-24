@@ -2,6 +2,30 @@
 
 use super::*;
 
+/// The largest image a catch-up batch fetches without a click (see
+/// [`LoopState::auto_fetch_files`]): a phone photo, not a poster-sized scan.
+pub(crate) const CATCH_UP_AUTO_FETCH_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How the messages handed to [`LoopState::auto_fetch_files`] arrived.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    /// Live, as it was sent: the sender is online now, so every file is pulled.
+    Live,
+    /// Replayed by catch-up after we were away: only images up to
+    /// [`CATCH_UP_AUTO_FETCH_MAX_BYTES`] are pulled.
+    CatchUp,
+}
+
+impl Arrival {
+    /// Whether a file that arrived this way is fetched without a click.
+    pub(crate) fn auto_fetches(self, file: &FileRef) -> bool {
+        match self {
+            Arrival::Live => true,
+            Arrival::CatchUp => file.is_image() && file.size <= CATCH_UP_AUTO_FETCH_MAX_BYTES,
+        }
+    }
+}
+
 /// Rate-limits one fetch's progress reports (DEFERRED.md #24): the first report, the
 /// final one (`received >= total`), and otherwise at most one per `interval`. Pure
 /// apart from the caller-supplied `now`, so it is unit-tested deterministically.
@@ -217,25 +241,34 @@ impl LoopState {
         Ok(())
     }
 
-    /// For every file message just RECEIVED LIVE in `step`, fetch its bytes from a
-    /// provider resolved from the author's shared-space membership, IF we do not
-    /// already hold them. Mirrors [`Self::auto_fetch_avatars`]. Catch-up (history)
-    /// files are deliberately NOT auto-fetched — the user clicks the placeholder to
-    /// pull an old (possibly large) file on demand. Dispatches only the blob-fetch
-    /// effects; the bytes rejoin via the internal space and emit `FileAvailable`.
+    /// For every file message just RECEIVED in `step` (`how` says by which path),
+    /// fetch its bytes from a provider resolved from the author's shared-space
+    /// membership, IF we do not already hold them. Mirrors [`Self::auto_fetch_avatars`].
+    ///
+    /// A message from ANOTHER DEVICE OF OUR OWN ACCOUNT counts like anyone else's:
+    /// its author is our account, but this device has never held its bytes (a photo
+    /// sent from the laptop must reach the phone). Our own sends need no filter: the
+    /// engine marks their attachments held when it echoes them
+    /// (`fetch_file_ref_if_missing` then emits nothing).
+    ///
+    /// Catch-up (history replayed after being away) only pulls IMAGES up to
+    /// [`CATCH_UP_AUTO_FETCH_MAX_BYTES`], so a phone that was in the background
+    /// still shows the photos it missed; an old video or a large file stays a
+    /// click-to-download card. Dispatches only the blob-fetch effects; the bytes
+    /// rejoin via the internal space and emit `FileAvailable`.
     pub(crate) fn auto_fetch_files<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
         step: &EngineStep,
+        how: Arrival,
     ) {
-        let me = engine.identity().clone();
-        // The event carries the logged FileRef, so no log lookup is needed. A remote
-        // peer's file, or the image of a custom emoji it added or reacted with.
+        // The event carries the logged FileRef, so no log lookup is needed. A
+        // member's file, or the image of a custom emoji it added or reacted with.
         let files: Vec<(FileRef, IdentityId)> = step
             .events
             .iter()
             .filter_map(|event| match event {
-                EngineEvent::MessageReceived(message) if message.author != me => Some(message),
+                EngineEvent::MessageReceived(message) => Some(message),
                 _ => None,
             })
             // Attachments, or a custom-emoji image (#90) from the space's emoji set
@@ -249,6 +282,7 @@ impl LoopState {
                     .into_iter()
                     .map(|file| (file.clone(), message.author.clone()))
             })
+            .filter(|(file, _)| how.auto_fetches(file))
             .collect();
         for (file, author) in files {
             if let Some(peer) = self.resolve_provider(engine, &author) {
