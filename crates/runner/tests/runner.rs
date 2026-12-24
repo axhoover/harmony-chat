@@ -409,14 +409,41 @@ async fn going_to_the_background_shows_offline_then_online() {
         .await
         .expect("join timeout")
         .expect("join ok");
-    wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
-
     let a_id = a.id.clone();
     let presence = move |e: &EngineEvent, want: bool| {
         matches!(e, EngineEvent::PresenceChanged { identity, online, .. }
             if *identity == a_id && *online == want)
     };
-    wait_for(&mut b_events, "B sees A online", |e| presence(e, true)).await;
+    // A's first online beat can land before B's join event, or be lost before the
+    // mesh forms (signals are never buffered), so note it in passing, warm the mesh
+    // with a message, and only then ask A to beat again if B has not seen it yet.
+    let seen_online = std::cell::Cell::new(false);
+    let note = |e: &EngineEvent| {
+        if presence(e, true) {
+            seen_online.set(true);
+        }
+    };
+    wait_for(&mut b_events, "B joined", |e| {
+        note(e);
+        is_joined(e, &ch)
+    })
+    .await;
+    timeout(T, a.handle.send_op(ch.clone(), post("warm"), None))
+        .await
+        .expect("warm send timeout")
+        .expect("warm send ok");
+    wait_for(&mut b_events, "B got warm", |e| {
+        note(e);
+        is_text(e, "warm")
+    })
+    .await;
+    if !seen_online.get() {
+        timeout(T, a.handle.set_foreground(true))
+            .await
+            .expect("foreground timeout")
+            .expect("foreground ok");
+        wait_for(&mut b_events, "B sees A online", |e| presence(e, true)).await;
+    }
 
     timeout(T, a.handle.set_foreground(false))
         .await
