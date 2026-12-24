@@ -15,6 +15,8 @@
 //! - [`screen`] (`ScreenState`): screen-share workers and their segments.
 //! - `profiles` and `files`: profile view-models, avatar and file fetches, the blob
 //!   GC keep-set (their little state stays on `LoopState`).
+//! - [`space_icons`] (`SpaceIconState`): setting a space's picture and fetching
+//!   the pictures other members set.
 //!
 //! The handlers here (`on_command`, `on_inbound`, `on_direct`, `on_internal`,
 //! `on_tick`) route each input to these services; small commands are handled inline.
@@ -54,6 +56,7 @@ pub(crate) mod membership;
 mod profiles;
 pub(crate) mod screen;
 pub(crate) mod signals;
+pub(crate) mod space_icons;
 pub(crate) mod sync;
 pub(crate) use screen::*;
 pub(crate) use signals::*;
@@ -101,6 +104,8 @@ pub(crate) struct LoopState {
     pub(crate) screen: screen::ScreenState,
     /// Each space's relay (depot): outbox, read state, jobs (`docs/relay.md`).
     pub(crate) depot: depot::DepotState,
+    /// Space icons: our fetch tries for the pictures we do not hold yet.
+    pub(crate) space_icons: space_icons::SpaceIconState,
 }
 
 /// Real wall clock as milliseconds since the Unix epoch — the impure time source
@@ -295,6 +300,13 @@ impl LoopState {
             }
             Command::EditSpaceContext { space, edit, reply } => {
                 let _ = reply.send(self.queue_context_edit(engine, space, edit).await);
+            }
+            Command::SetSpaceIcon {
+                space,
+                image,
+                reply,
+            } => {
+                let _ = reply.send(self.do_set_space_icon(engine, space, image).await);
             }
             Command::DeleteSpace { space, reply } => {
                 let edit =
@@ -989,6 +1001,7 @@ impl LoopState {
                 // Protect the freshly-fetched file before the next GC could sweep it.
                 // Just this hash: a full recompute decodes the whole message log.
                 self.transport.protect_blob(hash);
+                self.space_icon_fetched(hash);
                 let step = engine.on_file_fetched(hash);
                 self.drain(step).await;
             }
@@ -1071,6 +1084,10 @@ impl LoopState {
         // Relays: start a due exchange with each space's depot (detached).
         self.pump_depots(engine);
         self.pump_depot_media(engine);
+        // Space icons other members set that we do not hold yet.
+        if let Some(wanted) = self.space_icons_due(engine) {
+            self.pump_space_icons(wanted).await;
+        }
         // Joins through the relay folder (docs/relay.md §8): a pending join looks
         // for its Welcome; members answer requests left there.
         self.pump_depot_joins(engine);
@@ -1154,8 +1171,10 @@ impl LoopState {
                     self.signals.owed_beat_ms.insert(space.clone(), now_ms());
                 }
                 // A context change may add, change or remove the space's relay.
+                // It may also carry a new icon to fetch.
                 EngineEvent::SpaceContextChanged { space, .. } => {
                     self.depot.dirty.insert(space.clone());
+                    self.space_icon_changed();
                 }
                 EngineEvent::SpaceLeft(space) => {
                     self.forget_depot(space);

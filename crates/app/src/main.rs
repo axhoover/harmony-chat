@@ -882,6 +882,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 if context.deleted.is_some() {
                     continue;
                 }
+                if let Some(icon) = &context.meta.icon {
+                    refresh_file_held(ui, &session.handle, icon.hash).await;
+                }
                 ui.contexts.write().insert(ch.clone(), context);
             }
             shown.push(ch.clone());
@@ -1205,6 +1208,12 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 remove_space_message(ui, &space, &message);
             }
             EngineEvent::SpaceContextChanged { space, context } => {
+                // A new picture we may already hold (we set it, or fetched it
+                // before): show it without waiting for a download.
+                if let Some(icon) = context.meta.icon.clone() {
+                    let handle = session.handle.clone();
+                    spawn(async move { refresh_file_held(ui, &handle, icon.hash).await });
+                }
                 ui.contexts.write().insert(space, context);
             }
             EngineEvent::DepotStatusChanged { space, status } => {
