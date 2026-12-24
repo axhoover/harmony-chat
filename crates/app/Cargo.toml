@@ -22,6 +22,8 @@ harmony-engine.workspace = true
 harmony-runner.workspace = true
 # Pure folds of the op log (edits, deletes, reactions, emoji set, calls, unread).
 harmony-model.workspace = true
+# Removes identifying metadata from photos and videos before they are sent (media_prep.rs).
+harmony-scrub.workspace = true
 harmony-transport.workspace = true
 # Real microphone/speaker backend (milestone media-live). The app builds a
 # `CpalBackend` with a shared mute flag and injects it via `spawn_with_media`; the

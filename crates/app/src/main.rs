@@ -162,6 +162,7 @@ fn main() {
 
 mod file_asset;
 mod helpers;
+mod media_prep;
 mod roles_ui;
 mod screen;
 mod share_picker;
@@ -5831,6 +5832,9 @@ fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
             }
         }
     });
+    // The webview could not show this image or video (HEIC outside macOS, a codec it
+    // lacks): fall back to the Save card instead of a broken preview.
+    let mut preview_failed = use_signal(|| false);
     let size = profile::human_size(file.size);
     let icon = if file.is_image() {
         IconName::Image
@@ -5845,17 +5849,29 @@ fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
         // per-render base64 clone and no bytes held in app memory; a <video> Range-seeks
         // (DEFERRED.md #38, #24). An <img> issues no Range, so its read is whole: images
         // above `MAX_UNRANGED_READ_BYTES` get the Save card instead of an inline preview.
-        if file.is_image() && file.size <= file_asset::MAX_UNRANGED_READ_BYTES {
+        if file.is_image() && file.size <= file_asset::MAX_UNRANGED_READ_BYTES && !preview_failed()
+        {
             let src = file_asset::file_src(&hash, &file.mime, file.size);
             return rsx! {
                 a { class: "file-link", href: "{src}", download: "{file.name}", title: "{file.name}",
-                    img { class: "file-image", src: "{src}", alt: "{file.name}" }
+                    img {
+                        class: "file-image",
+                        src: "{src}",
+                        alt: "{file.name}",
+                        onerror: move |_| preview_failed.set(true),
+                    }
                 }
             };
         }
-        if file.is_video() {
+        if file.is_video() && !preview_failed() {
             return rsx! {
-                video { class: "file-video", controls: true, "aria-label": "{file.name}", src: file_asset::video_src(&hash, &file.mime, file.size) }
+                video {
+                    class: "file-video",
+                    controls: true,
+                    "aria-label": "{file.name}",
+                    src: file_asset::video_src(&hash, &file.mime, file.size),
+                    onerror: move |_| preview_failed.set(true),
+                }
             };
         }
         // Everything else: a card whose native Save… streams the blob to disk in
@@ -5973,6 +5989,39 @@ fn edit_last_message(ui: Ui) -> Option<EditDraft> {
         id: target.id.clone(),
         text,
     })
+}
+
+/// A picked file that could not be fully cleaned of hidden details, with where it was
+/// going, waiting for the person to choose Send anyway or Don't send.
+#[derive(Debug)]
+struct UncleanUpload {
+    file: RawFile,
+    reason: String,
+    space: SpaceId,
+    channel: ChannelId,
+    lifetime: Option<u64>,
+}
+
+/// Hand a prepared attachment to the runner; a failure shows a notice.
+async fn send_attachment(
+    ui: Ui,
+    session: Session,
+    space: SpaceId,
+    channel: ChannelId,
+    raw: RawFile,
+    lifetime: Option<u64>,
+) {
+    if raw.bytes.is_empty() {
+        return;
+    }
+    if let Err(e) = session
+        .handle
+        .send_file(space, channel, raw, lifetime)
+        .await
+    {
+        tracing::warn!("send_file failed: {e}");
+        show_notice(ui, "Couldn't send that file.".to_string());
+    }
 }
 
 #[component]
@@ -6152,6 +6201,9 @@ fn Composer(space: SpaceId) -> Element {
     // Open a native picker, read the chosen file, and send it as an attachment. The
     // runner serves the bytes as a blob and broadcasts only the metadata; the user's
     // auto-deletion preference rides with it. Errors become a log line, never a panic.
+    // A picked photo or video that could not be fully cleaned, waiting for Send anyway /
+    // Cancel (see `media_prep`).
+    let mut unclean_upload: Signal<Option<UncleanUpload>> = use_signal(|| None);
     let attach = use_callback(move |_: ()| {
         let Some(session) = ui.session.peek().clone() else {
             return;
@@ -6186,14 +6238,22 @@ fn Composer(space: SpaceId) -> Element {
                 );
                 return;
             }
-            let raw = RawFile { bytes, name };
-            if let Err(e) = session
-                .handle
-                .send_file(space, channel, raw, lifetime)
-                .await
-            {
-                tracing::warn!("send_file failed: {e}");
-                show_notice(ui, "Couldn't send that file.".to_string());
+            // Remove location and other hidden details from photos and videos (and turn
+            // HEIC into JPEG where the OS can) before anything leaves this device. One
+            // that can't be fully cleaned waits for the person's say-so below.
+            match media_prep::prepare(bytes, name).await {
+                media_prep::Prepared::Ready(raw) => {
+                    send_attachment(ui, session, space, channel, raw, lifetime).await;
+                }
+                media_prep::Prepared::NeedsConsent { file, reason } => {
+                    unclean_upload.set(Some(UncleanUpload {
+                        file,
+                        reason,
+                        space,
+                        channel,
+                        lifetime,
+                    }));
+                }
             }
         });
     });
@@ -6242,6 +6302,59 @@ fn Composer(space: SpaceId) -> Element {
 
     rsx! {
         div { class: "composer",
+            if let Some(pending) = unclean_upload.read().as_ref() {
+                div {
+                    class: "upload-confirm",
+                    id: "upload-confirm",
+                    role: "alertdialog",
+                    "aria-labelledby": "upload-confirm-title",
+                    "aria-describedby": "upload-confirm-reason",
+                    onkeydown: move |e| {
+                        if a11y::is_escape(&e) {
+                            unclean_upload.set(None);
+                        }
+                    },
+                    a11y::FocusScope { id: "upload-confirm", kind: a11y::ScopeKind::Dialog }
+                    p { id: "upload-confirm-title", class: "upload-confirm-title",
+                        "Send “{pending.file.name}” with its hidden details?"
+                    }
+                    p { id: "upload-confirm-reason", class: "upload-confirm-reason",
+                        "{pending.reason}"
+                    }
+                    div { class: "upload-confirm-actions",
+                        button {
+                            class: "msg-action danger",
+                            onclick: move |_| {
+                                let Some(pending) = unclean_upload.take() else {
+                                    return;
+                                };
+                                let Some(session) = ui.session.peek().clone() else {
+                                    return;
+                                };
+                                spawn(async move {
+                                    send_attachment(
+                                        ui,
+                                        session,
+                                        pending.space,
+                                        pending.channel,
+                                        pending.file,
+                                        pending.lifetime,
+                                    )
+                                    .await;
+                                });
+                            },
+                            "Send anyway"
+                        }
+                        // Focus starts on the safe choice.
+                        button {
+                            class: "msg-action ghost",
+                            autofocus: true,
+                            onclick: move |_| unclean_upload.set(None),
+                            "Don't send"
+                        }
+                    }
+                }
+            }
             // Quoted-reply banner: "Replying to <author>: <snippet>  ✕". Floated above
             // the input like the sync pill; ✕ cancels. Never blocks input.
             if let Some(reply) = replying.clone() {

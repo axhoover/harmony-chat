@@ -2890,6 +2890,41 @@ select:focus {
 }
 
 /* The inline "delete for everyone?" confirm under one of our lines. */
+/* "Send with its hidden details?": a photo or video that could not be cleaned of
+   location and other metadata (media_prep.rs). Floats above the composer like the
+   autocomplete, so the input stays where it is. */
+.upload-confirm {
+  position: absolute;
+  left: 24px;
+  right: 24px;
+  bottom: 100%;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--danger);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 0.8571rem;
+}
+
+.upload-confirm-title {
+  margin: 0;
+  font-weight: 600;
+}
+
+.upload-confirm-reason {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.upload-confirm-actions {
+  display: flex;
+  gap: 8px;
+}
+
 .delete-confirm {
   flex-basis: 100%;
   display: flex;

@@ -3341,6 +3341,7 @@ dependencies = [
  "harmony-model",
  "harmony-runner",
  "harmony-screen",
+ "harmony-scrub",
  "harmony-store",
  "harmony-transport",
  "harmony-updater",
@@ -3597,6 +3598,13 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "windows 0.62.2",
+]
+
+[[package]]
+name = "harmony-scrub"
+version = "0.2.0"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]

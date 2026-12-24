@@ -1370,3 +1370,22 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        (#111): the guard uses no local revocation knowledge, by design.
      - **The relay URL may name loopback or LAN hosts (B3)**: a member with Manage space makes
        every client send PROPFIND/GET there. Writes still need a Harmony-only WebDAV listing.
+
+## Media privacy
+
+122. **Photo/video metadata cleaning (`harmony-scrub`, app `media_prep`) is lossless, not a
+     re-encode.** Every attached photo and video is cleaned before upload; what it does not do:
+     - **HEIC is converted to JPEG only on macOS** (the OS's `sips`, no HEVC decoder of ours, for
+       licence/patent reasons). Windows and Linux send the HEIC itself with its Exif/XMP emptied;
+       a receiver whose webview cannot show HEIC gets the Save card. Converting there needs an OS
+       codec (Windows WIC + the HEVC extension) or a bundled decoder.
+     - **Video telemetry tracks** (GoPro `gpmd`, `camm`, Sony `rtmd`) can carry GPS per frame; they
+       are detected and the sender is ASKED, not stripped (dropping a track means rewriting the
+       sample tables). Apple `mebx` timed-metadata tracks are not recognised at all.
+     - **Formats we cannot clean** (TIFF, camera RAW/DNG, JPEG XL, anything malformed) are not
+       sent silently: the sender gets "Send anyway / Don't send".
+     - **Dropped, not kept:** a JPEG's embedded motion-photo video and HDR gain map (they live after
+       EOI or in APP segments), MPF extra images, and every Exif tag but Orientation.
+     - **Not removed:** what the pixels or audio themselves reveal, encoder/library strings inside
+       codec bitstreams, and a video's per-track `hdlr` names. File NAMES are sent as chosen.
+     - The app still reads a whole file into memory before the size check (300 MiB cap).
