@@ -39,6 +39,9 @@ pub const TAG_LIVE: u8 = 0x00;
 pub const TAG_RELAY: u8 = 0x01;
 /// Discriminant byte for an opaque signal-lane frame (never buffered).
 pub const TAG_SIGNAL: u8 = 0x02;
+/// A direct-message ENVELOPE carried through a space it does not belong to
+/// (docs/direct-messages.md): opaque to the relay, buffered in its own lane.
+pub const TAG_DIRECT: u8 = 0x03;
 
 /// The identity of ONE run of ONE peer's relay buffer: 16 random bytes the host
 /// mints from the OS CSPRNG each time it constructs a [`crate::Relay`].
@@ -81,6 +84,9 @@ pub struct CatchUpCursor {
 pub struct BufferedFrame {
     /// The buffering peer's per-space monotonic sequence number.
     pub seq: u64,
+    /// A direct-message envelope (replayed through the direct handler), not an
+    /// MLS frame of the space.
+    pub direct: bool,
     /// The original opaque frame (live MLS handshake or application bytes).
     pub bytes: Vec<u8>,
 }
@@ -150,6 +156,8 @@ pub enum InboundFrame {
     Relay(RelayMsg),
     /// An opaque signal-lane frame (the payload after the [`TAG_SIGNAL`] byte).
     Signal(Vec<u8>),
+    /// A [`TAG_DIRECT`] envelope body.
+    Direct(Vec<u8>),
 }
 
 /// Frame a live, opaque MLS frame for the wire: `TAG_LIVE ‖ mls_bytes`.
@@ -165,6 +173,14 @@ pub fn frame_signal(signal: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + signal.len());
     out.push(TAG_SIGNAL);
     out.extend_from_slice(signal);
+    out
+}
+
+/// Frame a direct-message envelope for the wire: `TAG_DIRECT ‖ bytes`.
+pub fn frame_direct(envelope: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + envelope.len());
+    out.push(TAG_DIRECT);
+    out.extend_from_slice(envelope);
     out
 }
 
@@ -184,6 +200,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<InboundFrame, WireError> {
     match *tag {
         TAG_LIVE => Ok(InboundFrame::Live(body.to_vec())),
         TAG_SIGNAL => Ok(InboundFrame::Signal(body.to_vec())),
+        TAG_DIRECT => Ok(InboundFrame::Direct(body.to_vec())),
         TAG_RELAY => {
             let msg = postcard::from_bytes(body).map_err(|e| WireError::Codec(e.to_string()))?;
             Ok(InboundFrame::Relay(msg))
@@ -218,6 +235,16 @@ mod tests {
         assert_eq!(
             decode_frame(&framed).expect("decode"),
             InboundFrame::Signal(b"sealed".to_vec())
+        );
+    }
+
+    #[test]
+    fn direct_frame_round_trips_and_is_tagged_direct() {
+        let framed = frame_direct(b"envelope");
+        assert_eq!(framed[0], TAG_DIRECT);
+        assert_eq!(
+            decode_frame(&framed).expect("decode"),
+            InboundFrame::Direct(b"envelope".to_vec())
         );
     }
 

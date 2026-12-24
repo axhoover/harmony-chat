@@ -175,7 +175,10 @@ pub const MAX_LOGICAL: u64 = 1 << 48;
 /// 25: files through the relay (`docs/relay.md` §9): `DepotConfig::{media_mb,
 /// media_file_mb}` in the space context, the sealed file buffer
 /// (`harmony_depot::media`) and the held-files list in every ack file.
-pub const PROTOCOL_VERSION: u32 = 25;
+/// 26: direct messages (`docs/direct-messages.md`): `TAG_DIRECT` envelopes carried
+/// through shared spaces, the `direct` flag on a buffered catch-up frame,
+/// `SpaceContext::direct` and the `SEND_DIRECT_MESSAGES` permission.
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)

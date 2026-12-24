@@ -397,3 +397,53 @@ impl SpaceGroup {
         })
     }
 }
+
+/// The key of a direct conversation's CARRIED BODIES (docs/direct-messages.md):
+/// an envelope's body is `nonce[24] ‖ XChaCha20-Poly1305_key(nonce, plaintext ; aad)`.
+/// The key is derived by the caller from the conversation's carrier key; the
+/// carrying space only lends its RNG.
+impl SpaceGroup {
+    /// Seal `plaintext` under `key` with a fresh random nonce.
+    pub fn seal_carried_body(
+        &self,
+        key: &[u8; KEY_LEN],
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, CryptoError> {
+        let nonce: [u8; NONCE_LEN] = self
+            .provider
+            .rand()
+            .random_array()
+            .map_err(|e| CryptoError::Mls(format!("carried nonce: {e:?}")))?;
+        let body = XChaCha20Poly1305::new(key.as_slice().into())
+            .encrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad,
+                },
+            )
+            .map_err(|_| reject("carried seal failed"))?;
+        let mut out = Vec::with_capacity(NONCE_LEN + body.len());
+        out.extend_from_slice(&nonce);
+        out.extend_from_slice(&body);
+        Ok(out)
+    }
+}
+
+/// Open a body sealed by [`SpaceGroup::seal_carried_body`]. A wrong key, AAD or a
+/// tampered body is [`CryptoError::DirectNotForUs`].
+pub fn open_carried_body(
+    key: &[u8; KEY_LEN],
+    aad: &[u8],
+    sealed: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, CryptoError> {
+    if sealed.len() < NONCE_LEN {
+        return Err(CryptoError::DirectNotForUs);
+    }
+    let (nonce, body) = sealed.split_at(NONCE_LEN);
+    XChaCha20Poly1305::new(key.as_slice().into())
+        .decrypt(XNonce::from_slice(nonce), Payload { msg: body, aad })
+        .map(Zeroizing::new)
+        .map_err(|_| CryptoError::DirectNotForUs)
+}

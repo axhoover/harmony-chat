@@ -132,6 +132,16 @@ pub const DEFAULT_TTL_MS: u64 = 3 * MS_PER_DAY;
 /// fallen too far behind.
 pub const DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE: usize = 64 * 1024 * 1024;
 
+/// How long a DIRECT-message envelope stays in a space's buffer: 14 days. It has
+/// no originator to ack it (envelopes are anonymous to their carriers), so only
+/// this TTL and [`MAX_BUFFERED_DIRECT_BYTES_PER_SPACE`] reap it.
+pub const DIRECT_TTL_MS: u64 = 14 * MS_PER_DAY;
+
+/// The per-space byte budget of the DIRECT lane, apart from the space's own
+/// frames so envelopes never push out the space's history (nor the reverse):
+/// 8 MiB, oldest envelope evicted first.
+pub const MAX_BUFFERED_DIRECT_BYTES_PER_SPACE: usize = 8 * 1024 * 1024;
+
 /// Hard cap on the number of frames in a single catch-up batch, applied on BOTH
 /// the serve side ([`Relay::handle_request`] never emits more than this) and the
 /// apply side ([`Relay::apply_batch`] rejects a larger batch). Catch-up batches
@@ -211,6 +221,9 @@ pub enum FrameKind {
     /// roster member has acked past it, or the TTL expires), but evicted first under
     /// the byte cap and never persisted.
     App,
+    /// A direct-message envelope carried through the space
+    /// ([`Relay::observe_direct`]): no ack, its own TTL and byte budget.
+    Direct,
 }
 
 /// One buffered frame: opaque bytes, its per-space seq, its kind (for the
@@ -230,7 +243,10 @@ struct Entry {
 #[derive(Default)]
 struct SpaceBuffer {
     next_seq: u64,
+    /// Bytes of the space's own frames (commits and application frames).
     buffered_bytes: usize,
+    /// Bytes of the direct lane's envelopes.
+    direct_bytes: usize,
     /// A deque so evicting at the front (the common case at the byte cap) is
     /// O(1), not a shift of every buffered frame.
     entries: VecDeque<Entry>,
@@ -246,16 +262,33 @@ struct SpaceBuffer {
 fn evict_over_cap(buf: &mut SpaceBuffer, cap: usize) {
     while buf.buffered_bytes > cap && !buf.entries.is_empty() {
         // The oldest App frame (lowest index, since entries are seq-ascending);
-        // failing that, index 0 — the oldest entry overall, necessarily a commit.
+        // failing that, the oldest commit. Direct envelopes have their own budget.
         let idx = buf
             .entries
             .iter()
             .position(|e| e.kind == FrameKind::App)
-            .unwrap_or(0);
+            .or_else(|| buf.entries.iter().position(|e| e.kind == FrameKind::Commit));
+        let Some(idx) = idx else {
+            break;
+        };
         let Some(removed) = buf.entries.remove(idx) else {
             break;
         };
         buf.buffered_bytes = buf.buffered_bytes.saturating_sub(removed.bytes.len());
+    }
+}
+
+/// Evict the OLDEST direct envelopes from `buf` until the direct lane is within
+/// `cap`.
+fn evict_direct_over_cap(buf: &mut SpaceBuffer, cap: usize) {
+    while buf.direct_bytes > cap {
+        let Some(idx) = buf.entries.iter().position(|e| e.kind == FrameKind::Direct) else {
+            break;
+        };
+        let Some(removed) = buf.entries.remove(idx) else {
+            break;
+        };
+        buf.direct_bytes = buf.direct_bytes.saturating_sub(removed.bytes.len());
     }
 }
 
@@ -274,6 +307,9 @@ pub struct AppliedBatch {
     /// The frames not yet applied, IN SEQ ORDER, for the caller to feed to
     /// `harmony-crypto`. Empty when the batch was ignored or all duplicates.
     pub frames: Vec<Vec<u8>>,
+    /// The direct-message envelopes among the new frames, IN SEQ ORDER, for the
+    /// caller's direct handler (they are not frames of the space's group).
+    pub direct: Vec<Vec<u8>>,
     /// The responder holds more, and this batch advanced our cursor: ask that
     /// responder again ([`Relay::make_catch_up_request`]) to pull the next window.
     pub ask_more: bool,
@@ -445,6 +481,35 @@ impl Relay {
         seq
     }
 
+    /// Buffer a DIRECT-message envelope carried through `space` and assign it the
+    /// space's next seq, so catch-up serves it in order with the space's frames.
+    /// Unlike [`Self::observe`] it advances no ack mark (the envelope is anonymous
+    /// to its carriers), it is kept for [`DIRECT_TTL_MS`] whatever the acks say,
+    /// and it counts against the direct lane's own budget
+    /// ([`MAX_BUFFERED_DIRECT_BYTES_PER_SPACE`], oldest first). Disabled
+    /// buffering still advances the seq. Returns the assigned seq.
+    pub fn observe_direct(&mut self, space: &SpaceId, now_ms: u64, bytes: Vec<u8>) -> u64 {
+        let buf = self.spaces.entry(space.clone()).or_default();
+        buf.next_seq += 1;
+        let seq = buf.next_seq;
+        if self.enabled {
+            buf.direct_bytes = buf.direct_bytes.saturating_add(bytes.len());
+            buf.entries.push_back(Entry {
+                seq,
+                buffered_at_ms: now_ms,
+                kind: FrameKind::Direct,
+                bytes,
+            });
+            evict_direct_over_cap(buf, MAX_BUFFERED_DIRECT_BYTES_PER_SPACE);
+        }
+        seq
+    }
+
+    /// Bytes buffered in `space`'s direct lane.
+    pub fn buffered_direct_bytes(&self, space: &SpaceId) -> usize {
+        self.spaces.get(space).map_or(0, |buf| buf.direct_bytes)
+    }
+
     /// Build a catch-up request for `space`: "send me everything I have not
     /// applied". Carries every cursor this node holds for the space, most
     /// recently used first (at most [`MAX_CATCH_UP_CURSORS`]); a responder with no
@@ -596,6 +661,7 @@ impl Relay {
             .take(taken)
             .map(|e| BufferedFrame {
                 seq: e.seq,
+                direct: e.kind == FrameKind::Direct,
                 bytes: e.bytes.clone(),
             })
             .collect();
@@ -672,22 +738,25 @@ impl Relay {
             }
             return Ok(AppliedBatch {
                 frames: Vec::new(),
+                direct: Vec::new(),
                 ask_more: false,
                 cursors_changed: reset,
             });
         }
         let last = frames.last().map_or(cur, |frame| frame.seq);
-        let out: Vec<Vec<u8>> = frames
+        let (direct, out): (Vec<BufferedFrame>, Vec<BufferedFrame>) = frames
             .into_iter()
             .filter(|frame| frame.seq > cur)
-            .map(|frame| frame.bytes)
-            .collect();
+            .partition(|frame| frame.direct);
+        let out: Vec<Vec<u8>> = out.into_iter().map(|frame| frame.bytes).collect();
+        let direct: Vec<Vec<u8>> = direct.into_iter().map(|frame| frame.bytes).collect();
         let advanced = last > cur;
         if advanced || reset {
             self.set_cursor(&space, instance, last.max(cur));
         }
         Ok(AppliedBatch {
             frames: out,
+            direct,
             ask_more: more && advanced,
             cursors_changed: advanced || reset,
         })
@@ -732,13 +801,23 @@ impl Relay {
             };
             let before = buf.entries.len();
             buf.entries.retain(|e| {
+                let age = now_ms.saturating_sub(e.buffered_at_ms);
+                if e.kind == FrameKind::Direct {
+                    // Nobody acks an envelope: only its own TTL reaps it.
+                    return age <= DIRECT_TTL_MS;
+                }
                 let acked_by_all = e.seq <= threshold;
-                let expired = now_ms.saturating_sub(e.buffered_at_ms) > ttl_ms;
+                let expired = age > ttl_ms;
                 !(acked_by_all || expired)
             });
-            // Keep the byte counter exact alongside the prune (mirrors the running
-            // total maintained on push/eviction in `observe`).
-            buf.buffered_bytes = buf.entries.iter().map(|e| e.bytes.len()).sum();
+            // Keep the byte counters exact alongside the prune (mirrors the running
+            // totals maintained on push/eviction in `observe`).
+            let (direct, own): (Vec<&Entry>, Vec<&Entry>) = buf
+                .entries
+                .iter()
+                .partition(|e| e.kind == FrameKind::Direct);
+            buf.buffered_bytes = own.iter().map(|e| e.bytes.len()).sum();
+            buf.direct_bytes = direct.iter().map(|e| e.bytes.len()).sum();
             dropped += before - buf.entries.len();
         }
         dropped
@@ -841,9 +920,10 @@ fn varint_len(value: u64) -> usize {
 }
 
 /// Bytes one [`BufferedFrame`] built from `entry` adds to an encoded batch:
-/// `varint(seq) ‖ varint(len) ‖ bytes`.
+/// `varint(seq) ‖ direct flag ‖ varint(len) ‖ bytes`.
 fn buffered_frame_len(entry: &Entry) -> usize {
     varint_len(entry.seq)
+        .saturating_add(1)
         .saturating_add(varint_len(entry.bytes.len() as u64))
         .saturating_add(entry.bytes.len())
 }
@@ -880,16 +960,19 @@ mod tests {
                 kind: FrameKind::App,
                 bytes: vec![0xAB; len],
             };
-            let frame = BufferedFrame {
-                seq,
-                bytes: entry.bytes.clone(),
-            };
-            let encoded = postcard::to_allocvec(&frame).expect("encode");
-            assert_eq!(
-                buffered_frame_len(&entry),
-                encoded.len(),
-                "seq {seq} len {len}"
-            );
+            for direct in [false, true] {
+                let frame = BufferedFrame {
+                    seq,
+                    direct,
+                    bytes: entry.bytes.clone(),
+                };
+                let encoded = postcard::to_allocvec(&frame).expect("encode");
+                assert_eq!(
+                    buffered_frame_len(&entry),
+                    encoded.len(),
+                    "seq {seq} len {len}"
+                );
+            }
         }
     }
 }

@@ -76,6 +76,58 @@ pub struct SpaceContext {
     /// context accepts no further change and admits nobody, and every member
     /// erases the space's history once it applies the deleting commit.
     pub deleted: Option<SpaceDeletion>,
+    /// Set when this group is a DIRECT CONVERSATION, not a space
+    /// (docs/direct-messages.md): the one or two accounts whose devices may hold a
+    /// leaf. Fixed at creation; a direct context never changes, admits nobody by
+    /// invite, and holds no roles, invites, approvals, bans or relay.
+    pub direct: Option<DirectParties>,
+}
+
+/// The accounts of a direct conversation: two people, or one account talking
+/// to itself (notes to self). Kept sorted and distinct so every member encodes
+/// the same bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectParties {
+    pub accounts: Vec<IdentityId>,
+}
+
+impl DirectParties {
+    /// The parties of a conversation between `a` and `b` (the same account twice
+    /// is a note-to-self conversation).
+    pub fn new(a: &IdentityId, b: &IdentityId) -> Self {
+        let mut accounts = vec![a.clone(), b.clone()];
+        accounts.sort();
+        accounts.dedup();
+        Self { accounts }
+    }
+
+    /// Whether `account` is a party.
+    pub fn includes(&self, account: &IdentityId) -> bool {
+        self.accounts.contains(account)
+    }
+
+    /// The other party as seen by `me` (`me` itself for notes to self), or
+    /// `None` if `me` is not a party.
+    pub fn peer_of(&self, me: &IdentityId) -> Option<IdentityId> {
+        if !self.includes(me) {
+            return None;
+        }
+        Some(
+            self.accounts
+                .iter()
+                .find(|a| *a != me)
+                .unwrap_or(me)
+                .clone(),
+        )
+    }
+
+    fn validate(&self) -> Result<(), SpaceContextError> {
+        let sorted = self.accounts.windows(2).all(|w| w[0] < w[1]);
+        if !(1..=2).contains(&self.accounts.len()) || !sorted {
+            return Err(SpaceContextError::Direct);
+        }
+        Ok(())
+    }
 }
 
 /// One banned account.
@@ -152,6 +204,8 @@ pub enum InviteRefusal {
     SpaceDeleted,
     #[error("you are banned from this space")]
     Banned,
+    #[error("a direct conversation takes no invites")]
+    DirectConversation,
 }
 
 /// What a space does with a request to join.
@@ -202,6 +256,8 @@ pub enum SpaceContextError {
     DuplicateBan,
     #[error("a banned account cannot be approved to join")]
     BannedApproved,
+    #[error("a direct conversation names one or two accounts and holds nothing else")]
+    Direct,
 }
 
 fn has_control(s: &str) -> bool {
@@ -315,6 +371,18 @@ impl SpaceContext {
         if let Some(depot) = &self.depot {
             depot.validate()?;
         }
+        if let Some(direct) = &self.direct {
+            direct.validate()?;
+            let bare = self.invites.is_empty()
+                && self.approved.is_empty()
+                && self.roles.is_empty()
+                && self.depot.is_none()
+                && self.banned.is_empty()
+                && self.deleted.is_none();
+            if !bare {
+                return Err(SpaceContextError::Direct);
+            }
+        }
         Ok(())
     }
 
@@ -348,6 +416,9 @@ impl SpaceContext {
     ) -> Admission {
         if self.deleted.is_some() {
             return Admission::Refused(InviteRefusal::SpaceDeleted);
+        }
+        if self.direct.is_some() {
+            return Admission::Refused(InviteRefusal::DirectConversation);
         }
         if self.is_banned(account) {
             return Admission::Refused(InviteRefusal::Banned);

@@ -341,6 +341,11 @@ pub enum MembershipSlot {
     /// and the note a pending join presents with its KeyPackage, kept until the
     /// join completes or is abandoned.
     JoinTicket = 3,
+    /// The engine's record of a DIRECT CONVERSATION (docs/direct-messages.md): its
+    /// peer, carrier key and state (a request sent or received, a device waiting
+    /// to be added, or active), plus frames waiting for a shared space to carry
+    /// them. Keyed by the conversation id, which exists before any group state.
+    Direct = 4,
 }
 
 impl MembershipSlot {

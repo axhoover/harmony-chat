@@ -1218,6 +1218,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     harmony_core_types::InviteRefusal::BadProof => "invite refused",
                     harmony_core_types::InviteRefusal::SpaceDeleted => "this space was deleted",
                     harmony_core_types::InviteRefusal::Banned => "you are banned from this space",
+                    harmony_core_types::InviteRefusal::DirectConversation => {
+                        "this is a direct conversation, not a space"
+                    }
                 };
                 ui.join_status.write().insert(space, text.to_string());
             }

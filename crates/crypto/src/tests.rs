@@ -1681,3 +1681,50 @@ fn direct_seal_names_no_recipient_and_signs_the_recipient_list() {
     bad[4 + 7] ^= 1;
     assert!(group_b.open_direct(&bad).is_err());
 }
+
+#[test]
+fn carrier_key_is_shared_by_members_and_keeps_the_previous_epoch() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let (epoch, key_a) = group_a.carrier_key().expect("a key");
+    let (epoch_b, key_b) = group_b.carrier_key().expect("b key");
+    assert_eq!(epoch, epoch_b);
+    assert_eq!(*key_a, *key_b);
+
+    // B commits: the key changes, and the previous epoch's is still known.
+    let commit = group_b.self_update(&b.signer).expect("update");
+    group_b.merge_pending().expect("merge");
+    group_a.process_incoming(&commit).expect("a applies");
+    let (next, fresh) = group_a.carrier_key().expect("fresh");
+    assert_eq!(next, epoch + 1);
+    assert_ne!(*fresh, *key_a);
+    let old = group_a.carrier_key_at(epoch).expect("lookup").expect("kept");
+    assert_eq!(*old, *key_a);
+    assert!(group_a.carrier_key_at(epoch + 5).expect("lookup").is_none());
+    // The carrier key differs from the signal key's label: distinct secrets.
+    assert_ne!(CARRIER_EXPORTER_LABEL, crate::SIGNAL_EXPORTER_LABEL);
+}
+
+#[test]
+fn carried_bodies_open_only_under_their_key_and_aad() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (group_a, _group_b) = two_member_group(&a, &b);
+    let key = [7u8; 32];
+    let one = group_a.seal_carried_body(&key, b"aad", b"hello").expect("seal");
+    let two = group_a.seal_carried_body(&key, b"aad", b"hello").expect("seal");
+    assert_ne!(one, two, "a fresh nonce each time");
+    assert_eq!(
+        open_carried_body(&key, b"aad", &one).expect("open").as_slice(),
+        b"hello"
+    );
+    assert!(open_carried_body(&[8u8; 32], b"aad", &one).is_err());
+    assert!(open_carried_body(&key, b"other", &one).is_err());
+    let mut bad = one.clone();
+    if let Some(last) = bad.last_mut() {
+        *last ^= 1;
+    }
+    assert!(open_carried_body(&key, b"aad", &bad).is_err());
+    assert!(open_carried_body(&key, b"aad", &one[..10]).is_err());
+}

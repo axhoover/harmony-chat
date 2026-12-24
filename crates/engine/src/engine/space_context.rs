@@ -79,6 +79,8 @@ pub enum ContextRefusal {
     Unban,
     #[error("the commit adds a device of a banned account")]
     BannedAdd,
+    #[error("a direct conversation's context never changes, and only its two accounts' devices may join it")]
+    Direct,
 }
 
 /// Whether `committer` may change the space context from `old` to `new`, judged by
@@ -115,6 +117,11 @@ pub fn authorize_context_change(
     committer: &IdentityId,
 ) -> Result<(), ContextRefusal> {
     use harmony_core_types::Permissions;
+    // A direct conversation's context is fixed when the group is created, and a
+    // space never becomes one (nor the reverse).
+    if (old.direct.is_some() || new.direct.is_some()) && new != old {
+        return Err(ContextRefusal::Direct);
+    }
     if old.deleted.is_some() && new != old {
         return Err(ContextRefusal::Deleted);
     }
@@ -231,6 +238,12 @@ pub fn authorize_context_change(
 /// - **Bans.** No commit adds a leaf of an account banned in the old or the new
 ///   context, not even a new device of it.
 ///
+/// - **Direct conversations** ([`SpaceContext::direct`]): the context never
+///   changes, and a commit may add or remove only leaves of the two accounts. No
+///   role, invite or approval applies: either party may add its own new device or
+///   the other's (an accepted request), and remove any leaf (a revoked device,
+///   or the other party leaving the conversation).
+///
 /// Like the context rule it is deterministic: only the agreed group state and the
 /// commit itself, no clock and no local knowledge (so a revoked or departed
 /// device of ANOTHER account is removed by someone with `KICK_MEMBERS`, not by
@@ -245,6 +258,16 @@ pub fn authorize_commit(
     use harmony_core_types::Permissions;
     if new != old {
         authorize_context_change(old, new, committer)?;
+    }
+    if let Some(parties) = &old.direct {
+        let outsider = |account: &IdentityId| !parties.includes(account);
+        if outsider(committer)
+            || added.iter().any(|leaf| outsider(&leaf.account))
+            || removed.iter().any(outsider)
+        {
+            return Err(ContextRefusal::Direct);
+        }
+        return Ok(());
     }
     // A deleted space admits nobody, whatever the commit claims.
     if (old.deleted.is_some() || new.deleted.is_some()) && !added.is_empty() {

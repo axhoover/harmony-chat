@@ -46,7 +46,7 @@ mod state;
 mod wire;
 
 pub use bundle::{OpenedBundle, BUNDLE_EXPORTER_LABEL, MAX_BUNDLE_BODY};
-pub use direct::{OpenedDirect, MAX_DIRECT_PAYLOAD, MAX_DIRECT_RECIPIENTS};
+pub use direct::{open_carried_body, OpenedDirect, MAX_DIRECT_PAYLOAD, MAX_DIRECT_RECIPIENTS};
 pub use error::CryptoError;
 pub use group::{
     frame_meta, AddedLeaf, CommitChange, ContextGuard, FrameMeta, Incoming, PendingMember,
@@ -55,7 +55,7 @@ pub use group::{
 pub use harmony_account::{DeviceCredential, VerifiedDevice};
 pub use newcomer::{NEWCOMER_EXPORTER_LABEL, NEWCOMER_SEALED_LEN};
 pub use provider::{DeviceSigner, HarmonyProvider, HybridCrypto};
-pub use signal::{OpenedSignal, MAX_SIGNAL_BODY, SIGNAL_EXPORTER_LABEL};
+pub use signal::{OpenedSignal, CARRIER_EXPORTER_LABEL, MAX_SIGNAL_BODY, SIGNAL_EXPORTER_LABEL};
 pub use state::{StateDelta, StateEntries};
 pub use wire::{device_in_key_package, signer_from_device};
 
