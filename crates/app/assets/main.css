@@ -549,10 +549,11 @@ select:focus {
 .shell {
   display: grid;
   grid-template-columns: 72px 240px minmax(0, 1fr) 0;
-  grid-template-rows: 52px minmax(0, 1fr);
+  grid-template-rows: 52px auto minmax(0, 1fr);
   grid-template-areas:
-    "spaces pane topbar  topbar"
-    "spaces pane feed    members";
+    "spaces pane topbar    topbar"
+    "spaces pane callstrip callstrip"
+    "spaces pane feed      members";
   height: 100vh;
 }
 
@@ -6874,4 +6875,76 @@ html[data-platform="ios"] .feed { touch-action: pan-y; }
 .swipe-settle { transition: transform .15s ease; }
 @media (prefers-reduced-motion: reduce) {
   .swipe-settle { transition: none; }
+}
+
+/* The call strip (nav.rs `CallStrip`): a phone's (or a narrow window's) Mute and Leave
+   under the top bar. Wider windows have the call panel in the channel list instead. */
+.call-strip {
+  grid-area: callstrip;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  background: color-mix(in srgb, var(--success) 10%, var(--surface));
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+.call-strip-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.call-strip-open .icon { color: var(--text-muted); flex: 0 0 auto; }
+.call-strip-room {
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.call-strip-count {
+  color: var(--text-muted);
+  font-size: 0.857rem;
+  white-space: nowrap;
+}
+.call-strip-controls {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 8px;
+}
+.call-strip-controls .call-btn.icon-only {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+}
+@media (max-width: 819px) {
+  .call-strip { display: flex; }
+  /* The strip carries the controls; the call view keeps to who is talking. */
+  .call-view { padding: 8px 12px; }
+}
+@media (max-width: 559px) {
+  /* One row of smaller tiles that scrolls sideways, so the chat stays in view. */
+  .call-grid {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .call-grid .participant {
+    flex: 0 0 auto;
+    width: 104px;
+    padding: 8px 6px;
+  }
+  .call-grid .participant.sharing { width: min(280px, 80vw); }
+  .call-grid.theater { flex-wrap: wrap; overflow-x: visible; }
+  .call-grid.theater .participant.focused { width: 100%; }
 }

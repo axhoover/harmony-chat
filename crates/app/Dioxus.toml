@@ -29,6 +29,9 @@ icon       = [
 # identifier (`[bundle] identifier` above), which Xcode makes once (see the doc).
 [ios]
 deployment_target = "17.0"
+# A call keeps running (and the app online) when the screen locks or another app opens:
+# iOS keeps an app with an active audio session alive in the background.
+background_modes = ["audio"]
 
 # Extra Info.plist keys. iOS asks the person before the first use of each and shows
 # these sentences.

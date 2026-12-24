@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use harmony_media_io::{AudioSink, AudioSource};
 use harmony_runner::MediaBackend;
 
+use crate::ios_session::SessionHold;
 use crate::sink::CpalAudioSink;
 use crate::source::CpalAudioSource;
 
@@ -53,25 +54,54 @@ impl CpalBackend {
 
 impl MediaBackend for CpalBackend {
     fn capture(&self) -> Box<dyn AudioSource + Send> {
+        // iPhone: the audio session must be in call mode BEFORE the input opens (its
+        // default category has no microphone). A no-op elsewhere.
+        let hold = SessionHold::acquire();
         let input = self.selection().input;
-        match CpalAudioSource::new(input, Some(Arc::clone(&self.muted))) {
+        let inner: Box<dyn AudioSource + Send> = match CpalAudioSource::new(
+            input,
+            Some(Arc::clone(&self.muted)),
+        ) {
             Ok(source) => Box::new(source),
             Err(e) => {
                 tracing::error!(error = %e, "microphone unavailable; this call captures no audio");
                 Box::new(NullSource)
             }
-        }
+        };
+        Box::new(Held { inner, _hold: hold })
     }
 
     fn playback(&self) -> Box<dyn AudioSink + Send> {
+        let hold = SessionHold::acquire();
         let output = self.selection().output;
-        match CpalAudioSink::new(output) {
+        let inner: Box<dyn AudioSink + Send> = match CpalAudioSink::new(output) {
             Ok(sink) => Box::new(sink),
             Err(e) => {
                 tracing::error!(error = %e, "speaker unavailable; this call plays no audio");
                 Box::new(NullSink)
             }
-        }
+        };
+        Box::new(Held { inner, _hold: hold })
+    }
+}
+
+/// A source or sink plus the [`SessionHold`] that keeps the iPhone's audio session in
+/// call mode for as long as it is open. Field order matters: `inner` (the device
+/// stream) drops BEFORE the hold releases the session.
+struct Held<T: ?Sized> {
+    inner: Box<T>,
+    _hold: SessionHold,
+}
+
+impl AudioSource for Held<dyn AudioSource + Send> {
+    fn next_frame(&mut self) -> Option<Vec<i16>> {
+        self.inner.next_frame()
+    }
+}
+
+impl AudioSink for Held<dyn AudioSink + Send> {
+    fn play_frame(&mut self, pcm: &[i16]) {
+        self.inner.play_frame(pcm);
     }
 }
 

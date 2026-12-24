@@ -2548,6 +2548,8 @@ fn Shell() -> Element {
             nav::SidePane {}
             layout::PaneHandle { side: layout::PaneSide::Channels, drag: pane_drag }
             TopBar {}
+            // Phones and narrow windows: the call's Mute and Leave under the top bar.
+            nav::CallStrip {}
             Feed {}
             if with_members {
                 // An open thread of the selected space takes the members column.
@@ -2964,7 +2966,17 @@ fn ChannelRows(space: SpaceId) -> Element {
                                 class: "rail-channel-open",
                                 "aria-label": "{label}",
                                 "aria-current": if is_open { "page" } else { "false" },
-                                onclick: move |_| select_channel(ui, open_space.clone(), id),
+                                onclick: move |_| {
+                                    select_channel(ui, open_space.clone(), id);
+                                    // Discord-style: clicking a voice channel joins its
+                                    // call (moving from another call). Only a click
+                                    // does: opening the app on it or arrowing past it
+                                    // never starts a call.
+                                    if is_voice {
+                                        let space = open_space.clone();
+                                        spawn(async move { start_call(ui, &space, id).await });
+                                    }
+                                },
                             span { class: "rail-hash", "aria-hidden": "true", Icon { name: icon, size: 18 } }
                             span { class: "rail-name", title: "{name}", "{name}" }
                             // The compact (folded) list shows the name's first letters

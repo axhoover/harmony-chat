@@ -466,6 +466,88 @@ async fn going_to_the_background_shows_offline_then_online() {
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
+/// A phone in a call keeps running when it leaves the screen (its audio session holds
+/// the app), so it stays ONLINE then, and says goodbye only once the call ends.
+#[tokio::test]
+async fn leaving_the_screen_in_a_call_stays_online_until_the_call_ends() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = space();
+    let a_id = a.id.clone();
+    let presence = move |e: &EngineEvent, want: bool| {
+        matches!(e, EngineEvent::PresenceChanged { identity, online, .. }
+            if *identity == a_id && *online == want)
+    };
+    let offline = |e: &EngineEvent| presence(e, false);
+    // B must see A online first (presence events are flip-only); see
+    // `going_to_the_background_shows_offline_then_online` for why this dance.
+    let seen_online = std::cell::Cell::new(false);
+    let note = |e: &EngineEvent| {
+        if presence(e, true) {
+            seen_online.set(true);
+        }
+    };
+    let a_addr = a.handle.local_peer_addr();
+    timeout(T, found(&a.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut b_events, "B joined", |e| {
+        note(e);
+        is_joined(e, &ch)
+    })
+    .await;
+    let room = voice_channel(&a.handle, &ch).await;
+    wait_for_channel(&b.handle, &ch, room).await;
+    if !seen_online.get() {
+        timeout(T, a.handle.set_foreground(true))
+            .await
+            .expect("foreground timeout")
+            .expect("foreground ok");
+        wait_for(&mut b_events, "B sees A online", |e| presence(e, true)).await;
+    }
+    timeout(T, start_voice(&a.handle, &ch, room))
+        .await
+        .expect("start_call timeout")
+        .expect("start_call ok");
+    timeout(T, a.handle.set_foreground(false))
+        .await
+        .expect("background timeout")
+        .expect("background ok");
+    // A goodbye would reach B within milliseconds; none may come while A is in the call.
+    let early = timeout(Duration::from_secs(2), async {
+        loop {
+            match b_events.recv().await {
+                Some(ev) if offline(&ev) => return,
+                Some(_) => continue,
+                None => std::future::pending::<()>().await,
+            }
+        }
+    })
+    .await;
+    assert!(early.is_err(), "A said goodbye while still in the call");
+
+    timeout(T, a.handle.end_call(ch.clone()))
+        .await
+        .expect("end_call timeout")
+        .expect("end_call ok");
+    wait_for(&mut b_events, "B sees A offline after the call", |e| {
+        offline(e)
+    })
+    .await;
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
 /// Shutdown is BOUNDED even when a neighbour vanished without closing anything: B's
 /// runner task is aborted (its endpoint is dropped with no QUIC close and no
 /// gossip goodbye), so A's goodbye, gossip `Disconnect` and connection close all

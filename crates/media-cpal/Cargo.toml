@@ -31,5 +31,14 @@ tracing.workspace = true
 # (realfft/rustfft/num-complex) — we use only the cheap polynomial resampler for voice.
 rubato = { version = "=3.0.0", default-features = false }
 
+# iPhone (docs/ios.md): cpal does not set up the iOS audio session, whose default
+# category cannot record, so `ios_session.rs` puts it in call mode and asks for the
+# microphone. The same objc2 tree cpal itself uses on iOS (objc2 0.6, block2 0.6,
+# objc2-avf-audio 0.3.2), so nothing new enters Cargo.lock.
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+block2 = { version = "=0.6.2", default-features = false, features = ["std"] }
+objc2-avf-audio = { version = "=0.3.2", default-features = false, features = ["std", "AVAudioSession", "AVAudioSessionTypes", "AVAudioApplication", "block2"] }
+
 [lints]
 workspace = true
