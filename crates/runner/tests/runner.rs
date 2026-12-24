@@ -952,7 +952,29 @@ async fn reconnected_peer_can_still_send() {
         .await
         .expect("warm send timeout")
         .expect("warm send ok");
-    wait_for(&mut b_events, "B got warm", |e| is_text(e, "warm")).await;
+    // "warm" can reach B through its catch-up request (a direct connection) before
+    // B's gossip link is back (on macOS with iroh 1.7 the gossip dial after a
+    // restart takes about a second), so also wait until B's overlay is connected:
+    // a broadcast into an empty overlay is lost, which is not what this test is about.
+    let b_connected = std::cell::Cell::new(false);
+    let note_connected = |e: &EngineEvent| {
+        if let EngineEvent::ConnectionChanged { space, connected } = e {
+            if *space == ch {
+                b_connected.set(*connected);
+            }
+        }
+    };
+    wait_for(&mut b_events, "B got warm", |e| {
+        note_connected(e);
+        is_text(e, "warm")
+    })
+    .await;
+    if !b_connected.get() {
+        wait_for(&mut b_events, "B's overlay connected", |e| {
+            matches!(e, EngineEvent::ConnectionChanged { space, connected: true } if *space == ch)
+        })
+        .await;
+    }
 
     // B sends AGAIN. With the ratchet persisted this uses a fresh generation and A
     // decrypts it; with the rewind bug it reuses "b-before"'s generation and A
