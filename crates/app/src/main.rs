@@ -866,7 +866,14 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
     // re-dials them itself — this is what lets even a FOUNDER (no inviter) reconnect.
     // Joins still waiting for a Welcome (DEFERRED.md #8): the runner resumed them;
     // list them so the user sees they are still pending.
+    // Direct conversations first: a request we sent waits like a join, but it is
+    // not a space and must not show in the rail as one.
+    direct::load_all(ui, &session).await;
     if let Ok(joining) = session.handle.joining_spaces().await {
+        let joining: Vec<SpaceId> = joining
+            .into_iter()
+            .filter(|s| !direct::is_direct(ui, s))
+            .collect();
         ui.joining.set(joining);
     }
     if let Ok(spaces) = session.handle.spaces().await {
@@ -904,9 +911,6 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
         }
         ui.spaces.set(spaces);
     }
-    // Direct conversations and requests (never in the rail), and who may reach us.
-    direct::load_all(ui, &session).await;
-
     // Seed the profile map from the durable cache (names/colours — and any held
     // avatar bytes — learned in prior runs render immediately, before anyone
     // re-announces). The display-only `ProfileView` is the GUI's whole window onto
@@ -1165,6 +1169,14 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     let handle = session.handle.clone();
                     spawn(async move { refresh_file_held(ui, &handle, hash).await });
                 }
+                // A space we have not listed yet may be a conversation whose
+                // `DirectChanged` is still to come (a linked device joining one):
+                // read its context first so it never flashes into the rail.
+                if !ui.spaces.peek().contains(&space) && !ui.contexts.peek().contains_key(&space) {
+                    if let Ok(Some(context)) = session.handle.space_context(space.clone()).await {
+                        ui.contexts.write().insert(space.clone(), context);
+                    }
+                }
                 ensure_space_listed(ui, &space);
             }
             EngineEvent::MessageSent { message, .. } => {
@@ -1261,6 +1273,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     load_space_window(ui, &session.handle, &space, &session.me).await;
                     continue;
                 }
+                // A space shared again can carry a paused conversation.
+                direct::refresh_routes(ui, &session).await;
                 ensure_space_listed(ui, &space);
                 // Same window + badge backfill as the startup repopulation above.
                 load_space_window(ui, &session.handle, &space, &session.me).await;

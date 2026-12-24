@@ -345,6 +345,34 @@ pub(crate) async fn load_all(mut ui: Ui, session: &Session) {
     }
 }
 
+/// Once a conversation's outbox is empty, its "Waiting for a shared space" marks
+/// are stale: the held messages went out (the core sends them with no per-message
+/// outcome, so no `MessageSent` clears them).
+fn clear_waiting(mut ui: Ui, summary: &DirectSummary) {
+    if summary.waiting > 0 {
+        return;
+    }
+    let ids: Vec<harmony_core_types::MessageId> = {
+        let statuses = ui.send_status.peek();
+        ui.messages
+            .peek()
+            .get(&summary.conversation)
+            .map(|list| {
+                list.iter()
+                    .filter(|m| matches!(statuses.get(&m.id), Some(SendStatus::Waiting)))
+                    .map(|m| m.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if !ids.is_empty() {
+        let mut statuses = ui.send_status.write();
+        for id in ids {
+            statuses.remove(&id);
+        }
+    }
+}
+
 /// Re-read every summary: which shared spaces carry a conversation changes when
 /// someone joins or leaves a space, which no `DirectChanged` reports.
 pub(crate) async fn refresh_routes(mut ui: Ui, session: &Session) {
@@ -362,6 +390,9 @@ pub(crate) async fn refresh_routes(mut ui: Ui, session: &Session) {
     };
     if changed.is_empty() {
         return;
+    }
+    for summary in &changed {
+        clear_waiting(ui, summary);
     }
     let mut directs = ui.directs.write();
     for summary in changed {
@@ -381,6 +412,7 @@ pub(crate) async fn on_changed(mut ui: Ui, session: &Session, summary: DirectSum
     let is_request = matches!(summary.status, DirectStatus::RequestReceived { .. });
     let peer = summary.peer.clone();
     let accepted_now = was_request && !is_request;
+    clear_waiting(ui, &summary);
     ui.directs.write().insert(conversation.clone(), summary);
     // A conversation is never a space in the rail (its `SpaceJoined` may have come first).
     ui.spaces.write().retain(|s| s != &conversation);
@@ -389,6 +421,15 @@ pub(crate) async fn on_changed(mut ui: Ui, session: &Session, summary: DirectSum
             ui.contexts.write().insert(conversation.clone(), context);
         }
         load_space_window(ui, &session.handle, &conversation, &session.me).await;
+    }
+    if fresh && peer != session.me && !ui.profiles.peek().contains_key(&peer) {
+        if let Ok(opened) = session.handle.open_peer_profile(peer.clone()).await {
+            if let Some(view) = opened.view {
+                ui.profiles
+                    .write()
+                    .insert(peer.clone(), verify::displayable(view));
+            }
+        }
     }
     if fresh && is_request && peer != session.me {
         let name = crate::roles_ui::display_name(ui, &peer);
