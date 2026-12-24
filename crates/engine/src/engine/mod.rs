@@ -1088,15 +1088,28 @@ impl<S: EngineStore> Engine<S> {
     }
 
     /// The hash of every file (attachment or custom-emoji image) a live message
-    /// of `space` references, from the store's reference index. The relay's
-    /// file buffer (`docs/relay.md` §9) uses it to know which buffered files
-    /// this device wants.
+    /// of `space` references, from the store's reference index, plus the space's
+    /// icon (from its agreed context). The relay's file buffer (`docs/relay.md`
+    /// §9) uses it to know which buffered files this device wants.
     pub fn space_blob_hashes(&self, space: &SpaceId) -> Vec<[u8; 32]> {
-        self.store.blob_hashes(space).unwrap_or_default()
+        let mut hashes = self.store.blob_hashes(space).unwrap_or_default();
+        if let Some(icon) = self.space_icon(space) {
+            if !hashes.contains(&icon.hash) {
+                hashes.push(icon.hash);
+            }
+        }
+        hashes
+    }
+
+    /// `space`'s icon, as its agreed context names it (`SpaceMeta::icon`). Only
+    /// the reference: the bytes are a blob the host fetches from members.
+    pub fn space_icon(&self, space: &SpaceId) -> Option<harmony_core_types::FileRef> {
+        self.space_context(space)
+            .and_then(|context| context.meta.icon)
     }
 
     /// Every blob hash we must KEEP locally: the file referenced by any live message
-    /// (across all active spaces) plus every cached avatar. The host hands this to
+    /// (across all active spaces), every space's icon, plus every cached avatar. The host hands this to
     /// the transport's blob GC as the protect-set — so a file whose message has
     /// EXPIRED (and is therefore no longer in the log) drops out and its bytes are
     /// reclaimed, while a file still referenced by a live message stays. Read-only;
@@ -1109,6 +1122,10 @@ impl<S: EngineStore> Engine<S> {
             // not a decode of the history.
             if let Ok(hashes) = self.store.blob_hashes(&space) {
                 keep.extend(hashes);
+            }
+            // The space's icon, named by its context rather than by a message.
+            if let Some(icon) = self.space_icon(&space) {
+                keep.insert(icon.hash);
             }
         }
         for profile in self.store.list_profiles().unwrap_or_default() {

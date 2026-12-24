@@ -6401,3 +6401,35 @@ kbd {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* A space's picture (SpaceMeta::icon): fills the rail icon, keeping its shape. */
+.space-icon.has-picture {
+  background: var(--surface-2);
+}
+
+.space-icon-img {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: cover;
+  pointer-events: none;
+}
+
+/* The picture's preview in Space settings → Overview: the rail icon's shape. */
+.space-icon-preview {
+  width: 56px;
+  height: 56px;
+  flex-shrink: 0;
+  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  font-weight: 700;
+  font-size: 1.286rem;
+  user-select: none;
+}
+
+.space-avatar-img {
+  object-fit: cover;
+  background: var(--surface-2);
+}

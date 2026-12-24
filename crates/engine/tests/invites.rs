@@ -9,7 +9,8 @@
 
 use harmony_account::invite::InviteSecret;
 use harmony_core_types::{
-    Admission, ContextEdit, IdentityId, InviteEntry, InviteRefusal, SpaceId, SpaceMeta,
+    Admission, ContextEdit, FileRef, IdentityId, InviteEntry, InviteRefusal, SpaceId, SpaceMeta,
+    MAX_SPACE_ICON_BYTES,
 };
 use harmony_engine::RelayInstance;
 use harmony_engine::{Engine, EngineConfig, EngineError, EngineEvent, EngineStep, KeyExchange};
@@ -185,6 +186,84 @@ fn the_founder_names_the_space_and_a_joiner_gets_the_context_in_its_welcome() {
     assert_eq!(at_bob, alice.engine.space_context(&ch).unwrap());
     assert_eq!(at_bob.meta.name, "Rust Club");
     assert_eq!(at_bob.invites[0].uses, 1, "the add commit counted the use");
+}
+
+#[test]
+fn a_space_icon_reaches_every_member_and_its_blob_is_kept() {
+    let ch = space();
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    alice.engine.create_space(&ch, "Rust Club").unwrap();
+    let secret = InviteSecret::from_seed([4; 32]);
+    let entry = invite_entry(&secret, &alice.id);
+    edit(&mut alice, &mut [], ContextEdit::CreateInvite(entry), 1_000);
+    join_with(&mut alice, &mut [], &mut bob, &secret, 10_000);
+    assert_eq!(bob.engine.space_icon(&ch), None);
+
+    let icon = FileRef {
+        hash: [0xAB; 32],
+        size: 4_096,
+        name: "space-icon.png".into(),
+        mime: "image/png".into(),
+    };
+    let meta = SpaceMeta {
+        icon: Some(icon.clone()),
+        ..alice.engine.space_context(&ch).unwrap().meta
+    };
+    edit(
+        &mut alice,
+        &mut [&mut bob],
+        ContextEdit::SetMeta(meta),
+        20_000,
+    );
+    for dev in [&alice, &bob] {
+        assert_eq!(dev.engine.space_icon(&ch), Some(icon.clone()));
+        assert!(
+            dev.engine.referenced_blob_hashes().contains(&icon.hash),
+            "the blob GC keeps the icon"
+        );
+        assert!(
+            dev.engine.space_blob_hashes(&ch).contains(&icon.hash),
+            "the relay's file buffer may carry the icon"
+        );
+    }
+
+    // An icon over the cap, or not a still image, is refused before staging.
+    for bad in [
+        FileRef {
+            size: MAX_SPACE_ICON_BYTES + 1,
+            ..icon.clone()
+        },
+        FileRef {
+            mime: "image/svg+xml".into(),
+            ..icon.clone()
+        },
+    ] {
+        let meta = SpaceMeta {
+            icon: Some(bad),
+            ..alice.engine.space_context(&ch).unwrap().meta
+        };
+        let err = alice
+            .engine
+            .edit_space_context(&ch, &ContextEdit::SetMeta(meta), 30_000)
+            .unwrap_err();
+        assert!(matches!(err, EngineError::InvalidSpaceContext(_)));
+        assert!(!alice.engine.has_pending_commit(&ch));
+    }
+
+    // Clearing it drops it from the keep-set.
+    let meta = SpaceMeta {
+        icon: None,
+        ..alice.engine.space_context(&ch).unwrap().meta
+    };
+    edit(
+        &mut alice,
+        &mut [&mut bob],
+        ContextEdit::SetMeta(meta),
+        40_000,
+    );
+    assert_eq!(bob.engine.space_icon(&ch), None);
+    assert!(!bob.engine.referenced_blob_hashes().contains(&icon.hash));
 }
 
 #[test]

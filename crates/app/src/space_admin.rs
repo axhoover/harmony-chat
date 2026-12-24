@@ -539,6 +539,96 @@ pub(crate) fn JoinRequests(space: SpaceId) -> Element {
     }
 }
 
+/// The space's picture, in Space settings → Overview: a preview, then Upload and
+/// Remove. A change is a space-context commit at once (no separate Save), like
+/// the relay settings; the runner crops, scales and re-encodes the image, so the
+/// picture members get carries nothing from the original file but its pixels.
+#[component]
+pub(crate) fn SpaceIconPicker(space: SpaceId) -> Element {
+    let ui = use_context::<Ui>();
+    let may_edit =
+        crate::roles_ui::allowed(ui, &space, harmony_core_types::Permissions::MANAGE_SPACE);
+    let has_icon = ui
+        .contexts
+        .read()
+        .get(&space)
+        .is_some_and(|c| c.meta.icon.is_some());
+    let mut busy = use_signal(|| false);
+    let mut error = use_signal(String::new);
+
+    // Upload (`Some`) or remove (`None`), reporting the runner's typed error.
+    let mut apply = move |space: SpaceId, image: Option<Vec<u8>>| {
+        let Some(session) = ui.session.peek().clone() else {
+            return;
+        };
+        busy.set(true);
+        error.set(String::new());
+        spawn(async move {
+            if let Err(e) = session.handle.set_space_icon(space, image).await {
+                error.set(icon_error_text(&e.to_string()));
+            }
+            busy.set(false);
+        });
+    };
+    let upload_space = space.clone();
+    let choose = move |_| {
+        let space = upload_space.clone();
+        spawn(async move {
+            let Some(file) = rfd::AsyncFileDialog::new()
+                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                .set_title("Choose a picture for this space")
+                .pick_file()
+                .await
+            else {
+                return; // cancelled
+            };
+            let bytes = file.read().await;
+            apply(space, Some(bytes));
+        });
+    };
+    let remove_space = space.clone();
+    rsx! {
+        div { class: "avatar-picker",
+            crate::nav::SpaceAvatar { space: space.clone(), class: "space-icon-preview".to_string() }
+            div { class: "avatar-picker-actions",
+                button {
+                    id: "ctl-space-icon",
+                    class: "btn-ghost",
+                    disabled: !may_edit || busy(),
+                    onclick: choose,
+                    if has_icon { "Change picture…" } else { "Upload picture…" }
+                }
+                if has_icon {
+                    button {
+                        class: "btn-ghost",
+                        disabled: !may_edit || busy(),
+                        onclick: move |_| apply(remove_space.clone(), None),
+                        "Remove"
+                    }
+                }
+                if busy() {
+                    span { class: "settings-hint", role: "status", "Saving…" }
+                }
+            }
+        }
+        if !may_edit {
+            p { class: "settings-hint", "Only members who can manage the space can change its picture." }
+        }
+        if !error().is_empty() {
+            p { class: "form-error", role: "alert", "{error}" }
+        }
+    }
+}
+
+/// A plain sentence for a failed icon change. PURE.
+fn icon_error_text(raw: &str) -> String {
+    if raw.contains("decode") || raw.contains("image") {
+        "That file could not be read as a picture. Try a PNG, JPEG, WebP or GIF.".to_string()
+    } else {
+        format!("The picture was not saved: {raw}")
+    }
+}
+
 /// The space's profile (name, description, tags, claimed domain), edited in Space
 /// settings → Overview. Saving is a space-context commit every member applies.
 #[component]
@@ -580,7 +670,12 @@ pub(crate) fn SpaceProfileForm(space: SpaceId) -> Element {
                     }
                 }
             },
-            ..current.meta.clone()
+            // Fields this form does not edit (the picture) come from the context
+            // as it is now, not as it was when the form opened.
+            ..ui.contexts
+                .peek()
+                .get(&space)
+                .map_or_else(|| current.meta.clone(), |c| c.meta.clone())
         };
         if let Err(e) = meta.validate() {
             error.set(e.to_string());
