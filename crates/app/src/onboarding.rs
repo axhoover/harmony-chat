@@ -46,7 +46,7 @@ pub(crate) fn Home() -> Element {
                 }
                 ol { class: "home-steps",
                     li { class: "home-step done",
-                        span { class: "home-step-mark", aria_hidden: "true", "✓" }
+                        span { class: "home-step-mark", aria_hidden: "true", crate::icons::Icon { name: crate::icons::IconName::Check, size: 14 } }
                         span { class: "home-step-text",
                             strong { "Your account is ready" }
                             span { "Keep your recovery phrase somewhere safe. It is the only way back in if you lose every device." }

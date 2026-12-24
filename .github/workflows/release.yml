@@ -182,7 +182,11 @@ jobs:
       fail-fast: true
       matrix:
         include:
-          - os: ubuntu-latest
+          # Pinned, NOT ubuntu-latest: the Linux build links the runner's glibc, and
+          # ubuntu-latest (26.04 since 2026-09) made v0.2.2 need glibc 2.43, so it
+          # would not start on Ubuntu 24.04 LTS or Debian 13. Move it up only when the
+          # oldest distribution we support has the newer glibc.
+          - os: ubuntu-24.04
             platform: linux
             bundle_args: "--package-types deb --package-types appimage"
           - os: macos-15            # Apple Silicon (arm64)

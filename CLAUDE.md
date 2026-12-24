@@ -222,7 +222,7 @@ Real-device audio cannot be CI-verified. After CI is green, a human runs this on
 **Windows:**
 1. Grant mic access: Settings → Privacy & security → Microphone → enable **"Let desktop apps
    access your microphone"** (the Windows analogue of macOS TCC). Without it, capture is silent.
-2. Two instances on one box: separate `HARMONY_DATA_DIR` each, same VOICE channel (🔊 in the
+2. Two instances on one box: separate `HARMONY_DATA_DIR` each, same VOICE channel (speaker icon in the
    channel list; a new space has "General"), both Join → audio
    both ways. (Native-rate device open lets them share one device; we never force 48 kHz.)
 3. **Cross-OS interop (headline):** one macOS + one Windows instance in the SAME call over
@@ -281,7 +281,7 @@ P-frames, so a human MUST run this):**
    screen-recording prompt (System Settings → Privacy & Security → Screen Recording — the
    analogue of the mic TCC gate). Grant it (you may need to relaunch). Until granted, no frames flow.
 2. Two instances in one channel + call (separate `HARMONY_DATA_DIR` each). On instance A press
-   **🖥 Share** → the PICKER opens (#86a): "Screens" then "Windows", each with a thumbnail (filled in
+   **Share screen** (monitor icon in the call controls) → the PICKER opens (#86a): "Screens" then "Windows", each with a thumbnail (filled in
    within a second or two; macOS 13 shows placeholders). Pick the screen, or one window, and press
    Share (or double-click a card). Closing the picker with Cancel starts nothing. With a window
    shared, the watcher sees ONLY that window (move another window over it: the watcher still sees
@@ -302,9 +302,9 @@ P-frames, so a human MUST run this):**
    mostly-static screen (compare call-stats bytes/s while idle vs. while scrolling) — the whole point.
 6. **Self-feedback:** A's own tile rings (speaking indicator) when A talks — confirms the mic is
    live, even with no remote peer.
-7. **Watcher controls:** on B, hover A's video → **⤢ Expand** blows it up and hides the other
+7. **Watcher controls:** on B, hover A's video → **Expand** blows it up and hides the other
    tiles (Minimize returns); **double-click** the video for true OS fullscreen.
-8. **Stop:** press **🖥 Stop sharing** on A; A's tile on B reverts to the avatar AT ONCE (the
+8. **Stop:** press **Stop sharing** (crossed-out monitor icon) on A; A's tile on B reverts to the avatar AT ONCE (the
    explicit stop signal, #85a; it falls back to the ~2 s idle-timeout only if that signal is lost).
    A's own self-preview tile also clears at once.
 9. End-call / leave / A going offline also drops A's video tile.
@@ -315,7 +315,7 @@ P-frames, so a human MUST run this):**
 **Screen share (Windows, WGC — CI has no display + cannot verify webview MSE rendering, so a human
 MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
 1. **No permission prompt:** unlike macOS TCC, WGC has NO screen-recording gate — the FIRST press of
-   **🖥 Share** starts flowing frames immediately (no relaunch). If a yellow capture border appears,
+   **Share screen** starts flowing frames immediately (no relaunch). If a yellow capture border appears,
    that is Windows' WGC indicator; we disable it best-effort (`SetIsBorderRequired(false)`), but an
    older Windows build may still show it (acceptable).
 2. **Originate from Windows:** two instances in one channel + call → on the Windows instance press
@@ -881,6 +881,11 @@ that still binds new work:
   (keep both in step); single-letter keys act only on a focused message line (2.1.4).
   The `a11y` tests fail CI on a contrast regression in any palette, an `outline: none`, a
   hover reveal without a focus twin, a px font size, or a click-only element.
+  Controls wear LINE ICONS from `crates/app/src/icons.rs` (`Icon { name: IconName::… }`, inline
+  SVG in `currentColor`, always `aria-hidden`), never emoji: the control carries the name. Emoji
+  stay only where people send them (messages, reactions). A message's actions are ONE floating
+  `.msg-toolbar`; the channel and member lists are resizable and foldable (`layout.rs`, widths in
+  `Settings.{channel,members}_pane_*`, a keyboard-operable `separator` handle on each).
 - **Settings live in `crates/app/src/settings_ui/`, and every row is in the search index.**
   Two dialogs share one `Frame` (search box + grouped nav + one scrolling pane): your settings
   (`user.rs` Account sections, `app.rs` App sections) and a space's settings (`space.rs`, from the

@@ -71,16 +71,24 @@
 //! # Garbage collection: implicit-ack + TTL backstop, caller-driven
 //! [`Relay::prune`] drops a buffered frame when EITHER its acked-by-all threshold
 //! OR the TTL fires — but the acked-by-all rule differs by [`FrameKind`]:
-//! - **Application frames** are best-effort: dropped once every KNOWN ORIGINATOR
-//!   has acked past them. A "known originator" is any identity the relay has seen
-//!   originate on the space; one that never originates does not constrain them.
-//! - **Commit frames** (epoch-advancing handshakes) are dropped only once every
-//!   CURRENT ROSTER member has acked past them — including a member who joined but
-//!   has never originated, who is invisible to the application rule. A peer that
-//!   missed a commit MUST still be able to pull it; pruning it the moment the
-//!   talkers ack past it is exactly the epoch-divergence bug this guards against.
-//!   The roster is supplied per-prune as plain [`IdentityId`]s (the relay never
-//!   parses MLS); a frame's kind is tagged at [`Relay::observe`] by the engine.
+//! - **Both kinds** are dropped only once every CURRENT ROSTER member has acked
+//!   past them, counting a member who joined but has never originated as 0. A peer
+//!   that missed a commit MUST still be able to pull it (pruning it the moment the
+//!   talkers ack past it is the epoch-divergence bug this guards against), and a
+//!   member who missed an application frame must be able to pull that too. The
+//!   multi-instance GUI test found the application-frame half: when only the
+//!   talkers counted, a member's own frames were collectable the moment it sent
+//!   them (it was the only originator), so a newcomer's catch-up found nothing
+//!   between its add and its own first frame (the members' profile announces, and
+//!   any message sent in that window), and a quiet member lost everything sent
+//!   while it was offline. The roster is supplied per-prune as plain
+//!   [`IdentityId`]s (the relay never parses MLS); a frame's kind is tagged at
+//!   [`Relay::observe`] by the engine.
+//! - **Application frames** differ in what happens WITHOUT a roster (a space the
+//!   caller gave none for): they fall back to the best-effort KNOWN-ORIGINATOR
+//!   rule (every identity the relay has seen originate has acked past them), and
+//!   so do commits then. They are also evicted first under the byte cap, and are
+//!   never persisted.
 //! - **TTL backstop** — any frame older than [`Relay::ttl_ms`] (default
 //!   [`DEFAULT_TTL_MS`], 3 days) is reaped regardless of acks. For commits this is
 //!   the ONLY bound on a roster member who never acks (vanished / silent); a member
@@ -199,8 +207,9 @@ pub enum FrameKind {
     /// member has acked past it (so a member that missed it can still pull it),
     /// with the TTL as the only backstop for a vanished member.
     Commit,
-    /// An ordinary application frame. Best-effort: retained until every KNOWN
-    /// ORIGINATOR has acked past it, or the TTL expires.
+    /// An ordinary application frame. Retained like a commit (until every current
+    /// roster member has acked past it, or the TTL expires), but evicted first under
+    /// the byte cap and never persisted.
     App,
 }
 
@@ -690,13 +699,11 @@ impl Relay {
     ///
     /// `rosters` maps each space to its CURRENT MLS roster as plain
     /// [`IdentityId`]s (the relay never derives this — the engine supplies it from
-    /// its own group state). It governs COMMIT retention only: a commit survives
-    /// until every roster member has acked past it, so a member that joined but has
-    /// not yet originated (and is therefore invisible to the application-frame rule)
-    /// still keeps the commit it needs. Application frames ignore the roster and use
-    /// the best-effort known-originator rule. A space missing from `rosters`
-    /// falls back to that same best-effort rule for its commits too (never
-    /// over-retaining unboundedly when roster info is absent).
+    /// its own group state). A frame of either kind survives until every roster
+    /// member has acked past it, so a member that joined but has not yet
+    /// originated still keeps the commits AND application frames it needs. A
+    /// space missing from `rosters` falls back to the best-effort known-originator
+    /// rule for both (never over-retaining unboundedly when roster info is absent).
     ///
     /// `now_ms` is the current wall-clock time (ms); a frame's age is
     /// `now_ms - buffered_at_ms`, saturating so backwards clock skew never reaps
@@ -707,29 +714,24 @@ impl Relay {
         let mut dropped = 0;
         for (space, buf) in self.spaces.iter_mut() {
             let members = acked.get(space);
-            // Application frames (best-effort): the LOWEST acked mark across known
-            // ORIGINATORS — drop only once every originator has passed it. No known
-            // originators -> 0 (the TTL is the only reaper).
-            let app_threshold = members.and_then(|m| m.values().min().copied()).unwrap_or(0);
-            // Commits: the LOWEST acked mark across the CURRENT ROSTER, counting a
-            // roster member that has never acked as 0. So a single quiet/missing
-            // member pins commits to the TTL backstop — exactly so a peer that
-            // missed a commit can still pull it. No roster supplied -> fall back to
-            // the application rule rather than retaining unboundedly.
-            let commit_threshold = match rosters.get(space) {
+            // Without a roster (best-effort fallback): the LOWEST acked mark across
+            // known ORIGINATORS. No known originators -> 0 (the TTL is the only reaper).
+            let originator_threshold = members.and_then(|m| m.values().min().copied()).unwrap_or(0);
+            // With a roster: the LOWEST acked mark across the CURRENT ROSTER, counting
+            // a roster member that has never acked as 0. So a quiet or just-added
+            // member pins frames until it originates (or the TTL / byte cap) —
+            // exactly so a peer that missed a frame can still pull it. Applies to
+            // commits AND application frames (see the module docs).
+            let threshold = match rosters.get(space) {
                 Some(roster) if !roster.is_empty() => roster
                     .iter()
                     .map(|id| members.and_then(|m| m.get(id)).copied().unwrap_or(0))
                     .min()
                     .unwrap_or(0),
-                _ => app_threshold,
+                _ => originator_threshold,
             };
             let before = buf.entries.len();
             buf.entries.retain(|e| {
-                let threshold = match e.kind {
-                    FrameKind::Commit => commit_threshold,
-                    FrameKind::App => app_threshold,
-                };
                 let acked_by_all = e.seq <= threshold;
                 let expired = now_ms.saturating_sub(e.buffered_at_ms) > ttl_ms;
                 !(acked_by_all || expired)

@@ -10,8 +10,8 @@ use dioxus::prelude::*;
 use harmony_core_types::{PresenceState, SpaceId};
 
 use crate::helpers::*;
+use crate::icons::{Icon, IconName};
 use crate::profile;
-use crate::settings::CallIndicatorStyle;
 use crate::state::*;
 
 /// Up to two letters standing for a space on its icon: the first letters of its
@@ -101,7 +101,7 @@ pub(crate) fn SpaceRail() -> Element {
                 title: "Home",
                 aria_label: "Home",
                 onclick: move |_| ui.selected.clone().set(None),
-                span { aria_hidden: "true", "⌂" }
+                Icon { name: IconName::Home, size: 22 }
             }
             div { class: "space-rail-sep" }
             div { class: "space-rail-list",
@@ -173,11 +173,7 @@ pub(crate) fn SpaceRail() -> Element {
                         let call_count = calls.get(space).map_or(0, |s| s.len());
                         // The person's call-indicator preference decides whether the
                         // marker shows, and whether it carries the count.
-                        let call_marker = crate::call_chip_text(call_style, call_count)
-                            .map(|_| match call_style {
-                                CallIndicatorStyle::IconCount => call_count.to_string(),
-                                _ => String::new(),
-                            });
+                        let call_marker = crate::call_chip_text(call_style, call_count);
                         let dragging = ui.drag_space.read().as_ref() == Some(space);
                         let mut class = String::from("space-icon");
                         if is_selected {
@@ -278,7 +274,10 @@ pub(crate) fn SpaceRail() -> Element {
                                     }
                                 }
                                 if let Some(text) = call_marker {
-                                    span { class: "space-icon-call", aria_hidden: "true", "{text}" }
+                                    span { class: "space-icon-call", aria_hidden: "true",
+                                        Icon { name: IconName::Volume, size: 10 }
+                                        if !text.is_empty() { "{text}" }
+                                    }
                                 }
                             }
                         }
@@ -289,14 +288,14 @@ pub(crate) fn SpaceRail() -> Element {
                     title: "Discover spaces",
                     aria_label: "Discover spaces",
                     onclick: move |_| ui.modal.clone().set(Modal::Discover),
-                    span { aria_hidden: "true", "🧭" }
+                    Icon { name: IconName::Compass, size: 22 }
                 }
                 button {
                     class: "space-icon add",
                     title: "Create or join a space",
                     aria_label: "Create or join a space",
                     onclick: move |_| ui.modal.clone().set(Modal::AddSpace),
-                    span { aria_hidden: "true", "+" }
+                    Icon { name: IconName::Plus, size: 22 }
                 }
             }
         }
@@ -377,7 +376,7 @@ fn SpaceHeader(space: SpaceId) -> Element {
                     }
                 }
             }
-            span { class: "space-header-caret", aria_hidden: "true", "▾" }
+            span { class: "space-header-caret", aria_hidden: "true", Icon { name: IconName::ChevronDown, size: 16 } }
         }
     }
 }
@@ -412,13 +411,13 @@ fn CallPanel() -> Element {
                 div { class: "call-panel-text",
                     strong { "In a call" }
                     if here {
-                        span { "{name} · 🔊 {room_name} · {people} here" }
+                        span { "{name} / {room_name} · {people} here" }
                     } else {
                         button {
                             class: "call-panel-open",
                             title: "Go to the call",
                             onclick: move |_| select_space(ui, open_space.clone()),
-                            "{name} · 🔊 {room_name} · {people} here"
+                            "{name} / {room_name} · {people} here"
                         }
                     }
                 }
@@ -480,7 +479,7 @@ fn UserPanel() -> Element {
                 title: "Settings",
                 aria_label: "Settings",
                 onclick: move |_| ui.show_settings.clone().set(true),
-                span { aria_hidden: "true", "⚙" }
+                Icon { name: IconName::Settings, size: 18 }
             }
         }
     }

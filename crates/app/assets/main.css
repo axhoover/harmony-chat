@@ -1377,63 +1377,6 @@ select:focus {
   flex-wrap: wrap;
 }
 
-/* Hover affordance: a small ☺ button floated at the line's top-right, revealed when
-   the row is hovered. Opens the react picker. */
-.react-btn {
-  position: absolute;
-  top: -12px;
-  right: -4px;
-  font-size: 1.2143rem;
-  line-height: 1;
-  padding: 4px 9px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text-muted);
-  cursor: pointer;
-  /* Hidden at rest; revealed ONLY while its own message row is hovered. */
-  opacity: 0;
-  transition: opacity 0.1s ease;
-}
-
-.msg-line:hover .react-btn,
-.msg-line:focus-within .react-btn {
-  opacity: 1;
-}
-
-.react-btn:hover {
-  color: var(--text);
-  border-color: var(--accent);
-}
-
-/* Reply hover affordance: mirrors .react-btn but sits just to its LEFT, so a hovered
-   row shows ↩ then ☺ at the top-right. */
-.reply-btn {
-  position: absolute;
-  top: -12px;
-  right: 40px;
-  font-size: 1.0714rem;
-  line-height: 1;
-  padding: 4px 9px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text-muted);
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.1s ease;
-}
-
-.msg-line:hover .reply-btn,
-.msg-line:focus-within .reply-btn {
-  opacity: 1;
-}
-
-.reply-btn:hover {
-  color: var(--text);
-  border-color: var(--accent);
-}
-
 /* ===================== Reply (quoted preview) ===================== */
 /* The reply body stacks the quoted preview above the reply text. flex-basis:100% so it
    takes its own row within the wrapping .msg-line flex. */
@@ -1711,21 +1654,6 @@ select:focus {
 }
 
 .toast-close:hover {
-  color: var(--text);
-}
-
-/* Composer attach button (the paperclip left of the input). */
-.composer-attach {
-  font-size: 1.4286rem;
-  line-height: 1;
-  padding: 0 8px;
-  background: transparent;
-  border: none;
-  cursor: pointer;
-  color: var(--text-muted);
-}
-
-.composer-attach:hover {
   color: var(--text);
 }
 
@@ -2912,49 +2840,6 @@ select:focus {
 
 .feed-older:hover {
   color: var(--text);
-}
-
-/* ===================== Edit / delete own messages ===================== */
-/* Hover affordances on our OWN lines, continuing the row left of ↩: ✎ then 🗑. */
-.edit-btn,
-.delete-btn {
-  position: absolute;
-  top: -12px;
-  font-size: 1.0714rem;
-  line-height: 1;
-  padding: 4px 9px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text-muted);
-  cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.1s ease;
-}
-
-.edit-btn {
-  right: 80px;
-}
-
-.delete-btn {
-  right: 120px;
-}
-
-.msg-line:hover .edit-btn,
-.msg-line:hover .delete-btn,
-.msg-line:focus-within .edit-btn,
-.msg-line:focus-within .delete-btn {
-  opacity: 1;
-}
-
-.edit-btn:hover {
-  color: var(--text);
-  border-color: var(--accent);
-}
-
-.delete-btn:hover {
-  color: var(--danger);
-  border-color: var(--danger);
 }
 
 /* "(edited)" after an edited body. */
@@ -5152,40 +5037,6 @@ kbd {
 }
 
 /* ===================== Pins, polls and threads (community bundle 2) ===================== */
-/* 📌 / 🧵 hover tools: a small group left of ↩ (and left of ✎ / 🗑 on own lines). */
-.line-tools {
-  position: absolute;
-  top: -12px;
-  right: 80px;
-  display: flex;
-  gap: 4px;
-  opacity: 0;
-  transition: opacity 0.1s ease;
-}
-.line-tools.own {
-  right: 160px;
-}
-.msg-line:hover .line-tools,
-.msg-line:focus-within .line-tools,
-.line-tools:focus-within {
-  opacity: 1;
-}
-.line-tool {
-  font-size: 1rem;
-  line-height: 1;
-  padding: 4px 8px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface-2);
-  color: var(--text-muted);
-  cursor: pointer;
-}
-.line-tool:hover,
-.line-tool.on {
-  color: var(--text);
-  border-color: var(--accent);
-}
-
 .msg-pinned {
   flex-basis: 100%;
   font-size: 0.7857rem;
@@ -5537,7 +5388,8 @@ kbd {
   gap: 10px;
 }
 .btn-accent.danger {
-  background: var(--danger);
+  background: var(--danger-bg);
+}
 /* ---- Roles dialog (roles_ui.rs) ---------------------------------------- */
 .modal.roles-modal {
   width: min(860px, 94vw);
@@ -5930,6 +5782,7 @@ kbd {
   border: 1px solid var(--danger);
   border-radius: 8px;
   padding: 12px 16px;
+}
 
 /* Space settings → Relay (docs/relay.md) */
 .relay-steps {
@@ -5970,4 +5823,546 @@ kbd {
   padding: 0.35rem 0.6rem;
   margin: 0.4rem 0;
   background: var(--surface-2);
+}
+
+/* =====================================================================
+   INTERFACE CLEANUP: line icons, tighter spacing, resizable side lists
+   (icons.rs, layout.rs). Kept last so it wins over the older rules above
+   at equal specificity; the narrow-window drawers keep their own widths.
+   ===================================================================== */
+
+/* --- Icons: drawn in the control's text colour, never stretched. --- */
+.icon {
+  flex: 0 0 auto;
+  display: block;
+}
+
+/* Controls that pair an icon with words. */
+.btn-ghost,
+.call-btn,
+.context-menu-item,
+.mention-inbox-head,
+.thread-title,
+.msg-pinned,
+.update-banner-icon,
+.screen-fullscreen-exit,
+.settings-list-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.context-menu-item {
+  gap: 10px;
+}
+.context-menu-item .icon {
+  color: var(--text-muted);
+}
+.context-menu-item:hover .icon,
+.context-menu-item:focus-within .icon,
+.context-menu-item:focus .icon {
+  color: var(--text);
+}
+.msg-pinned {
+  gap: 4px;
+}
+.space-icon-call {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  min-width: 10px;
+  height: 14px;
+  line-height: 1;
+}
+.call-view-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* --- Top bar: one row of quiet, same-size icon buttons. --- */
+.topbar {
+  gap: 8px;
+  padding: 0 12px 0 16px;
+}
+.topbar-channel {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.topbar-channel .icon {
+  color: var(--text-muted);
+}
+.topbar-bell,
+.topbar-pins,
+.topbar-info,
+.topbar-fold,
+.topbar-menu,
+.topbar-members {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.topbar-bell,
+.topbar-pins,
+.topbar-info {
+  display: inline-flex;
+}
+.topbar-bell:hover,
+.topbar-pins:hover,
+.topbar-info:hover,
+.topbar-fold:hover,
+.topbar-pins[aria-expanded="true"],
+.topbar-info[aria-expanded="true"],
+.topbar-bell[aria-expanded="true"],
+.topbar-fold[aria-pressed="true"] {
+  background: var(--surface-2);
+  color: var(--text);
+  border: 0;
+}
+.topbar-bell.has-mentions {
+  color: var(--accent-text);
+  border: 0;
+}
+.topbar-fold {
+  display: none;
+}
+@media (min-width: 820px) {
+  .topbar-fold-channels {
+  display: inline-flex;
+}
+}
+@media (min-width: 1100px) {
+  .topbar-fold-members {
+  display: inline-flex;
+}
+}
+
+/* --- Call controls: icon buttons with a stable name; Join keeps its words. --- */
+.call-btn {
+  white-space: nowrap;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 8px;
+}
+.call-btn.icon-only {
+  width: 34px;
+  padding: 0;
+  justify-content: center;
+}
+.call-start {
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+}
+.call-start:hover {
+  border-color: var(--success);
+}
+.call-btn.call-end {
+  background: var(--danger-bg);
+  border-color: var(--danger-bg);
+  color: #fff;
+}
+.call-btn.call-screen.sharing {
+  color: var(--accent-text);
+  border-color: var(--accent);
+}
+.call-panel-controls {
+  flex-wrap: nowrap;
+  gap: 6px;
+}
+.call-panel-controls .call-btn {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+/* --- Channel list: one "+" for every kind of channel; a gear per row. --- */
+.rail-channels-head {
+  position: relative;
+}
+.rail-hash {
+  display: inline-flex;
+  color: var(--text-muted);
+}
+.rail-channel-add,
+.rail-channel-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 6px;
+  color: var(--text-muted);
+}
+.rail-channel-add:hover,
+.rail-channel-tool:hover {
+  color: var(--text);
+  background: var(--surface-2);
+}
+.rail-category-caret {
+  display: inline-flex;
+}
+.rail-abbr {
+  display: none;
+}
+.channel-add-menu {
+  position: absolute;
+  top: 100%;
+  right: 6px;
+  z-index: 30;
+  text-transform: none;
+  letter-spacing: normal;
+  font-size: 1rem;
+}
+
+/* --- Message actions: ONE floating toolbar at the line's top-right. --- */
+.msg-toolbar {
+  position: absolute;
+  top: -16px;
+  right: 12px;
+  z-index: 5;
+  display: flex;
+  padding: 2px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.18);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.1s ease;
+}
+.msg-line:hover .msg-toolbar,
+.msg-line:focus-within .msg-toolbar {
+  opacity: 1;
+  pointer-events: auto;
+}
+.msg-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.msg-tool:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.msg-tool.on {
+  color: var(--accent-text);
+}
+.msg-tool.delete-btn:hover {
+  color: var(--danger);
+}
+@media (prefers-reduced-motion: reduce) {
+  .msg-toolbar {
+  transition: none;
+}
+}
+
+/* --- Composer: one rounded box holding "+", the text and Send. --- */
+.composer {
+  padding: 4px 16px 16px;
+  gap: 0;
+}
+.composer-box {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  padding: 3px 4px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+}
+.composer-box:focus-within {
+  border-color: var(--accent);
+}
+.composer-box .composer-input {
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+  padding: 9px 6px;
+}
+.composer-plus,
+.composer-send {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.composer-plus:hover,
+.composer-plus[aria-expanded="true"] {
+  background: var(--surface);
+  color: var(--text);
+}
+.composer-send {
+  color: var(--accent-text);
+}
+.composer-send:hover {
+  background: var(--surface);
+}
+.composer-plus-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 29;
+}
+.context-menu.composer-plus-menu {
+  position: absolute;
+  left: 16px;
+  bottom: calc(100% - 4px);
+  z-index: 30;
+}
+
+/* --- Smaller pieces that wore an emoji. --- */
+.feed-intro-hash .icon,
+.file-icon .icon {
+  color: var(--text-muted);
+}
+.file-icon {
+  display: inline-flex;
+}
+.share-card-placeholder {
+  display: grid;
+  place-items: center;
+  color: var(--text-muted);
+}
+.toast-close,
+.update-banner-dismiss,
+.composer-reply-cancel,
+.thread-close,
+.pin-row-unpin,
+.bug-report-fab,
+.screen-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.participant-muted-badge {
+  display: inline-flex;
+}
+.home-step-mark {
+  display: inline-grid;
+  place-items: center;
+}
+
+/* --- Resizable side lists (layout.rs). --- */
+.shell {
+  position: relative;
+}
+@media (min-width: 820px) {
+  .shell {
+    --pane-col: min(var(--pane-w, 240px), 30vw);
+    grid-template-columns: 72px var(--pane-col) minmax(0, 1fr) 0;
+  }
+}
+@media (min-width: 1100px) {
+  .shell.with-members {
+    --members-col: min(var(--members-w, 240px), 30vw);
+    grid-template-columns: 72px var(--pane-col) minmax(0, 1fr) var(--members-col);
+  }
+}
+.pane-handle {
+  display: none;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 9px;
+  z-index: 20;
+  cursor: col-resize;
+}
+/* The grab line shows on hover, focus and while dragging. */
+.pane-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 3px;
+  width: 3px;
+  border-radius: 2px;
+  background: transparent;
+  transition: background 0.12s ease;
+}
+.pane-handle:hover::after,
+.pane-handle:focus-visible::after,
+.pane-handle.dragging::after {
+  background: var(--accent);
+}
+@media (min-width: 820px) {
+  .pane-handle-channels {
+    display: block;
+    left: calc(72px + var(--pane-col) - 5px);
+  }
+}
+@media (min-width: 1100px) {
+  .pane-handle-members {
+    display: block;
+    top: 52px;
+    right: calc(var(--members-col) - 4px);
+  }
+}
+.pane-drag-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  cursor: col-resize;
+}
+.shell.resizing {
+  user-select: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pane-handle::after {
+  transition: none;
+}
+}
+
+/* Folded channel list: icons with the name's first letters, the user panel
+   stacked, the call panel as a column of buttons. Wide windows only. */
+@media (min-width: 820px) {
+  .shell.pane-compact .space-header {
+  justify-content: center;
+  padding: 0;
+}
+  .shell.pane-compact .space-header-text,
+  .shell.pane-compact .rail-heading,
+  .shell.pane-compact .rail-name,
+  .shell.pane-compact .rail-mention,
+  .shell.pane-compact .rail-unread,
+  .shell.pane-compact .rail-channel-tool,
+  .shell.pane-compact .rail-category-item,
+  .shell.pane-compact .rail-voice-members-item,
+  .shell.pane-compact .rail-private-heading,
+  .shell.pane-compact .rail-private-status,
+  .shell.pane-compact .rail-private-answer,
+  .shell.pane-compact .side-pane-hint,
+  .shell.pane-compact .call-panel-text,
+  .shell.pane-compact .user-panel-text {
+  display: none;
+}
+  .shell.pane-compact .rail-channels-head {
+  justify-content: center;
+  padding: 4px 0;
+}
+  .shell.pane-compact .rail-channel {
+    position: relative;
+    justify-content: center;
+    padding: 6px 0;
+    margin: 0 6px;
+  }
+  .shell.pane-compact .rail-channel-open {
+    flex-direction: column;
+    justify-content: center;
+    gap: 1px;
+  }
+  .shell.pane-compact .rail-abbr {
+    display: block;
+    font-size: 0.7143rem;
+    line-height: 1;
+    max-width: 100%;
+    overflow: hidden;
+  }
+  /* Unread: a dot at the row's left edge, like the space rail. */
+  .shell.pane-compact .rail-channel.unread::before {
+    content: "";
+    position: absolute;
+    left: -6px;
+    top: 50%;
+    width: 4px;
+    height: 8px;
+    margin-top: -4px;
+    border-radius: 0 4px 4px 0;
+    background: var(--text);
+  }
+  .shell.pane-compact .call-panel {
+  margin: 0 6px 6px;
+  padding: 6px;
+}
+  .shell.pane-compact .call-panel-controls {
+  flex-direction: column;
+}
+  .shell.pane-compact .user-panel {
+  flex-direction: column;
+  padding: 6px 0;
+}
+  .shell.pane-compact .user-panel-me {
+  flex: 0 0 auto;
+  padding: 4px;
+}
+}
+
+/* Folded member list: avatars with their presence dot. */
+@media (min-width: 1100px) {
+  .shell.members-compact .members-header,
+  .shell.members-compact .member-id {
+  display: none;
+}
+  .shell.members-compact .member-row {
+    position: relative;
+    justify-content: center;
+    padding: 6px 0;
+  }
+  .shell.members-compact .member-row > .member-presence {
+    position: absolute;
+    left: calc(50% + 10px);
+    bottom: 6px;
+    border: 2px solid var(--surface);
+  }
+  .shell.members-compact .members-list {
+  padding-left: 0;
+  padding-right: 0;
+}
+}
+
+/* A line spans the feed, so its toolbar sits at the feed's right edge and the
+   hovered line is tinted (Discord-style). */
+.msg-group > .msg-body {
+  flex: 1 1 auto;
+}
+.msg-line:hover,
+.msg-line:focus-within {
+  background: color-mix(in srgb, var(--text) 4%, transparent);
+}
+.msg-line {
+  border-radius: 4px;
+}
+.topbar-title {
+  align-items: center;
+  gap: 8px;
+}
+/* A narrow top bar shortens the space name and the status chip, never the
+   channel's own name. */
+.topbar-title .topbar-channel {
+  flex: 0 0 auto;
+}
+.topbar-space {
+  min-width: 0;
+}
+.topbar .status-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

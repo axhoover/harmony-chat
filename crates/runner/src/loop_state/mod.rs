@@ -199,6 +199,18 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // Offline invites (DEFERRED.md #8): resume joins still waiting for a Welcome
     // and Welcomes not delivered yet.
     state.resume_membership(&mut engine);
+    // A space whose stored group no longer seats us (removed while we were
+    // stopping): leave it quietly and tell the app, as if the removal were live.
+    let removed = engine.removed_spaces();
+    if !removed.is_empty() {
+        let mut step = EngineStep::default();
+        step.events.extend(
+            removed
+                .into_iter()
+                .map(|space| EngineEvent::RemovedFromSpace { space, by: None }),
+        );
+        state.drain(step).await;
+    }
     // Relays (docs/relay.md): start a link for every space whose context names one.
     state.sync_all_depots(&engine);
 
@@ -1013,7 +1025,7 @@ impl LoopState {
             }
             Internal::LeaveQuietly(space) => {
                 if let Err(e) = self.do_leave(engine, space.clone(), false).await {
-                    tracing::warn!(error = %e, space = ?space, "could not follow our account's leave");
+                    tracing::warn!(error = %e, space = ?space, "could not leave quietly");
                 }
             }
             Internal::ConnectivityUp(space) => {
@@ -1136,6 +1148,11 @@ impl LoopState {
                 EngineEvent::BehindDetected { space, .. } => {
                     self.schedule_catch_up(space.clone());
                 }
+                // Someone else's commit changed the roster: owe the space a beat so
+                // a newcomer whose arrival beat we missed still learns we are here.
+                EngineEvent::MembershipChanged { space } => {
+                    self.signals.owed_beat_ms.insert(space.clone(), now_ms());
+                }
                 // A context change may add, change or remove the space's relay.
                 EngineEvent::SpaceContextChanged { space, .. } => {
                     self.depot.dirty.insert(space.clone());
@@ -1163,12 +1180,13 @@ impl LoopState {
                     tracing::warn!(space = ?space, "could not queue a deleted space's hang-up");
                 }
                 EngineEvent::AccountLeftSpace(space)
+                | EngineEvent::RemovedFromSpace { space, .. }
                     if self
                         .internal_tx
                         .try_send(Internal::LeaveQuietly(space.clone()))
                         .is_err() =>
                 {
-                    tracing::warn!(space = ?space, "could not queue our account's leave");
+                    tracing::warn!(space = ?space, "could not queue a quiet leave");
                 }
                 _ => {}
             }
@@ -1558,6 +1576,40 @@ mod tests {
         assert_eq!(media_restore_action(Some(0)), MediaRestore::ResumeAt(0));
         // No reservation (legacy DB / never sent this epoch) -> the epoch-advance fallback.
         assert_eq!(media_restore_action(None), MediaRestore::GateRekey);
+    }
+
+    /// Media dial candidates: learned peers first, then gossip neighbours not
+    /// already among them (deduped by endpoint key).
+    #[test]
+    fn media_candidates_add_unknown_gossip_neighbours_after_learned_peers() {
+        use crate::loop_state::call::with_neighbors;
+        let peer = |k: u8, port: u16| PeerAddr {
+            endpoint_pubkey: [k; 32],
+            direct_addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))],
+            relay_url: None,
+        };
+        let out = with_neighbors(vec![peer(1, 1)], vec![peer(1, 9), peer(2, 2)]);
+        assert_eq!(out, vec![peer(1, 1), peer(2, 2)]);
+        assert_eq!(
+            with_neighbors(Vec::new(), vec![peer(3, 3)]),
+            vec![peer(3, 3)]
+        );
+    }
+
+    /// A roster change owes the space one beat (after a short delay), so a
+    /// newcomer whose arrival beat we missed still learns we are online.
+    #[test]
+    fn a_beat_is_owed_after_the_roster_grows_until_one_answers_it() {
+        use crate::loop_state::signals::{owed_beat_due, MEMBER_ADDED_BEAT_DELAY_MS as D};
+        // Not yet: the newcomer may still be joining.
+        assert!(!owed_beat_due(1_000, None, 1_000 + D - 1));
+        // Due once the delay has passed and we have not beaten since.
+        assert!(owed_beat_due(1_000, None, 1_000 + D));
+        assert!(owed_beat_due(1_000, Some(900), 1_000 + D));
+        // A beat sent before the newcomer could hear it does not count...
+        assert!(owed_beat_due(1_000, Some(1_000 + D - 1), 1_000 + D + 10));
+        // ...one sent after the delay does.
+        assert!(!owed_beat_due(1_000, Some(1_000 + D), 1_000 + D + 10));
     }
 
     /// The typing-beat throttle: first keystroke beats, repeats wait for the

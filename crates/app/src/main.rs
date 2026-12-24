@@ -30,9 +30,11 @@ mod custom_emoji;
 mod discover;
 mod endpoint_key;
 mod feed;
+mod icons;
 mod inbox;
 mod invite;
 mod keyboard;
+mod layout;
 mod nav;
 mod notify;
 mod onboarding;
@@ -146,7 +148,7 @@ fn main() {
     let window = WindowBuilder::new()
         .with_title("harmony")
         .with_window_icon(window_icon())
-        .with_inner_size(LogicalSize::new(1100.0, 720.0))
+        .with_inner_size(LogicalSize::new(1280.0, 800.0))
         .with_min_inner_size(LogicalSize::new(760.0, 480.0));
 
     dioxus::LaunchBuilder::desktop()
@@ -167,6 +169,7 @@ mod space_admin;
 mod state;
 use crate::file_asset::FileAssets;
 use crate::helpers::*;
+use crate::icons::{Icon, IconName};
 use crate::screen::ScreenStore;
 use crate::state::*;
 
@@ -468,7 +471,7 @@ fn App() -> Element {
                 title: "Report a bug (F2)",
                 "aria-label": "Report a bug (F2)",
                 onclick: move |_| open_bug_report(),
-                "🐛"
+                Icon { name: IconName::Bug, size: 18 }
             }
         }
     }
@@ -985,6 +988,25 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     roles_ui::display_name(ui, &deletion.by)
                 };
                 show_notice(ui, format!("{by} deleted the space {name}."));
+            }
+        }
+        // Someone removed us (a kick or a ban): the runner leaves the space
+        // quietly and its `SpaceLeft` clears it; say why it went away.
+        if let EngineEvent::RemovedFromSpace { space, by } = &event {
+            if ui.spaces.peek().contains(space) {
+                let name = space_label(ui, space);
+                show_notice(
+                    ui,
+                    match by {
+                        Some(by) => {
+                            format!(
+                                "{} removed you from {name}.",
+                                roles_ui::display_name(ui, by)
+                            )
+                        }
+                        None => format!("You were removed from {name}."),
+                    },
+                );
             }
         }
         match event {
@@ -1703,7 +1725,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             EngineEvent::DeviceSignedOut => ui.account_alert.set(Some(AccountAlert::SignedOut)),
             // Another of our devices left a space: the runner leaves it here too and
             // the resulting `SpaceLeft` clears the UI.
-            EngineEvent::AccountLeftSpace(_) => {}
+            EngineEvent::AccountLeftSpace(_) | EngineEvent::RemovedFromSpace { .. } => {}
         }
     }
 }
@@ -2269,7 +2291,37 @@ fn Shell() -> Element {
     });
     let nav_open = *ui.nav_drawer.read();
     let members_open = *ui.members_drawer.read();
+    // The side lists' widths and folds (dragged, or toggled from the top bar).
+    let thread_here = {
+        let selected = ui.selected.read();
+        ui.community
+            .read()
+            .thread
+            .as_ref()
+            .is_some_and(|(space, _)| selected.as_ref() == Some(space))
+    };
+    let pane_drag = use_signal(|| None::<layout::PaneDrag>);
+    let pane = layout::current(ui, *pane_drag.read(), layout::PaneSide::Channels);
+    let mut members_pane = layout::current(ui, *pane_drag.read(), layout::PaneSide::Members);
+    // An open thread takes the members column and is never folded.
+    if thread_here && members_pane == layout::PaneState::Compact {
+        members_pane = layout::PaneState::Width(ui.settings.read().members_pane_width);
+    }
+    let shell_style = format!(
+        "--pane-w: {}px; --members-w: {}px",
+        pane.px(),
+        members_pane.px()
+    );
     let mut shell_class = String::from("shell");
+    if pane == layout::PaneState::Compact {
+        shell_class.push_str(" pane-compact");
+    }
+    if members_pane == layout::PaneState::Compact {
+        shell_class.push_str(" members-compact");
+    }
+    if pane_drag.read().is_some() {
+        shell_class.push_str(" resizing");
+    }
     if with_members {
         shell_class.push_str(" with-members");
     }
@@ -2279,14 +2331,6 @@ fn Shell() -> Element {
     if members_open {
         shell_class.push_str(" members-open");
     }
-    let thread_here = {
-        let selected = ui.selected.read();
-        ui.community
-            .read()
-            .thread
-            .as_ref()
-            .is_some_and(|(space, _)| selected.as_ref() == Some(space))
-    };
     rsx! {
         // Keyboard users land here first: one key press skips the space rail.
         button {
@@ -2296,6 +2340,7 @@ fn Shell() -> Element {
         }
         div {
             class: "{shell_class}",
+            style: "{shell_style}",
             onkeydown: move |e| {
                 if e.key() == Key::Escape && (nav_open || members_open) {
                     ui.nav_drawer.clone().set(false);
@@ -2304,6 +2349,7 @@ fn Shell() -> Element {
             },
             nav::SpaceRail {}
             nav::SidePane {}
+            layout::PaneHandle { side: layout::PaneSide::Channels, drag: pane_drag }
             TopBar {}
             Feed {}
             if with_members {
@@ -2313,6 +2359,7 @@ fn Shell() -> Element {
                 } else {
                     Members {}
                 }
+                layout::PaneHandle { side: layout::PaneSide::Members, drag: pane_drag }
             }
             // Click-away layer behind an open drawer (narrow windows only).
             if nav_open || members_open {
@@ -2391,7 +2438,8 @@ fn Shell() -> Element {
                 class: "screen-fullscreen-exit",
                 title: "Exit fullscreen (or double-click the video)",
                 onclick: move |_| exit_fullscreen(ui),
-                "✕ Exit fullscreen"
+                Icon { name: IconName::X, size: 16 }
+                "Exit fullscreen"
             }
         }
         if ui.invite.read().is_some() {
@@ -2433,7 +2481,7 @@ fn Toast() -> Element {
                 title: "Dismiss",
                 "aria-label": "Dismiss notice",
                 onclick: move |_| ui.notice.clone().set(None),
-                "✕"
+                Icon { name: IconName::X, size: 16 }
             }
         }
     }
@@ -2463,7 +2511,7 @@ fn UpdateBanner() -> Element {
     }
     rsx! {
         div { class: "update-banner", role: "status",
-            span { class: "update-banner-icon", "aria-hidden": "true", "⬆" }
+            span { class: "update-banner-icon", "aria-hidden": "true", Icon { name: IconName::ArrowUpCircle, size: 18 } }
             match state {
                 updates::UpdateState::Ready(ready) => rsx! {
                     span { class: "update-banner-text", "Harmony {version} is ready to install." }
@@ -2504,7 +2552,7 @@ fn UpdateBanner() -> Element {
                     title: "Dismiss",
                     "aria-label": "Dismiss update notice",
                     onclick: move |_| ui.update_dismissed.clone().set(Some(version.clone())),
-                    "✕"
+                    Icon { name: IconName::X, size: 16 }
                 }
             }
         }
@@ -2546,48 +2594,81 @@ fn ChannelRows(space: SpaceId) -> Element {
         roles_ui::allowed(ui, &space, harmony_core_types::Permissions::MANAGE_CHANNELS);
     // Categories folded shut in the rail (local, per session).
     let mut collapsed_categories = use_signal(std::collections::BTreeSet::<String>::new);
+    // The "+" beside the heading: which kind of channel to create.
+    let mut add_open = use_signal(|| false);
 
     rsx! {
         div { class: "rail-channels",
             div { class: "rail-channels-head",
                 h3 { class: "rail-heading", id: "rail-channels-heading", "Channels" }
                 if can_manage {
-                button {
-                    class: "rail-channel-add",
-                    title: "Create a text channel",
-                    "aria-label": "Create a text channel",
-                    onclick: move |_| {
-                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
-                            space: create_space.clone(),
-                            action: ChannelAction::Create,
-                        }));
-                    },
-                    "+"
+                    button {
+                        class: "rail-channel-add",
+                        title: "Create a channel",
+                        "aria-label": "Create a channel",
+                        "aria-haspopup": "menu",
+                        "aria-expanded": if add_open() { "true" } else { "false" },
+                        onclick: move |_| add_open.set(!add_open()),
+                        Icon { name: IconName::Plus, size: 16 }
+                    }
                 }
-                button {
-                    class: "rail-channel-add",
-                    title: "Create a voice channel",
-                    "aria-label": "Create a voice channel",
-                    onclick: move |_| {
-                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
-                            space: voice_space.clone(),
-                            action: ChannelAction::CreateVoice,
-                        }));
-                    },
-                    "🔊"
-                }
-                button {
-                    class: "rail-channel-add",
-                    title: "Create a private channel",
-                    "aria-label": "Create a private channel",
-                    onclick: move |_| {
-                        ui.private_prompt.clone().set(Some(private_channels::PrivatePrompt {
-                            parent: private_space.clone(),
-                            channel: None,
-                        }));
-                    },
-                    "🔒"
-                }
+                if can_manage && add_open() {
+                    div {
+                        class: "composer-plus-scrim",
+                        "aria-hidden": "true",
+                        onclick: move |_| add_open.set(false),
+                    }
+                    div {
+                        class: "context-menu channel-add-menu",
+                        id: "channel-add-menu",
+                        role: "menu",
+                        "aria-label": "Create a channel",
+                        onkeydown: move |e| {
+                            if a11y::is_escape(&e) {
+                                add_open.set(false);
+                            }
+                        },
+                        a11y::FocusScope { id: "channel-add-menu", kind: a11y::ScopeKind::Menu }
+                        button {
+                            class: "context-menu-item",
+                            role: "menuitem",
+                            onclick: move |_| {
+                                add_open.set(false);
+                                ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                                    space: create_space.clone(),
+                                    action: ChannelAction::Create,
+                                }));
+                            },
+                            Icon { name: IconName::Hash, size: 18 }
+                            "Text channel"
+                        }
+                        button {
+                            class: "context-menu-item",
+                            role: "menuitem",
+                            onclick: move |_| {
+                                add_open.set(false);
+                                ui.channel_prompt.clone().set(Some(ChannelPrompt {
+                                    space: voice_space.clone(),
+                                    action: ChannelAction::CreateVoice,
+                                }));
+                            },
+                            Icon { name: IconName::Volume, size: 18 }
+                            "Voice channel"
+                        }
+                        button {
+                            class: "context-menu-item",
+                            role: "menuitem",
+                            onclick: move |_| {
+                                add_open.set(false);
+                                ui.private_prompt.clone().set(Some(private_channels::PrivatePrompt {
+                                    parent: private_space.clone(),
+                                    channel: None,
+                                }));
+                            },
+                            Icon { name: IconName::Lock, size: 18 }
+                            "Private channel"
+                        }
+                    }
                 }
             }
             ul { class: "rail-channel-list", "aria-labelledby": "rail-channels-heading",
@@ -2617,7 +2698,6 @@ fn ChannelRows(space: SpaceId) -> Element {
                     } else {
                         mentions.and_then(|m| m.get(&id)).copied().unwrap_or(0)
                     };
-                    let mine = can_manage && !id.is_general();
                     let mut class = String::from("rail-channel");
                     if is_open {
                         class.push_str(" selected");
@@ -2626,11 +2706,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                         class.push_str(" unread");
                     }
                     let open_space = space.clone();
-                    let rename_space = space.clone();
-                    let delete_space = space.clone();
                     let name = channel.name.clone();
-                    let rename_name = channel.name.clone();
-                    let delete_name = channel.name.clone();
                     let unread_label = if unread_count > 99 {
                         "99+".to_string()
                     } else {
@@ -2648,7 +2724,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                         Vec::new()
                     };
                     let in_call_here = in_call.len();
-                    let icon = if is_voice { "🔊" } else { "#" };
+                    let icon = if is_voice { IconName::Volume } else { IconName::Hash };
                     let mut label = a11y::channel_label(&name, mention_count, unread_count);
                     if is_voice {
                         label = format!("Voice channel {label}");
@@ -2668,7 +2744,9 @@ fn ChannelRows(space: SpaceId) -> Element {
                                             set.insert(toggle_category.clone());
                                         }
                                     },
-                                    span { class: "rail-category-caret", "aria-hidden": "true", if collapsed { "▸" } else { "▾" } }
+                                    span { class: "rail-category-caret", "aria-hidden": "true",
+                                        Icon { name: if collapsed { IconName::ChevronRight } else { IconName::ChevronDown }, size: 12 }
+                                    }
                                     "{name}"
                                 }
                             }
@@ -2685,8 +2763,11 @@ fn ChannelRows(space: SpaceId) -> Element {
                                 "aria-label": "{label}",
                                 "aria-current": if is_open { "page" } else { "false" },
                                 onclick: move |_| select_channel(ui, open_space.clone(), id),
-                            span { class: "rail-hash", "aria-hidden": "true", "{icon}" }
+                            span { class: "rail-hash", "aria-hidden": "true", Icon { name: icon, size: 18 } }
                             span { class: "rail-name", title: "{name}", "{name}" }
+                            // The compact (folded) list shows the name's first letters
+                            // under the icon; the full name is the row's label.
+                            span { class: "rail-abbr", "aria-hidden": "true", title: "{name}", "{channel_abbr(&name)}" }
                             if mention_count > 0 {
                                 span {
                                     class: "rail-mention",
@@ -2698,34 +2779,6 @@ fn ChannelRows(space: SpaceId) -> Element {
                                 span { class: "rail-unread", title: "{unread_count} unread", "{unread_label}" }
                             }
                             }
-                            if mine {
-                                button {
-                                    class: "rail-channel-tool",
-                                    title: "Rename channel",
-                                    "aria-label": "Rename #{name}",
-                                    onclick: move |e| {
-                                        e.stop_propagation();
-                                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
-                                            space: rename_space.clone(),
-                                            action: ChannelAction::Rename(id, rename_name.clone()),
-                                        }));
-                                    },
-                                    "✎"
-                                }
-                                button {
-                                    class: "rail-channel-tool",
-                                    title: "Delete channel",
-                                    "aria-label": "Delete #{name}",
-                                    onclick: move |e| {
-                                        e.stop_propagation();
-                                        ui.channel_prompt.clone().set(Some(ChannelPrompt {
-                                            space: delete_space.clone(),
-                                            action: ChannelAction::Delete(id, delete_name.clone()),
-                                        }));
-                                    },
-                                    "✕"
-                                }
-                            }
                             if can_edit {
                                 button {
                                     class: "rail-channel-tool",
@@ -2736,7 +2789,7 @@ fn ChannelRows(space: SpaceId) -> Element {
                                         let mut panels = ui.community;
                                         panels.write().channel_edit = Some((edit_space.clone(), id));
                                     },
-                                    "⚙"
+                                    Icon { name: IconName::Settings, size: 16 }
                                 }
                             }
                         }
@@ -2763,6 +2816,14 @@ fn ChannelRows(space: SpaceId) -> Element {
             private_channels::PrivateRows { parent: space.clone() }
         }
     }
+}
+
+/// The first two letters of a channel name, for the folded channel list.
+fn channel_abbr(name: &str) -> String {
+    name.chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .collect()
 }
 
 /// The create / rename / delete channel dialog. Create and rename validate the name
@@ -2920,6 +2981,8 @@ fn TopBar() -> Element {
     let nav_open = *ui.nav_drawer.read();
     let members_open = *ui.members_drawer.read();
     let has_space = selected.is_some();
+    let pane_compact = ui.settings.read().channel_pane_compact;
+    let members_compact = ui.settings.read().members_pane_compact;
 
     rsx! {
         header { class: "topbar",
@@ -2933,7 +2996,16 @@ fn TopBar() -> Element {
                     ui.members_drawer.clone().set(false);
                     ui.nav_drawer.clone().set(!nav_open);
                 },
-                span { aria_hidden: "true", "☰" }
+                Icon { name: IconName::Menu, size: 20 }
+            }
+            // Wide windows: fold the channel list to icons (or unfold it).
+            button {
+                class: "topbar-fold topbar-fold-channels",
+                title: if pane_compact { "Show channel names" } else { "Compact channel list" },
+                aria_label: "Compact channel list",
+                aria_pressed: "{pane_compact}",
+                onclick: move |_| layout::toggle_compact(ui, layout::PaneSide::Channels),
+                Icon { name: IconName::PanelLeft, size: 20 }
             }
             if let Some(space) = selected {
                 {
@@ -2941,6 +3013,11 @@ fn TopBar() -> Element {
                     // shown only when something is not normal. Protocol detail (the
                     // epoch) moved into the space-info popover.
                     let channel = channel_name_in_view(ui, &space);
+                    let channel_icon = if is_voice_channel(ui, &space, &channel_in_view_now(ui, &space)) {
+                        IconName::Volume
+                    } else {
+                        IconName::Hash
+                    };
                     let state = status::space_status(status_inputs(ui, &space));
                     let space_name = space_label(ui, &space);
                     let topic = {
@@ -2954,7 +3031,11 @@ fn TopBar() -> Element {
                     rsx! {
                         // The open channel is the page's main heading.
                         h1 { class: "topbar-title",
-                            span { class: "topbar-channel", "# {channel}" }
+                            span { class: "topbar-channel",
+                                Icon { name: channel_icon, size: 20 }
+                                span { class: "sr-only", "#" }
+                                "{channel}"
+                            }
                             span { class: "sr-only", " in " }
                             span { class: "topbar-space", "{space_name}" }
                         }
@@ -2977,7 +3058,7 @@ fn TopBar() -> Element {
                             aria_label: "About this space",
                             aria_expanded: "{popover_open}",
                             onclick: move |_| ui.status_popover.clone().set(!popover_open),
-                            "i"
+                            Icon { name: IconName::Info, size: 18 }
                         }
                         div { class: "topbar-spacer" }
                         // In a call, its controls live in the side pane's call panel
@@ -3005,7 +3086,7 @@ fn TopBar() -> Element {
                         ui.nav_drawer.clone().set(false);
                         ui.members_drawer.clone().set(!members_open);
                     },
-                    span { aria_hidden: "true", "👥" }
+                    Icon { name: IconName::Users, size: 20 }
                 }
             }
             // Search the selected space (community search, with filters), then the
@@ -3022,7 +3103,16 @@ fn TopBar() -> Element {
                         let open = panels.peek().pins;
                         panels.write().pins = !open;
                     },
-                    span { "aria-hidden": "true", "📌" }
+                    Icon { name: IconName::Pin, size: 20 }
+                }
+                // Wide windows: fold the member list to avatars (or unfold it).
+                button {
+                    class: "topbar-fold topbar-fold-members",
+                    title: if members_compact { "Show member names" } else { "Compact member list" },
+                    aria_label: "Compact member list",
+                    aria_pressed: "{members_compact}",
+                    onclick: move |_| layout::toggle_compact(ui, layout::PaneSide::Members),
+                    Icon { name: IconName::PanelRight, size: 20 }
                 }
             }
             // The mentions-inbox bell (#89): toggles the aggregated "your mentions"
@@ -3036,7 +3126,7 @@ fn TopBar() -> Element {
                     let open = *ui.mention_inbox.peek();
                     ui.mention_inbox.clone().set(!open);
                 },
-                "@"
+                Icon { name: IconName::Inbox, size: 20 }
                 if total_mentions > 0 {
                     span { class: "topbar-bell-badge", "{mention_label}" }
                 }
@@ -3184,7 +3274,8 @@ fn MoveCallHere(space: SpaceId) -> Element {
                 let space = space.clone();
                 spawn(async move { start_call(ui, &space, in_view).await });
             },
-            "📞 Move call here"
+            Icon { name: IconName::Phone, size: 16 }
+            "Move call here"
         }
     }
 }
@@ -3208,9 +3299,9 @@ fn CallControls(space: SpaceId) -> Element {
         }
         let here = !call_room_members(ui, &space, &in_view).is_empty();
         let (label, title) = if here {
-            ("📞 Join call", "Join this voice channel's call")
+            ("Join call", "Join this voice channel's call")
         } else {
-            ("📞 Join", "Join this voice channel (starts its call)")
+            ("Join voice", "Join this voice channel (starts its call)")
         };
         return rsx! {
             button {
@@ -3222,6 +3313,7 @@ fn CallControls(space: SpaceId) -> Element {
                     let room = channel_in_view_now(ui, &ch);
                     spawn(async move { start_call(ui, &ch, room).await });
                 },
+                Icon { name: IconName::Phone, size: 16 }
                 "{label}"
             }
         };
@@ -3229,27 +3321,35 @@ fn CallControls(space: SpaceId) -> Element {
 
     let ch_end = space.clone();
     let ch_share = space.clone();
-    let (mute_class, mute_label, mute_title) = if muted {
-        ("call-btn call-mute muted", "🔇 Unmute", "Unmute microphone")
+    let (mute_class, mute_icon, mute_title) = if muted {
+        (
+            "call-btn icon-only call-mute muted",
+            IconName::MicOff,
+            "Unmute microphone",
+        )
     } else {
-        ("call-btn call-mute", "🎙 Mute", "Mute microphone")
+        (
+            "call-btn icon-only call-mute",
+            IconName::Mic,
+            "Mute microphone",
+        )
     };
     // Screen-share toggle (milestone screen-share) — shown only where capture is supported.
     let sharing = ui.sharing.read().contains(&space);
-    let (share_class, share_label, share_title) = if sharing {
+    let (share_class, share_icon, share_title) = if sharing {
         (
-            "call-btn call-screen sharing",
-            "🖥 Stop sharing",
+            "call-btn icon-only call-screen sharing",
+            IconName::MonitorOff,
             "Stop sharing your screen",
         )
     } else {
-        ("call-btn call-screen", "🖥 Share", "Share your screen")
+        (
+            "call-btn icon-only call-screen",
+            IconName::Monitor,
+            "Share your screen",
+        )
     };
     rsx! {
-        span { class: "call-indicator", title: "Voice call active",
-            span { "aria-hidden": "true", "● " }
-            "in call"
-        }
         button {
             class: "{mute_class}",
             title: "{mute_title}",
@@ -3258,7 +3358,7 @@ fn CallControls(space: SpaceId) -> Element {
             "aria-pressed": if muted { "true" } else { "false" },
             "aria-keyshortcuts": "Control+Shift+M Meta+Shift+M",
             onclick: move |_| toggle_mute(ui),
-            "{mute_label}"
+            Icon { name: mute_icon, size: 18 }
         }
         if screen::SCREEN_SHARE_SUPPORTED {
             button {
@@ -3274,33 +3374,34 @@ fn CallControls(space: SpaceId) -> Element {
                         ui.share_picker.clone().set(Some(ch));
                     }
                 },
-                "{share_label}"
+                Icon { name: share_icon, size: 18 }
             }
         }
         button {
-            class: "call-btn call-end",
-            title: "End the voice call",
+            class: "call-btn icon-only call-end",
+            title: "Leave the voice call",
             "aria-label": "Leave the voice call",
             onclick: move |_| {
                 let ch = ch_end.clone();
                 spawn(async move { end_call(ui, &ch).await });
             },
-            "End"
+            Icon { name: IconName::PhoneOff, size: 18 }
         }
     }
 }
 
 /// The rail's active-call chip text for a space, honoring the user's
 /// [`CallIndicatorStyle`] preference. `None` => render nothing (no call, or the user
-/// disabled the indicator); `Some("📞")` for icon-only; `Some("📞 3")` for icon+count.
+/// disabled the indicator); `Some("")` for icon-only; `Some("3")` for icon+count (the
+/// icon itself is drawn by the caller).
 fn call_chip_text(style: CallIndicatorStyle, count: usize) -> Option<String> {
     if count == 0 {
         return None;
     }
     match style {
         CallIndicatorStyle::None => None,
-        CallIndicatorStyle::IconOnly => Some("📞".to_string()),
-        CallIndicatorStyle::IconCount => Some(format!("📞 {count}")),
+        CallIndicatorStyle::IconOnly => Some(String::new()),
+        CallIndicatorStyle::IconCount => Some(count.to_string()),
     }
 }
 
@@ -3419,9 +3520,17 @@ fn Participant(
     // VAD — live feedback the mic is working. No per-user volume for yourself, so no menu.
     if is_self {
         let (self_mute_class, self_mute_title, self_mute_label) = if muted {
-            ("call-btn call-mute muted", "Unmute microphone", "🔇 Muted")
+            (
+                "call-btn call-mute muted",
+                "Unmute microphone",
+                (IconName::MicOff, "Muted"),
+            )
         } else {
-            ("call-btn call-mute", "Mute microphone", "🎙 Mute")
+            (
+                "call-btn call-mute",
+                "Mute microphone",
+                (IconName::Mic, "Mute"),
+            )
         };
         let self_class = if sharing {
             format!("{tile_class} sharing")
@@ -3457,7 +3566,8 @@ fn Participant(
                     "aria-label": "Mute microphone",
                     "aria-pressed": if muted { "true" } else { "false" },
                     onclick: move |_| toggle_mute(ui),
-                    "{self_mute_label}"
+                    Icon { name: self_mute_label.0, size: 16 }
+                    "{self_mute_label.1}"
                 }
             }
         };
@@ -3539,7 +3649,7 @@ fn Participant(
                             e.stop_propagation();
                             toggle_fullscreen_share(ui, fs_button_id.clone());
                         },
-                        "⛶"
+                        Icon { name: IconName::Fullscreen, size: 16 }
                     }
                     // Expand/minimize into the theater view (double-click the video for true
                     // OS fullscreen). `stop_propagation` so it doesn't open the volume menu.
@@ -3554,13 +3664,19 @@ fn Participant(
                             let toggled = fs.read().as_ref().map(|(_, id)| id == &expand_id).unwrap_or(false);
                             if toggled { fs.set(None); } else { fs.set(Some((expand_ch.clone(), expand_id.clone()))); }
                         },
-                        if focused { "🗕" } else { "⤢" }
+                        if focused {
+                            Icon { name: IconName::Minimize, size: 16 }
+                        } else {
+                            Icon { name: IconName::Maximize, size: 16 }
+                        }
                     }
                 } else {
                     AvatarCircle { color: color.clone(), initial, avatar }
                 }
                 if muted_local {
-                    span { class: "participant-muted-badge", title: "Muted for you", "aria-hidden": "true", "🔇" }
+                    span { class: "participant-muted-badge", title: "Muted for you", "aria-hidden": "true",
+                        Icon { name: IconName::VolumeOff, size: 14 }
+                    }
                 }
             }
             div { class: "participant-name", style: "{a11y::name_style(&color)}", "{name}" }
@@ -3686,7 +3802,7 @@ fn UserMenuOverlay() -> Element {
                             toggle_fullscreen_share(ui, fs_id.clone());
                             ui.user_menu.clone().set(None);
                         },
-                        span { "aria-hidden": "true", "⛶ " }
+                        Icon { name: IconName::Fullscreen, size: 16 }
                         "Fullscreen"
                     }
                 }
@@ -3695,7 +3811,7 @@ fn UserMenuOverlay() -> Element {
                         class: "context-menu-item",
                         "aria-pressed": if muted_mic { "true" } else { "false" },
                         onclick: move |_| toggle_mute(ui),
-                        span { "aria-hidden": "true", if muted_mic { "🔇 " } else { "🎙 " } }
+                        Icon { name: if muted_mic { IconName::MicOff } else { IconName::Mic }, size: 16 }
                         if muted_mic { "Unmute microphone" } else { "Mute microphone" }
                     }
                 } else {
@@ -3705,7 +3821,7 @@ fn UserMenuOverlay() -> Element {
                             let target = if muted_local { DEFAULT_VOLUME_PERCENT } else { 0 };
                             set_participant_volume(ui, mute_id.clone(), target);
                         },
-                        span { "aria-hidden": "true", if muted_local { "🔊 " } else { "🔇 " } }
+                        Icon { name: if muted_local { IconName::Volume } else { IconName::VolumeOff }, size: 16 }
                         if muted_local { "Unmute for me" } else { "Mute for me" }
                     }
                     div { class: "user-menu-volume",
@@ -4092,15 +4208,18 @@ fn CallView(space: SpaceId) -> Element {
         section { class: "call-view", "aria-labelledby": "call-view-heading",
             div { class: "call-view-header",
                 h2 { class: "sr-only", id: "call-view-heading", "Voice call" }
-                span { class: "call-indicator", "aria-hidden": "true", "● in call" }
-                span { class: "call-view-count", "{count} in call" }
+                span { class: "call-view-count",
+                    span { class: "call-panel-dot", "aria-hidden": "true" }
+                    if count == 1 { "1 in the call" } else { "{count} in the call" }
+                }
                 if focused_id.is_some() {
                     button {
                         class: "call-btn call-unexpand",
                         title: "Back to the participant grid",
                         "aria-label": "Back to the participant grid",
                         onclick: move |_| ui.focused_share.clone().set(None),
-                        "🗗 Minimize"
+                        Icon { name: IconName::Minimize, size: 16 }
+                        "Minimize"
                     }
                 }
             }
@@ -4624,6 +4743,11 @@ fn Feed() -> Element {
     let in_call = ui.calls.read().contains(&space);
 
     let feed_label = format!("Messages in #{}", channel_name_in_view(ui, &space));
+    let intro_icon = if is_voice_channel(ui, &space, &channel) {
+        IconName::Volume
+    } else {
+        IconName::Hash
+    };
     rsx! {
         main { class: "feed-wrap",
             if in_call {
@@ -4657,7 +4781,7 @@ fn Feed() -> Element {
                     // The start of the channel's history (R3, R4): what this place is,
                     // and, while it is empty, the action that fills it.
                     div { class: "feed-intro",
-                        div { class: "feed-intro-hash", aria_hidden: "true", "#" }
+                        div { class: "feed-intro-hash", aria_hidden: "true", Icon { name: intro_icon, size: 32 } }
                         h2 { class: "feed-intro-title", "Welcome to #{channel_name}" }
                         p { class: "feed-intro-text",
                             "This is the start of #{channel_name}. Messages here are end-to-end encrypted and kept on members' devices, not on a server."
@@ -5032,16 +5156,6 @@ fn MsgLine(
                 span { class: "msg-line-time mono", "aria-hidden": "true", "{time}" }
                 span { class: "sr-only", "{sr_author}, {time}: " }
             }
-            if !editing_here && send.is_none() {
-                community::LineTools {
-                    space: space.clone(),
-                    id: id.clone(),
-                    own: revise.own,
-                    pinned: extras.pinned,
-                    threadable: extras.threadable,
-                    can_pin: may_manage_messages,
-                }
-            }
             if editing_here {
                 EditBox {
                     space: space.clone(),
@@ -5107,7 +5221,7 @@ fn MsgLine(
                 if revise.edited {
                     span { class: "msg-edited", title: "This message was edited", "(edited)" }
                 }
-                community::LineExtrasView { space: space.clone(), id: id.clone(), extras }
+                community::LineExtrasView { space: space.clone(), id: id.clone(), extras: extras.clone() }
             }
             if confirming_delete {
                 DeleteConfirm {
@@ -5277,96 +5391,105 @@ fn MsgLine(
                     }
                 }
             }
-            // Line actions come AFTER the content in reading order (they are
-            // positioned at the top-right by CSS), so a screen reader hears the
-            // message first. Revealed on hover OR keyboard focus.
-            // Hover/focus affordances (top-right): delete 🗑 and edit ✎ on our own
-            // lines, then reply ↩ and the react ☺ picker. Shift-click on 🗑 skips the
-            // confirm.
-            if (revise.own || can_moderate) && !editing_here {
+            // ONE floating toolbar of line actions (Discord-style), after the content
+            // in reading order (CSS floats it at the top-right) so a screen reader
+            // hears the message first. Revealed on hover OR keyboard focus.
+            // Shift-click on delete skips the confirm.
+            if !editing_here && send.is_none() {
+            div { class: "msg-toolbar", role: "group", "aria-label": "Message actions",
                 button {
-                    class: "delete-btn",
-                    title: if own_line {
-                        "Delete for everyone (Shift-click to skip the confirm)"
-                    } else {
-                        "Remove this message for everyone (Shift-click to skip the confirm)"
-                    },
-                    "aria-label": if own_line {
-                        "Delete message for everyone"
-                    } else {
-                        "Remove this person's message for everyone"
-                    },
+                    class: "msg-tool react-btn",
+                    title: "Add reaction",
+                    "aria-label": "Add reaction",
+                    "aria-haspopup": "dialog",
                     onclick: move |e| {
-                        if e.modifiers().shift() {
-                            delete_for_everyone(
-                                ui,
-                                delete_ch.clone(),
-                                delete_ask_id.clone(),
-                                delete_author.clone(),
-                                own_line,
-                            );
+                        let p = e.client_coordinates();
+                        let (space, target) = (react_ch.clone(), react_id.clone());
+                        // From the keyboard there is no pointer position: anchor under
+                        // the focused button instead.
+                        if p.x == 0.0 && p.y == 0.0 {
+                            spawn(async move {
+                                let (x, y) = focused_anchor().await;
+                                ui.react_picker.clone().set(Some(ReactPicker { space, target, x, y }));
+                            });
                         } else {
-                            ui.delete_confirm.clone().set(Some(delete_ask_id.clone()));
+                            ui.react_picker
+                                .clone()
+                                .set(Some(ReactPicker { space, target, x: p.x, y: p.y }));
                         }
                     },
-                    "🗑"
+                    Icon { name: IconName::Smile, size: 18 }
                 }
-            }
-            if revise.own && revise.editable && !editing_here {
                 button {
-                    class: "edit-btn",
-                    title: "Edit",
-                    "aria-label": "Edit message",
+                    class: "msg-tool reply-btn",
+                    title: "Reply",
+                    "aria-label": "Reply to {reply_label}",
                     onclick: move |_| {
-                        ui.editing
+                        ui.replying_to
                             .clone()
-                            .set(Some(EditDraft {
-                                space: edit_ch.clone(),
-                                id: edit_id.clone(),
-                                text: edit_text.clone(),
+                            .set(Some(ReplyTarget {
+                                space: reply_ch.clone(),
+                                id: reply_id.clone(),
+                                author: author.clone(),
+                                snippet: reply_snippet.clone(),
                             }));
                     },
-                    "✎"
+                    Icon { name: IconName::Reply, size: 18 }
+                }
+                community::LineTools {
+                    space: space.clone(),
+                    id: id.clone(),
+                    pinned: extras.pinned,
+                    threadable: extras.threadable,
+                    can_pin: may_manage_messages,
+                }
+                if revise.own && revise.editable && !editing_here {
+                    button {
+                        class: "msg-tool edit-btn",
+                        title: "Edit",
+                        "aria-label": "Edit message",
+                        onclick: move |_| {
+                            ui.editing
+                                .clone()
+                                .set(Some(EditDraft {
+                                    space: edit_ch.clone(),
+                                    id: edit_id.clone(),
+                                    text: edit_text.clone(),
+                                }));
+                        },
+                        Icon { name: IconName::Pencil, size: 18 }
+                    }
+                }
+                if (revise.own || can_moderate) && !editing_here {
+                    button {
+                        class: "msg-tool delete-btn",
+                        title: if own_line {
+                            "Delete for everyone (Shift-click to skip the confirm)"
+                        } else {
+                            "Remove this message for everyone (Shift-click to skip the confirm)"
+                        },
+                        "aria-label": if own_line {
+                            "Delete message for everyone"
+                        } else {
+                            "Remove this person's message for everyone"
+                        },
+                        onclick: move |e| {
+                            if e.modifiers().shift() {
+                                delete_for_everyone(
+                                    ui,
+                                    delete_ch.clone(),
+                                    delete_ask_id.clone(),
+                                    delete_author.clone(),
+                                    own_line,
+                                );
+                            } else {
+                                ui.delete_confirm.clone().set(Some(delete_ask_id.clone()));
+                            }
+                        },
+                        Icon { name: IconName::Trash, size: 18 }
+                    }
                 }
             }
-            button {
-                class: "reply-btn",
-                title: "Reply",
-                "aria-label": "Reply to {reply_label}",
-                onclick: move |_| {
-                    ui.replying_to
-                        .clone()
-                        .set(Some(ReplyTarget {
-                            space: reply_ch.clone(),
-                            id: reply_id.clone(),
-                            author: author.clone(),
-                            snippet: reply_snippet.clone(),
-                        }));
-                },
-                "↩"
-            }
-            button {
-                class: "react-btn",
-                title: "Add reaction",
-                "aria-label": "Add reaction",
-                "aria-haspopup": "dialog",
-                onclick: move |e| {
-                    let p = e.client_coordinates();
-                    let (space, target) = (react_ch.clone(), react_id.clone());
-                    // From the keyboard there is no pointer position: anchor under
-                    // the focused button instead.
-                    if p.x == 0.0 && p.y == 0.0 {
-                        spawn(async move {
-                            let (x, y) = focused_anchor().await;
-                            ui.react_picker.clone().set(Some(ReactPicker { space, target, x, y }));
-                        });
-                    } else {
-                        ui.react_picker
-                            .clone()
-                            .set(Some(ReactPicker { space, target, x: p.x, y: p.y }));
-                    }
-                },
-                "☺"
             }
         }
     }
@@ -5701,11 +5824,11 @@ fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
     });
     let size = profile::human_size(file.size);
     let icon = if file.is_image() {
-        "🖼"
+        IconName::Image
     } else if file.is_video() {
-        "🎞"
+        IconName::Film
     } else {
-        "📄"
+        IconName::File
     };
 
     if held {
@@ -5732,7 +5855,7 @@ fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
         let save_size = file.size;
         return rsx! {
             div { class: "file-card",
-                span { class: "file-icon", "aria-hidden": "true", "{icon}" }
+                span { class: "file-icon", "aria-hidden": "true", Icon { name: icon, size: 28 } }
                 span { class: "file-meta",
                     span { class: "file-name", "{file.name}" }
                     span { class: "file-size", "{size}" }
@@ -5763,7 +5886,7 @@ fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
 
     rsx! {
         div { class: "file-card pending",
-            span { class: "file-icon", "{icon}" }
+            span { class: "file-icon", "aria-hidden": "true", Icon { name: icon, size: 28 } }
             span { class: "file-meta",
                 span { class: "file-name", "{file.name}" }
                 match state {
@@ -5861,6 +5984,8 @@ fn Composer(space: SpaceId) -> Element {
     // Feeds the caret-aware autocomplete so a trigger fires AROUND the caret, not only
     // at the end of the draft.
     let mut caret_pos = use_signal(|| 0usize);
+    // The "+" menu (upload a file, create a poll).
+    let mut plus_open = use_signal(|| false);
     // The roster source for autocomplete (the composer's own space). One clone per
     // async consumer (the typing path moves one in; the caret listener the other).
     let roster_space = space.clone();
@@ -6122,7 +6247,7 @@ fn Composer(space: SpaceId) -> Element {
                         title: "Cancel reply",
                         "aria-label": "Cancel reply",
                         onclick: move |_| ui.replying_to.clone().set(None),
-                        "✕"
+                        Icon { name: IconName::X, size: 16 }
                     }
                 }
             }
@@ -6172,119 +6297,162 @@ fn Composer(space: SpaceId) -> Element {
                     }
                 }
             }
-            button {
-                class: "composer-attach",
-                title: "Attach a file",
-                "aria-label": "Attach a file",
-                onclick: move |_| attach.call(()),
-                "📎"
-            }
-            button {
-                class: "composer-attach",
-                title: "Create a poll",
-                "aria-label": "Create a poll",
-                onclick: {
-                    let space = space.clone();
-                    move |_| {
-                        let mut panels = ui.community;
-                        panels.write().poll = Some(space.clone());
+            // One rounded box: "+" (file, poll), the text, and Send.
+            div { class: "composer-box",
+                // Discord-style: ONE "+" beside the box opens the things you can add to
+                // a message (a file, a poll), instead of a row of buttons.
+                button {
+                    class: "composer-plus",
+                    title: "Add a file or a poll",
+                    "aria-label": "Add a file or a poll",
+                    "aria-haspopup": "menu",
+                    "aria-expanded": if plus_open() { "true" } else { "false" },
+                    onclick: move |_| plus_open.set(!plus_open()),
+                    Icon { name: IconName::PlusCircle, size: 22 }
+                }
+                if plus_open() {
+                    div {
+                        class: "composer-plus-scrim",
+                        "aria-hidden": "true",
+                        onclick: move |_| plus_open.set(false),
                     }
-                },
-                "📊"
-            }
-            textarea {
-                id: "{COMPOSER_INPUT_ID}",
-                class: "composer-input",
-                placeholder: "Message #{channel_name}  (Shift+Enter for a new line)",
-                "aria-label": "Message #{channel_name}",
-                // The @ / : suggestion list, announced via the active option
-                // (WAI-ARIA autocomplete on a textbox).
-                "aria-autocomplete": "list",
-                "aria-controls": if menu_open() { "composer-ac" } else { "" },
-                "aria-activedescendant": if menu_open() { format!("composer-ac-{}", selected_idx()) } else { String::new() },
-                value: "{draft}",
-                rows: "{rows}",
-                autocomplete: "off",
-                "autocorrect": "off",
-                "autocapitalize": "off",
-                spellcheck: false,
-                oninput: move |e| {
-                    let value = e.value();
-                    draft.set(value.clone());
-                    // Tell the runner we are typing (it throttles the beats).
-                    if !value.trim().is_empty() && ui.settings.peek().show_typing {
-                        if let Some(session) = ui.session.peek().as_ref() {
-                            let channel = channel_in_view_now(ui, &roster_space);
-                            session.handle.typing(roster_space.clone(), channel);
+                    div {
+                        class: "context-menu composer-plus-menu",
+                        id: "composer-plus-menu",
+                        role: "menu",
+                        "aria-label": "Add to your message",
+                        onkeydown: move |e| {
+                            if a11y::is_escape(&e) {
+                                plus_open.set(false);
+                            }
+                        },
+                        a11y::FocusScope { id: "composer-plus-menu", kind: a11y::ScopeKind::Menu }
+                        button {
+                            class: "context-menu-item",
+                            role: "menuitem",
+                            onclick: move |_| {
+                                plus_open.set(false);
+                                attach.call(());
+                            },
+                            Icon { name: IconName::Upload, size: 18 }
+                            "Upload a file"
+                        }
+                        button {
+                            class: "context-menu-item",
+                            role: "menuitem",
+                            onclick: {
+                                let space = space.clone();
+                                move |_| {
+                                    plus_open.set(false);
+                                    let mut panels = ui.community;
+                                    panels.write().poll = Some(space.clone());
+                                }
+                            },
+                            Icon { name: IconName::BarChart, size: 18 }
+                            "Create a poll"
                         }
                     }
-                    // Caret-aware token detection (#87): read the post-input caret from
-                    // the webview, convert UTF-16 -> byte index, then rebuild the menu
-                    // around it. The trigger (`@` member XOR `:` emoji) is whichever token
-                    // ends at the caret; an empty filter closes the menu.
-                    let rc = roster_space.clone();
-                    spawn(async move {
-                        let caret16 = read_composer_caret()
-                            .await
-                            .unwrap_or_else(|| value.encode_utf16().count());
-                        let caret = utf16_to_byte_idx(&value, caret16);
-                        caret_pos.set(caret);
-                        let items = build_ac_items(ui, &rc, &value, caret);
-                        if items.is_empty() {
-                            menu_open.set(false);
-                        } else {
-                            candidates.set(items);
-                            selected_idx.set(0);
-                            menu_open.set(true);
+                }
+                textarea {
+                    id: "{COMPOSER_INPUT_ID}",
+                    class: "composer-input",
+                    placeholder: "Message #{channel_name}",
+                    "aria-label": "Message #{channel_name}",
+                    // The @ / : suggestion list, announced via the active option
+                    // (WAI-ARIA autocomplete on a textbox).
+                    "aria-autocomplete": "list",
+                    "aria-controls": if menu_open() { "composer-ac" } else { "" },
+                    "aria-activedescendant": if menu_open() { format!("composer-ac-{}", selected_idx()) } else { String::new() },
+                    value: "{draft}",
+                    rows: "{rows}",
+                    autocomplete: "off",
+                    "autocorrect": "off",
+                    "autocapitalize": "off",
+                    spellcheck: false,
+                    oninput: move |e| {
+                        let value = e.value();
+                        draft.set(value.clone());
+                        // Tell the runner we are typing (it throttles the beats).
+                        if !value.trim().is_empty() && ui.settings.peek().show_typing {
+                            if let Some(session) = ui.session.peek().as_ref() {
+                                let channel = channel_in_view_now(ui, &roster_space);
+                                session.handle.typing(roster_space.clone(), channel);
+                            }
                         }
-                    });
-                },
-                onkeydown: move |e| {
-                    // When the autocomplete is open, it OWNS the navigation keys.
-                    if menu_open() {
-                        let n = candidates.peek().len();
-                        match e.key() {
-                            Key::ArrowDown => {
-                                e.prevent_default();
-                                if n > 0 {
-                                    selected_idx.set((selected_idx() + 1) % n);
-                                }
-                            }
-                            Key::ArrowUp => {
-                                e.prevent_default();
-                                if n > 0 {
-                                    selected_idx.set((selected_idx() + n - 1) % n);
-                                }
-                            }
-                            Key::Enter | Key::Tab => {
-                                e.prevent_default();
-                                select_item.call(selected_idx());
-                            }
-                            Key::Escape => {
-                                e.prevent_default();
+                        // Caret-aware token detection (#87): read the post-input caret from
+                        // the webview, convert UTF-16 -> byte index, then rebuild the menu
+                        // around it. The trigger (`@` member XOR `:` emoji) is whichever token
+                        // ends at the caret; an empty filter closes the menu.
+                        let rc = roster_space.clone();
+                        spawn(async move {
+                            let caret16 = read_composer_caret()
+                                .await
+                                .unwrap_or_else(|| value.encode_utf16().count());
+                            let caret = utf16_to_byte_idx(&value, caret16);
+                            caret_pos.set(caret);
+                            let items = build_ac_items(ui, &rc, &value, caret);
+                            if items.is_empty() {
                                 menu_open.set(false);
+                            } else {
+                                candidates.set(items);
+                                selected_idx.set(0);
+                                menu_open.set(true);
                             }
-                            _ => {}
+                        });
+                    },
+                    onkeydown: move |e| {
+                        // When the autocomplete is open, it OWNS the navigation keys.
+                        if menu_open() {
+                            let n = candidates.peek().len();
+                            match e.key() {
+                                Key::ArrowDown => {
+                                    e.prevent_default();
+                                    if n > 0 {
+                                        selected_idx.set((selected_idx() + 1) % n);
+                                    }
+                                }
+                                Key::ArrowUp => {
+                                    e.prevent_default();
+                                    if n > 0 {
+                                        selected_idx.set((selected_idx() + n - 1) % n);
+                                    }
+                                }
+                                Key::Enter | Key::Tab => {
+                                    e.prevent_default();
+                                    select_item.call(selected_idx());
+                                }
+                                Key::Escape => {
+                                    e.prevent_default();
+                                    menu_open.set(false);
+                                }
+                                _ => {}
+                            }
+                            return;
                         }
-                        return;
-                    }
-                    // Menu closed: Enter sends; Shift+Enter inserts a newline (default);
-                    // Escape cancels an active reply draft; Up in an empty composer
-                    // edits our newest message.
-                    if e.key() == Key::Enter && !e.modifiers().shift() {
-                        e.prevent_default();
-                        send.call(());
-                    } else if e.key() == Key::Escape {
-                        ui.replying_to.clone().set(None);
-                    } else if e.key() == Key::ArrowUp && draft.peek().is_empty() {
-                        if let Some(edit) = edit_last_message(ui) {
+                        // Menu closed: Enter sends; Shift+Enter inserts a newline (default);
+                        // Escape cancels an active reply draft; Up in an empty composer
+                        // edits our newest message.
+                        if e.key() == Key::Enter && !e.modifiers().shift() {
                             e.prevent_default();
-                            ui.editing.clone().set(Some(edit));
+                            send.call(());
+                        } else if e.key() == Key::Escape {
+                            ui.replying_to.clone().set(None);
+                        } else if e.key() == Key::ArrowUp && draft.peek().is_empty() {
+                            if let Some(edit) = edit_last_message(ui) {
+                                e.prevent_default();
+                                ui.editing.clone().set(Some(edit));
+                            }
                         }
-                    }
-                },
+                    },
+                }
+                button {
+                    class: "composer-send",
+                    title: "Send (Enter). Shift+Enter starts a new line.",
+                    "aria-label": "Send",
+                    onclick: move |_| send.call(()),
+                    Icon { name: IconName::Send, size: 20 }
+                }
             }
-            button { class: "btn-accent", onclick: move |_| send.call(()), "Send" }
         }
     }
 }
@@ -6396,18 +6564,25 @@ fn AddSpaceModal() -> Element {
                 {
                     Ok(()) => {
                         // A fresh join waits for a member to admit us (DEFERRED.md
-                        // #8): list it as pending until `SpaceJoined` arrives.
-                        if !ui.spaces.peek().contains(&space) {
+                        // #8): list it as pending until `SpaceJoined` arrives, and
+                        // show Home, which explains the wait (and a refusal) and
+                        // offers Cancel. Selecting the pending space would show an
+                        // empty space with a composer that cannot send.
+                        if ui.spaces.peek().contains(&space) {
+                            select_space(ui, space);
+                        } else {
                             if !inv.name.is_empty() {
                                 ui.join_names.write().insert(space.clone(), inv.name);
                             }
                             ui.join_status.write().remove(&space);
-                            let mut pending = ui.joining.write();
-                            if !pending.contains(&space) {
-                                pending.push(space.clone());
+                            {
+                                let mut pending = ui.joining.write();
+                                if !pending.contains(&space) {
+                                    pending.push(space.clone());
+                                }
                             }
+                            ui.selected.set(None);
                         }
-                        select_space(ui, space);
                         ui.modal.set(Modal::None);
                     }
                     Err(e) => {
@@ -9375,6 +9550,15 @@ mod tests {
 
     /// `truncate_snippet` is char-based (never splits a multi-byte char) and appends an
     /// ellipsis only when it actually cuts.
+    #[test]
+    fn channel_abbr_takes_two_letters_or_digits() {
+        assert_eq!(channel_abbr("general"), "ge");
+        assert_eq!(channel_abbr("off-topic"), "of");
+        assert_eq!(channel_abbr("-x"), "x");
+        assert_eq!(channel_abbr("élan"), "él");
+        assert_eq!(channel_abbr("--"), "");
+    }
+
     #[test]
     fn truncate_snippet_is_char_based() {
         assert_eq!(truncate_snippet("short", 80), "short");
