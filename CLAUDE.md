@@ -772,9 +772,8 @@ that still binds new work:
   sets it on `Command::SetStatus`/`RunnerHandle::set_status` and beats every active channel at once
   (`broadcast_status`); every later heartbeat repeats it. The app persists the choice in `Settings.{status_state,status_custom}`
   (serde-default), seeds it via `set_status` on start, colours the members-sidebar dot
-  (`helpers::member_dot`: Active=green/Away=amber/Dnd=red, offline-wins) + shows the custom line, and on an
-  online→offline transition appends a SUBTLE, once-per-transition grey "X went offline" feed line
-  (`build_feed`, offline only — no "online" line).
+  (`helpers::member_dot`: Active=green/Away=amber/Dnd=red, offline-wins) + shows the custom line. Presence changes
+  put NOTHING in the chat feed (no "went offline"/"online" lines; Alex, 2026-12-24): the dot is enough.
   See DEFERRED.md #96.
 - **Screen-share start/stop rides the member-state signal on the message plane (#85a).** The runner
   calls `Engine::send_screen_share` on a successful start, and on stop / end-call / leave while
@@ -967,8 +966,8 @@ that still binds new work:
   trains people to stop looking. The same fold decides whether an unsent message reads
   "Waiting for a peer" or "Sending…" (R8). Feed grouping, day dividers and the "new since you
   were last here" divider are pure rules in `crates/app/src/feed.rs`, applied by `build_feed`.
-  A member's account events show as LOCAL, session-only feed lines (R7, `state::NoticeKind`, the
-  same rail as "went offline"): a rotated root ("account key changed"), revoked devices, and an
+  A member's account events show as LOCAL, session-only feed lines (R7, `state::NoticeKind` /
+  `FeedNotice`): a rotated root ("account key changed"), revoked devices, and an
   `AccountForked` as a highlighted warning (`role="alert"`). A newly linked device gets no line.
 - **The app meets WCAG 2.2 AA, and tests hold it there (`crates/app/src/a11y.rs`, `keyboard.rs`).**
   Everything is app-side and display-only (no wire, engine or store change). New UI MUST:
