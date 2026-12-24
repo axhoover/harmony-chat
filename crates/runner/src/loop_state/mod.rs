@@ -942,6 +942,11 @@ impl LoopState {
             },
             Internal::OverlayReady(space) => self.on_overlay_ready(space).await,
             Internal::DepotDone(result) => self.on_depot_done(engine, result).await,
+            Internal::DepotUploaded {
+                space,
+                generation,
+                seq,
+            } => self.on_depot_uploaded(space, generation, seq),
             Internal::DepotMediaDone(result) => self.on_depot_media_done(result),
             Internal::DepotJoinPolled(poll) => self.on_depot_join_polled(engine, *poll).await,
             Internal::DepotJoinScanned(result) => self.on_depot_join_scanned(engine, *result).await,
