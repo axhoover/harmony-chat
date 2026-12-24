@@ -36,6 +36,7 @@
 use openmls::prelude::Ciphersuite;
 
 mod bundle;
+mod direct;
 mod error;
 mod group;
 mod newcomer;
@@ -45,6 +46,7 @@ mod state;
 mod wire;
 
 pub use bundle::{OpenedBundle, BUNDLE_EXPORTER_LABEL, MAX_BUNDLE_BODY};
+pub use direct::{OpenedDirect, MAX_DIRECT_PAYLOAD, MAX_DIRECT_RECIPIENTS};
 pub use error::CryptoError;
 pub use group::{
     frame_meta, AddedLeaf, CommitChange, ContextGuard, FrameMeta, Incoming, PendingMember,

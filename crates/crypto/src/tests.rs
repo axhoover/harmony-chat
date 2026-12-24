@@ -1534,3 +1534,150 @@ fn a_commit_cannot_move_a_leaf_to_another_account() {
     assert_eq!(group_a.epoch(), epoch, "not merged");
     assert!(!group_a.is_member(&c.identity));
 }
+
+// === Direct seal (docs/direct-messages.md) ===
+
+fn opened_payload(group: &SpaceGroup, seal: &[u8]) -> Vec<u8> {
+    group.open_direct(seal).expect("opens").payload
+}
+
+#[test]
+fn direct_seal_opens_for_a_joiner_and_for_a_committer() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (group_a, group_b) = two_member_group(&a, &b);
+
+    // B joined from a Welcome and never committed: its key is its KeyPackage's.
+    let seal = group_a
+        .seal_direct(&a.signer, &[b.device_key()], b"hello b")
+        .expect("a seals");
+    let opened = group_b.open_direct(&seal).expect("b opens");
+    assert_eq!(opened.payload, b"hello b");
+    assert_eq!(opened.sender.identity, a.identity);
+    assert_eq!(opened.sender.device_key, a.device_key());
+
+    // A created the group and committed the add with an UpdatePath.
+    let seal = group_b
+        .seal_direct(&b.signer, &[a.device_key()], b"hello a")
+        .expect("b seals");
+    assert_eq!(opened_payload(&group_a, &seal), b"hello a");
+}
+
+#[test]
+fn direct_seal_survives_other_members_commits_and_a_reload() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (group_a, group_b, group_c) = three_member_group(&a, &b, &c);
+
+    // B's leaf key is unchanged by A's second commit; B is now two epochs on.
+    let seal = group_c
+        .seal_direct(&c.signer, &[a.device_key(), b.device_key()], b"to both")
+        .expect("c seals");
+    assert_eq!(opened_payload(&group_a, &seal), b"to both");
+    assert_eq!(opened_payload(&group_b, &seal), b"to both");
+
+    // A persisted and revived group still holds its leaf's private key.
+    let entries = group_b.state_entries().expect("entries");
+    let revived_b = SpaceGroup::load_state(&space(), entries).expect("revive b");
+    assert_eq!(opened_payload(&revived_b, &seal), b"to both");
+}
+
+#[test]
+fn direct_seal_to_a_replaced_leaf_key_is_not_for_us_and_a_reseal_works() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let old = group_a
+        .seal_direct(&a.signer, &[b.device_key()], b"before")
+        .expect("seal");
+
+    // B commits an update: its leaf gets a fresh key pair.
+    let commit = group_b.self_update(&b.signer).expect("update");
+    group_b.merge_pending().expect("merge");
+    group_a.process_incoming(&commit).expect("a applies");
+
+    assert!(matches!(
+        group_b.open_direct(&old),
+        Err(CryptoError::DirectNotForUs)
+    ));
+    let fresh = group_a
+        .seal_direct(&a.signer, &[b.device_key()], b"after")
+        .expect("reseal");
+    assert_eq!(opened_payload(&group_b, &fresh), b"after");
+}
+
+#[test]
+fn direct_seal_for_someone_else_is_not_for_us() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (group_a, _group_b, group_c) = three_member_group(&a, &b, &c);
+    let seal = group_a
+        .seal_direct(&a.signer, &[b.device_key()], b"only b")
+        .expect("seal");
+    assert!(matches!(
+        group_c.open_direct(&seal),
+        Err(CryptoError::DirectNotForUs)
+    ));
+}
+
+#[test]
+fn direct_seal_rejects_tampering_and_forbidden_senders() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (mut group_a, mut group_b, group_c) = three_member_group(&a, &b, &c);
+
+    // Our own device cannot be a recipient.
+    assert!(group_a
+        .seal_direct(&a.signer, &[a.device_key()], b"me")
+        .is_err());
+    // A recipient must have a leaf here.
+    let stranger = Peer::new(9);
+    assert!(group_a
+        .seal_direct(&a.signer, &[stranger.device_key()], b"x")
+        .is_err());
+
+    // Any flipped byte fails (a wrap, the nonce, the body, the epoch).
+    let seal = group_a
+        .seal_direct(&a.signer, &[b.device_key()], b"intact")
+        .expect("seal");
+    for i in [5, 20, seal.len() - 30, seal.len() - 1] {
+        let mut bad = seal.clone();
+        bad[i] ^= 1;
+        assert!(group_b.open_direct(&bad).is_err(), "byte {i} flipped");
+    }
+
+    // A seal from a device that has since been removed is refused.
+    let from_c = group_c
+        .seal_direct(&c.signer, &[b.device_key()], b"from c")
+        .expect("c seals");
+    let commit = group_a
+        .remove_member(&a.signer, &c.identity)
+        .expect("remove c");
+    group_a.merge_pending().expect("merge");
+    group_b.process_incoming(&commit).expect("b applies");
+    assert!(matches!(
+        group_b.open_direct(&from_c),
+        Err(CryptoError::DirectRejected(_))
+    ));
+}
+
+#[test]
+fn direct_seal_names_no_recipient_and_signs_the_recipient_list() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (group_a, group_b, _group_c) = three_member_group(&a, &b, &c);
+    let seal = group_a
+        .seal_direct(&a.signer, &[b.device_key()], b"payload")
+        .expect("seal");
+    // No device key or leaf index of the recipient appears in the clear.
+    let needle = b.device_key();
+    assert!(!seal.windows(16).any(|w| w == &needle.as_bytes()[..16]));
+    // A different epoch field breaks the binding (it is signed and in the AAD).
+    let mut bad = seal.clone();
+    bad[4 + 7] ^= 1;
+    assert!(group_b.open_direct(&bad).is_err());
+}
