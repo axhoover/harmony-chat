@@ -3590,6 +3590,7 @@ name = "harmony-screen"
 version = "0.2.0"
 dependencies = [
  "objc2-core-foundation",
+ "objc2-core-graphics",
  "objc2-core-media",
  "objc2-core-video",
  "objc2-video-toolbox",
