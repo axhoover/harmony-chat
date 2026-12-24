@@ -1225,6 +1225,30 @@ async fn a_direct_conversation_uses_the_shared_relay_while_nobody_is_online() {
         2,
         "the space's folder and the conversation's"
     );
+    // No writer run appears in both folders, so a lister cannot tie the
+    // conversation's folder to a member of the space (security review of PR 64).
+    let runs_in = |dir: &String| -> std::collections::BTreeSet<String> {
+        relay
+            .file_paths()
+            .into_iter()
+            .filter_map(|p| {
+                let parts: Vec<&str> = p.split('/').collect();
+                (parts.first() == Some(&dir.as_str()) && parts.get(1) == Some(&"w"))
+                    .then(|| parts.get(2).map(|r| (*r).to_owned()))
+                    .flatten()
+            })
+            .collect()
+    };
+    let dirs: Vec<&String> = space_dirs.iter().collect();
+    let (first, second) = (runs_in(dirs[0]), runs_in(dirs[1]));
+    assert!(
+        !first.is_empty() && !second.is_empty(),
+        "both folders have writers"
+    );
+    assert!(
+        first.is_disjoint(&second),
+        "a writer run shared between folders"
+    );
     for path in relay.file_paths() {
         let stored = relay.get(&path).await.expect("get").expect("present");
         assert!(

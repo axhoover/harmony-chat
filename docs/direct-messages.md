@@ -133,11 +133,14 @@ online either, still reach each other when a shared space has a relay folder (do
   whole (`TAG_DIRECT ‖ envelope`, under the route's own seal; an MLS frame starts `0x00 0x01`,
   so the two never collide). Every member's reader hands them to `process_direct_envelope`
   (`Engine::apply_depot_frames`). This carries requests and Welcomes, which exist before the
-  conversation has a folder of its own.
+  conversation has a folder of its own. Envelopes go up under the link's ANONYMOUS writer: its
+  own random run and a random writer tag, never the sender's device tag or its run for the
+  space's own frames, so the folder does not say which member's device uploaded one.
 - **The conversation's own folder.** Once a conversation is active it BORROWS the relay of
   its first route that has one (`Engine::direct_relay`): the runner opens a relay link for the
   conversation's space id on that WebDAV folder, under keys derived from the conversation key
-  K (`DepotKeys::derive(K)`), so it gets its own directory, its own writer runs, acks from the
+  K (`DepotKeys::derive(K)`), so it gets its own directory, its own writer runs (every relay
+  link mints a fresh random run, so no run appears in two folders), acks from the
   conversation's devices only, and its own FILE BUFFER (docs/relay.md §9). Its MLS frames go
   there as in any space with a relay (the upload confirms a send), and every file sent in the
   conversation is buffered there, so files reach an offline peer, or one's own other device for
@@ -166,7 +169,14 @@ persisted by the engine: the app keeps it and sets it at every start.
 
 - A carrier (member of a route space) sees that SOME member sent an envelope of some size at
   some time on that space, and, within one UTC day, which envelopes share a tag. It cannot read
-  a body or a request, and does not learn the conversation id or the two people.
+  a body or a request, and does not learn the conversation id from the envelope.
+- What it can still learn: a gossip NEIGHBOUR sees which endpoint first handed it an envelope,
+  and so can guess the sender (as for any frame); someone who watches the relay folder sees the
+  times and sizes of envelope uploads and of the conversation's own folder, and can link the two
+  by timing. The folder names no device for an envelope (§5) and no run is shared between the
+  space's folder and the conversation's.
+- A device removed from the conversation keeps K, so it can keep computing the tags and the
+  folder's names and watch sizes and timing (DEFERRED.md #123).
 - The recipient of a request learns the sender's account (the request is signed) and which
   space carried it.
 - An outsider of every route space sees nothing: envelopes ride the space's gossip like any
