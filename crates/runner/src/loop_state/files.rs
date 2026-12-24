@@ -131,13 +131,15 @@ impl LoopState {
         };
         let add = Content::Emoji(EmojiChange {
             name,
-            image,
+            image: image.clone(),
             op: ReactionOp::Add,
         });
         let step = engine
             .send_op(&space, add, None, now_ms())
             .map_err(RunnerError::Engine)?;
         self.drain(step).await;
+        // Members who are offline get the image from the relay's file buffer.
+        self.depot_media_upload(&space, &image);
         Ok(())
     }
 
@@ -173,34 +175,44 @@ impl LoopState {
             mime,
         };
         let now = now_ms();
-        let post = Content::Post(Post::file(file_ref).in_channel(channel));
+        let post = Content::Post(Post::file(file_ref.clone()).in_channel(channel));
         match engine.send_op(&space, post, lifetime_ms, now) {
             Ok(step) => {
                 // A sent file announces our liveness too (defers the next beat).
                 self.signals.last_self_msg_ms.insert(space.clone(), now);
                 self.drain(step).await;
+                // Members who are offline get it from the relay's file buffer
+                // (docs/relay.md §9), if the space has one that takes its size.
+                self.depot_media_upload(&space, &file_ref);
                 Ok(())
             }
             Err(e) => Err(RunnerError::Engine(e)),
         }
     }
 
-    /// Click-to-fetch the bytes of the file attached to `message`: resolve a provider
-    /// from the message AUTHOR's shared-space membership (the author serves the
-    /// blob), then ask the engine to emit the fetch. A no-op if the message is
-    /// unknown, already held, or no provider is reachable.
+    /// Click-to-fetch the bytes of the file attached to `message`: from the space
+    /// relay's file buffer if it holds them (`depot_media`, the sender may be
+    /// offline), else resolve a provider from the message AUTHOR's shared-space
+    /// membership (the author serves the blob) and ask the engine to emit the
+    /// fetch. A no-op if the message is unknown, already held, or no provider is
+    /// reachable.
     pub(crate) async fn do_fetch_file<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
         space: SpaceId,
         message: MessageId,
     ) -> Result<(), RunnerError> {
-        let author = engine.message(&space, &message)?.map(|m| m.author);
-        if let Some(author) = author {
-            if let Some(peer) = self.resolve_provider(engine, &author) {
-                let step = engine.fetch_file_if_missing(&space, &message, encode_peer(&peer))?;
-                self.drain(step).await;
-            }
+        let Some(stored) = engine.message(&space, &message)? else {
+            return Ok(());
+        };
+        // Buffered at the relay: take it from there (the sender may be offline).
+        let files = stored.content.file_refs();
+        if !files.is_empty() && files.iter().all(|file| self.depot_media_want(&space, file)) {
+            return Ok(());
+        }
+        if let Some(peer) = self.resolve_provider(engine, &stored.author) {
+            let step = engine.fetch_file_if_missing(&space, &message, encode_peer(&peer))?;
+            self.drain(step).await;
         }
         Ok(())
     }

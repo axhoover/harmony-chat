@@ -1014,3 +1014,151 @@ async fn real_webdav_a_newcomer_joins_while_nobody_is_online() {
     b2.handle.shutdown().await;
     timeout(T, b2.join).await.expect("b2 ended").expect("clean");
 }
+
+/// A file of a few chunks whose bytes are not all alike.
+fn test_file(seed: u8) -> Vec<u8> {
+    (0..harmony_depot::MEDIA_CHUNK_BYTES + 4097)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+/// The relay's buffered-file paths (`<space>/m/…`).
+fn media_files(relay: &MemoryBackend) -> Vec<String> {
+    relay
+        .file_paths()
+        .into_iter()
+        .filter(|p| p.split('/').nth(1) == Some("m"))
+        .collect()
+}
+
+/// A sends a file while B is offline, then goes offline itself. B comes back
+/// with nobody online and still gets the FILE, not just the post: from the
+/// relay's file buffer, checked against the post's hash. Nothing in the buffer
+/// is readable without the space's key.
+#[tokio::test]
+async fn an_offline_member_gets_a_file_from_the_relay() {
+    let relay = Arc::new(MemoryBackend::new());
+    let (ch, a, mut a_events, b, b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
+    drop(b_events);
+    let mut a = Some(a);
+    let mut b = Some(b);
+    let b_off = stop(&mut b).await;
+
+    let bytes = test_file(7);
+    let hash = *blake3::hash(&bytes).as_bytes();
+    a.as_ref()
+        .expect("a")
+        .handle
+        .send_file(
+            ch.clone(),
+            harmony_core_types::ChannelId::GENERAL,
+            harmony_runner::RawFile {
+                bytes: bytes.clone(),
+                name: "photo.png".into(),
+            },
+            None,
+        )
+        .await
+        .expect("send file");
+    wait_for(&mut a_events, "A's post reached the relay", |e| {
+        matches!(e, EngineEvent::MessageSent { .. })
+    })
+    .await;
+    // Two chunks and the manifest.
+    wait_until("the file is in the relay's buffer", || {
+        media_files(&relay).len() == 3
+    })
+    .await;
+    for path in media_files(&relay) {
+        let stored = relay.get(&path).await.expect("get").expect("present");
+        assert!(
+            !stored.windows(64).any(|w| w == &bytes[..64]),
+            "plaintext in {path}"
+        );
+    }
+
+    // A goes offline; B comes back alone and gets the file.
+    let _a_off = stop(&mut a).await;
+    let b2 = restart(b_off, &relay).await;
+    let mut b_events = b2.handle.events().expect("b2 events");
+    wait_for(
+        &mut b_events,
+        "B got the file from the relay",
+        |e| matches!(e, EngineEvent::FileAvailable { hash: h } if h == &hash),
+    )
+    .await;
+    let back = b2
+        .handle
+        .read_blob_range(hash, 0, bytes.len() as u64)
+        .await
+        .expect("read")
+        .expect("held");
+    assert_eq!(back, bytes);
+    b2.handle.shutdown().await;
+    timeout(T, b2.join).await.expect("b2 ended").expect("clean");
+}
+
+/// Someone with the share link (a former member, say) damages a buffered file.
+/// B never keeps the bad bytes: the download fails its check, the damaged file
+/// is deleted from the relay, and the post itself still arrives.
+#[tokio::test]
+async fn a_damaged_buffered_file_is_refused_and_deleted() {
+    let relay = Arc::new(MemoryBackend::new());
+    let (ch, a, mut a_events, b, b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
+    drop(b_events);
+    let mut a = Some(a);
+    let mut b = Some(b);
+    let b_off = stop(&mut b).await;
+
+    let bytes = test_file(9);
+    let hash = *blake3::hash(&bytes).as_bytes();
+    a.as_ref()
+        .expect("a")
+        .handle
+        .send_file(
+            ch.clone(),
+            harmony_core_types::ChannelId::GENERAL,
+            harmony_runner::RawFile {
+                bytes,
+                name: "clip.mp4".into(),
+            },
+            None,
+        )
+        .await
+        .expect("send file");
+    wait_for(&mut a_events, "A's post reached the relay", |e| {
+        matches!(e, EngineEvent::MessageSent { .. })
+    })
+    .await;
+    wait_until("the file is in the relay's buffer", || {
+        media_files(&relay).len() == 3
+    })
+    .await;
+    let _a_off = stop(&mut a).await;
+    // Flip a byte in the second chunk.
+    let chunk = media_files(&relay)
+        .into_iter()
+        .find(|p| p.ends_with("-00000001.hd"))
+        .expect("second chunk");
+    let mut damaged = relay.get(&chunk).await.expect("get").expect("present");
+    if let Some(byte) = damaged.get_mut(100) {
+        *byte ^= 0xff;
+    }
+    relay.plant(&chunk, &damaged);
+
+    let b2 = restart(b_off, &relay).await;
+    let mut b_events = b2.handle.events().expect("b2 events");
+    wait_for(
+        &mut b_events,
+        "B got the post",
+        |e| matches!(e, EngineEvent::MessageReceived(m) if !m.content.file_refs().is_empty()),
+    )
+    .await;
+    wait_until("the damaged file is deleted", || {
+        media_files(&relay).is_empty()
+    })
+    .await;
+    assert!(!b2.handle.has_file(hash).await.expect("has_file"));
+    b2.handle.shutdown().await;
+    timeout(T, b2.join).await.expect("b2 ended").expect("clean");
+}

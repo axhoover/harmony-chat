@@ -19,6 +19,7 @@ pub mod backend;
 pub mod client;
 pub mod join;
 pub mod layout;
+pub mod media;
 pub mod prune;
 pub mod reader;
 pub mod webdav;
@@ -30,6 +31,10 @@ pub use join::{
     JoinWelcome, ScannedRequest,
 };
 pub use layout::{AckFile, DepotKeys, FrameFile, RunId, Tag, NOTE_FILE};
+pub use media::{
+    make_room, media_chunk_count, media_chunk_len, media_stored_bytes, plan_media, MediaEntry,
+    MediaListing, MediaManifest, MediaPlan, MediaPolicy, MEDIA_CHUNK_BYTES,
+};
 pub use prune::{plan_prune, AckEntry, CommitFiles, PrunePlan, PrunePolicy};
 pub use reader::{FrameKey, Listing, Reader};
 pub use webdav::WebDavBackend;

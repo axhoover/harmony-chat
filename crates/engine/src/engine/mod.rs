@@ -172,7 +172,10 @@ pub const MAX_LOGICAL: u64 = 1 << 48;
 /// (`harmony_depot::join`), the topic key sealed for a newcomer under the Welcome
 /// epoch's exporter (`crypto/src/newcomer.rs`), and invite links (version 3) that
 /// may carry the relay link and always carry a check on the topic key.
-pub const PROTOCOL_VERSION: u32 = 24;
+/// 25: files through the relay (`docs/relay.md` §9): `DepotConfig::{media_mb,
+/// media_file_mb}` in the space context, the sealed file buffer
+/// (`harmony_depot::media`) and the held-files list in every ack file.
+pub const PROTOCOL_VERSION: u32 = 25;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -1082,6 +1085,14 @@ impl<S: EngineStore> Engine<S> {
     /// surfaces as an empty list.
     pub fn profiles(&self) -> Vec<ProfileRecord> {
         self.store.list_profiles().unwrap_or_default()
+    }
+
+    /// The hash of every file (attachment or custom-emoji image) a live message
+    /// of `space` references, from the store's reference index. The relay's
+    /// file buffer (`docs/relay.md` §9) uses it to know which buffered files
+    /// this device wants.
+    pub fn space_blob_hashes(&self, space: &SpaceId) -> Vec<[u8; 32]> {
+        self.store.blob_hashes(space).unwrap_or_default()
     }
 
     /// Every blob hash we must KEEP locally: the file referenced by any live message
