@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "xtask"]
+exclude = ["patches/netdev"]
 
 [workspace.package]
 version = "0.2.0"
@@ -89,3 +90,8 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.sonora-simd]
 opt-level = 3
+
+# iPhone experiment: libc >= 0.2.190 defines `in6_ifreq` only on macOS, which breaks
+# netdev (iroh -> netwatch -> netdev) on iOS. A one-function local patch until upstream fixes it.
+[patch.crates-io]
+netdev = { path = "patches/netdev" }
