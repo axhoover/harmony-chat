@@ -343,7 +343,7 @@ fn commit_is_retained_for_a_quiet_roster_member() {
     let mut post_fix = relay();
     observe_stream(&mut post_fix);
     let mut rosters = HashMap::new();
-    rosters.insert(ch.clone(), vec![a.clone(), b.clone(), c.clone()]);
+    rosters.insert(ch.clone(), vec![a, b, c]);
     post_fix.prune(1_000, &rosters);
     let post = serve_all(&post_fix, &ch);
     assert!(
@@ -374,7 +374,7 @@ fn app_frames_are_retained_for_a_quiet_roster_member() {
     let a = DeviceId([1; 16]); // the founder, the only talker so far
     let b = DeviceId([2; 16]); // just added, has not originated yet
     let mut rosters = HashMap::new();
-    rosters.insert(ch.clone(), vec![a.clone(), b.clone()]);
+    rosters.insert(ch.clone(), vec![a, b]);
 
     let mut r = relay();
     r.observe(&ch, &a, 0, FrameKind::Commit, b"add b".to_vec()); // seq 1
@@ -510,7 +510,7 @@ fn two_member_group() -> (SpaceGroup, SpaceGroup, DeviceSigner, IdentityId) {
 
 #[test]
 fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
-    let (mut group_a, mut group_b, a_signer, a_id) = two_member_group();
+    let (mut group_a, mut group_b, a_signer, _a_id) = two_member_group();
     let ch = space();
     let base = group_a.epoch();
     assert_eq!(base, group_b.epoch(), "members start in lock-step");
@@ -530,7 +530,13 @@ fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
     // per-space sequence over BOTH app frames and the commit.
     let mut server = relay();
     let s0 = server.observe(&ch, &DeviceId([1; 16]), 0, FrameKind::App, app0.clone());
-    let s1 = server.observe(&ch, &DeviceId([1; 16]), 0, FrameKind::Commit, commit.clone());
+    let s1 = server.observe(
+        &ch,
+        &DeviceId([1; 16]),
+        0,
+        FrameKind::Commit,
+        commit.clone(),
+    );
     let s2 = server.observe(&ch, &DeviceId([1; 16]), 0, FrameKind::App, app1.clone());
     assert_eq!((s0, s1, s2), (1, 2, 3));
 
@@ -1254,7 +1260,7 @@ fn direct_envelopes_ignore_acks_and_live_for_their_own_ttl() {
     relay.observe(&ch, &a, 0, FrameKind::App, vec![1]);
     // The only roster member acked past everything: its own frame goes, the
     // envelope (which nobody acks) stays.
-    let rosters = HashMap::from([(ch.clone(), vec![a.clone()])]);
+    let rosters = HashMap::from([(ch.clone(), vec![a])]);
     assert_eq!(relay.prune(1_000, &rosters), 1);
     assert_eq!(batch_seqs(&serve_all(&relay, &ch)), vec![1]);
     // Past the space TTL it is still there; past the direct TTL it is gone.

@@ -405,10 +405,11 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 
 36. **DONE** — protect-callback blob GC (keep-set = engine-referenced hashes; reclaims expired /
     left-channel / orphan bytes within ~one GC cycle). (See ARCHITECTURE.md.)
-37. **Provider resolution + spoke↔spoke fetch.** A receiver fetches from `resolve_provider(author)`
-    — the first learned peer on a shared channel. Works when the author is reachable; does NOT cover
-    fetching a file whose author is offline from a third peer (fetched blobs aren't re-served). Same
-    identity↔endpoint gap as items 14/17.
+37. **DONE (files) — provider rotation (docs/sync-model.md, rule R1).** The download reconciler
+    (`runner/src/loop_state/file_wants.rs`) tries the relay file buffer, then each learned peer of
+    every space that references the file or that its authors are in, in turn, with backoff, so a
+    file whose author is offline comes from any member who holds it (fetched blobs ARE re-served:
+    iroh-blobs serves every blob in the store). Avatars still use `resolve_provider(author)` once.
 38. **DONE** — inline image/video render via the `harmony-file` custom asset protocol (app side,
     `crates/app/src/file_asset.rs`): the `<img>`/`<video>` `src` is
     `/harmony-file/<b64-mime>/<size>/<hex>` and the handler streams the blob bytes by hash from the

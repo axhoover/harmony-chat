@@ -161,8 +161,13 @@ impl<S: EngineStore> Engine<S> {
             active.group.encrypt_app(&self.signer, &plaintext)?
         };
         // Buffer so we can serve this frame to catch-up peers.
-        self.relay
-            .observe(space, &self.device_id(), now_ms, FrameKind::App, mls.clone());
+        self.relay.observe(
+            space,
+            &self.device_id(),
+            now_ms,
+            FrameKind::App,
+            mls.clone(),
+        );
         // `encrypt_app` advanced our MLS sender ratchet. Persist it NOW: only
         // commits persisted before, so a restart would rewind the ratchet and the
         // next send would reuse an already-consumed generation (SecretReuseError on

@@ -276,6 +276,8 @@ impl<S: EngineStore> Engine<S> {
     /// wall-clock stamp), so a late older-stamped signal never overrides a newer
     /// state — and emits [`EngineEvent::PresenceChanged`] when the resulting online
     /// state flips or the member is newly seen. Pure in-memory; never logs.
+    // The beat's source (space, account, device) plus its fields and the step.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_presence(
         &mut self,
         space: &SpaceId,
@@ -403,6 +405,8 @@ impl<S: EngineStore> Engine<S> {
     /// FLIP-ONLY [`EngineEvent::StatusChanged`] when the recorded value actually
     /// changes (or the member is newly seen). Mirrors [`Self::apply_presence`]'s flip
     /// guard. Pure in-memory; never logs/stores/relays.
+    // The beat's source (space, account, device) plus its fields and the step.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_status(
         &mut self,
         space: &SpaceId,

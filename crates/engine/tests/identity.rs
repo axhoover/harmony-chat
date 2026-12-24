@@ -446,10 +446,9 @@ fn texts(step: &EngineStep) -> Vec<String> {
     step.events
         .iter()
         .filter_map(|e| match e {
-            EngineEvent::MessageReceived(m) => m
-                .content
-                .text_and_mentions()
-                .map(|(t, _)| t.to_string()),
+            EngineEvent::MessageReceived(m) => {
+                m.content.text_and_mentions().map(|(t, _)| t.to_string())
+            }
             _ => None,
         })
         .collect()
@@ -492,7 +491,10 @@ fn a_sibling_does_not_acknowledge_frames_for_an_offline_device() {
         got.contains(&"while you were out".to_string()),
         "the phone must still get Bob's message; got {got:?}"
     );
-    assert!(got.contains(&"seen it".to_string()), "and its sibling's reply");
+    assert!(
+        got.contains(&"seen it".to_string()),
+        "and its sibling's reply"
+    );
 }
 
 /// Sync model F4 (docs/sync-model.md): member state is kept per DEVICE and shown
