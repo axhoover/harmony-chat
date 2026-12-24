@@ -1188,11 +1188,17 @@ impl LoopState {
                 // a newcomer whose arrival beat we missed still learns we are here.
                 EngineEvent::MembershipChanged { space } => {
                     self.signals.owed_beat_ms.insert(space.clone(), now_ms());
+                    // Which shared space's relay a conversation borrows may change.
+                    self.depot.dirty.extend(self.direct.spaces.iter().cloned());
+                }
+                EngineEvent::DirectChanged(summary) => {
+                    self.depot.dirty.insert(summary.conversation.clone());
                 }
                 // A context change may add, change or remove the space's relay.
                 // It may also carry a new icon to fetch.
                 EngineEvent::SpaceContextChanged { space, .. } => {
                     self.depot.dirty.insert(space.clone());
+                    self.depot.dirty.extend(self.direct.spaces.iter().cloned());
                     self.space_icon_changed();
                 }
                 EngineEvent::SpaceLeft(space) => {
@@ -1284,6 +1290,12 @@ impl LoopState {
                     }
                 }
                 Some((&harmony_engine::TAG_RELAY, _)) if relay_only => return,
+                // A direct conversation's envelope (docs/direct-messages.md) is
+                // kept in the folder too, whole, so the other person gets it
+                // with nobody else online. Its send outcome stays with gossip.
+                Some((&harmony_engine::TAG_DIRECT, _)) => {
+                    self.depot_enqueue(&space, &out.frame, None);
+                }
                 _ => {}
             }
         }

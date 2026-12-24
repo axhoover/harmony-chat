@@ -456,7 +456,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 16: direct conversations (`SpaceContext.direct`, `MembershipSlot::Direct` records); 15: the relay file buffer limits `DepotConfig::{media_mb, media_file_mb}` in the stored group context; 14: relay joins (`JoinTicket.{relay, topic_check}`, relay-routed mailbox Welcomes and pending-add routes); 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
+  any change to `Message`/`Content` (stored as postcard). (= 15 still: direct conversations added only new rows, and `decode_space_context` reads a stored context that predates `SpaceContext.direct` as `None`; 15: the relay file buffer limits `DepotConfig::{media_mb, media_file_mb}` in the stored group context; 14: relay joins (`JoinTicket.{relay, topic_check}`, relay-routed mailbox Welcomes and pending-add routes); 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
   `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
@@ -696,6 +696,10 @@ that still binds new work:
   their own account. No shared space left: frames wait in the record's outbox
   (`DirectWaiting`) and go when there is one again (Alex chose this "pause", 2026-12-24).
   `RunnerHandle::spaces` leaves conversations out; they get no beats or catch-up of their own.
+  With a relay on a route, envelopes are also uploaded to that folder, and an active conversation
+  BORROWS that relay under keys derived from K (`Engine::direct_relay`; its own directory, acks and
+  file buffer), so messages and files reach someone who is never online with anyone. An envelope
+  whose route epoch we no longer hold a carrier key for is read if it is ours, never carried on.
   Never give a conversation a topic of its own or put K, a request or a body anywhere a route
   member can read it.
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is

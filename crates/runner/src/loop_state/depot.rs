@@ -338,7 +338,13 @@ impl LoopState {
     /// Bring `space`'s depot link in line with its context: start, replace or drop
     /// it. Frames still queued for a replaced link carry over to the new one.
     pub(crate) fn sync_depot<S: RunnerStore>(&mut self, engine: &Engine<S>, space: &SpaceId) {
-        let wanted = engine.space_context(space).and_then(|c| c.depot);
+        // A direct conversation borrows the relay of a space the two people
+        // share, under its own key (docs/direct-messages.md §5).
+        let wanted = if engine.is_direct(space) {
+            engine.direct_relay(space)
+        } else {
+            engine.space_context(space).and_then(|c| c.depot)
+        };
         let current = self.depot.links.get(space).map(|l| l.config.clone());
         if wanted == current {
             return;

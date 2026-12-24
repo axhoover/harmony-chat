@@ -104,8 +104,34 @@ impl LoopState {
             if parked.is_empty() {
                 return;
             }
+            // A conversation with a relay folder (borrowed from a shared space)
+            // keeps its own frames there too, so the other side gets them with
+            // nobody online; the upload then reports the send.
+            let mut relayed = BTreeSet::new();
+            for effect in &parked {
+                if let Effect::Broadcast(out) = effect {
+                    if let Some((&harmony_engine::TAG_LIVE, mls)) = out.frame.split_first() {
+                        if self.depot_enqueue(&out.space, mls, out.origin.clone()) {
+                            relayed.insert(out.space.clone());
+                        }
+                    }
+                }
+            }
             match engine.route_direct(parked, now_ms()) {
-                Ok(step) => self.drain(step).await,
+                Ok(mut step) => {
+                    for effect in &mut step.effects {
+                        if let Effect::Broadcast(out) = effect {
+                            if out
+                                .conversation
+                                .as_ref()
+                                .is_some_and(|c| relayed.contains(c))
+                            {
+                                out.origin = None;
+                            }
+                        }
+                    }
+                    self.drain(step).await
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "could not route a direct conversation's frames")
                 }

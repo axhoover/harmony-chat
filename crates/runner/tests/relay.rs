@@ -1162,3 +1162,110 @@ async fn a_damaged_buffered_file_is_refused_and_deleted() {
     b2.handle.shutdown().await;
     timeout(T, b2.join).await.expect("b2 ended").expect("clean");
 }
+
+/// Direct messages through a shared space's relay (docs/direct-messages.md):
+/// A and B talk in a conversation, then are never online together. B still
+/// gets A's message AND file, from the relay alone; the conversation's files
+/// sit under its own key, so other members holding the link cannot read them.
+#[tokio::test]
+async fn a_direct_conversation_uses_the_shared_relay_while_nobody_is_online() {
+    use harmony_runner::DirectStatus;
+    let relay = Arc::new(MemoryBackend::new());
+    let (_ch, a, mut a_events, b, mut b_events) =
+        space_with_relay(&relay, DepotMode::DepotOnly).await;
+    let dm = a.handle.start_direct(b.id.clone()).await.expect("start");
+    wait_for(&mut b_events, "B got the request", |e| {
+        matches!(e, EngineEvent::DirectChanged(s)
+            if s.conversation == dm && matches!(s.status, DirectStatus::RequestReceived { .. }))
+    })
+    .await;
+    b.handle.accept_direct(dm.clone()).await.expect("accept");
+    wait_for(&mut a_events, "A's conversation is active", |e| {
+        matches!(e, EngineEvent::DirectChanged(s)
+            if s.conversation == dm && s.status == DirectStatus::Active)
+    })
+    .await;
+    drop(b_events);
+    let mut a = Some(a);
+    let mut b = Some(b);
+    let b_off = stop(&mut b).await;
+
+    let handle = &a.as_ref().expect("a").handle;
+    handle
+        .send_op(dm.clone(), post("for your eyes only"), None)
+        .await
+        .expect("send");
+    let bytes = test_file(9);
+    let hash = *blake3::hash(&bytes).as_bytes();
+    handle
+        .send_file(
+            dm.clone(),
+            harmony_core_types::ChannelId::GENERAL,
+            harmony_runner::RawFile {
+                bytes: bytes.clone(),
+                name: "photo.png".into(),
+            },
+            None,
+        )
+        .await
+        .expect("send file");
+    // The conversation's own folder (not the space's) gets the file.
+    wait_until("the file is in the relay", || {
+        media_files(&relay).len() == 3
+    })
+    .await;
+    let space_dirs: std::collections::BTreeSet<String> = relay
+        .file_paths()
+        .into_iter()
+        .filter_map(|p| p.split('/').next().map(str::to_owned))
+        .filter(|d| d != NOTE_FILE)
+        .collect();
+    assert_eq!(
+        space_dirs.len(),
+        2,
+        "the space's folder and the conversation's"
+    );
+    for path in relay.file_paths() {
+        let stored = relay.get(&path).await.expect("get").expect("present");
+        assert!(
+            !stored
+                .windows(b"for your eyes only".len())
+                .any(|w| w == b"for your eyes only"),
+            "plaintext in {path}"
+        );
+        assert!(
+            !stored.windows(64).any(|w| w == &bytes[..64]),
+            "plaintext in {path}"
+        );
+    }
+    // Let the post's upload land before A leaves.
+    wait_for(
+        &mut a_events,
+        "A's file post reached the relay",
+        |e| matches!(e, EngineEvent::MessageSent { space, .. } if space == &dm),
+    )
+    .await;
+
+    let _a_off = stop(&mut a).await;
+    let b2 = restart(b_off, &relay).await;
+    let mut b_events = b2.handle.events().expect("b2 events");
+    wait_for(&mut b_events, "B got the message from the relay", |e| {
+        is_text(e, "for your eyes only")
+    })
+    .await;
+    wait_for(
+        &mut b_events,
+        "B got the file from the relay",
+        |e| matches!(e, EngineEvent::FileAvailable { hash: h } if h == &hash),
+    )
+    .await;
+    let back = b2
+        .handle
+        .read_blob_range(hash, 0, bytes.len() as u64)
+        .await
+        .expect("read")
+        .expect("held");
+    assert_eq!(back, bytes);
+    b2.handle.shutdown().await;
+    timeout(T, b2.join).await.expect("b2 ended").expect("clean");
+}

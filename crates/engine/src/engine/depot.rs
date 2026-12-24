@@ -46,7 +46,8 @@ pub fn depot_frame_is_commit(mls: &[u8]) -> bool {
 /// One frame read from a depot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DepotFrame {
-    /// The opaque MLS frame (no relay tag).
+    /// The opaque MLS frame (no relay tag), or a direct envelope with its
+    /// `TAG_DIRECT` in front.
     pub mls: Vec<u8>,
     /// When the depot stored the file it came in (the server's clock, ms).
     pub stored_ms: u64,
@@ -103,6 +104,14 @@ impl<S: EngineStore> Engine<S> {
         };
         let mut pending = Vec::new();
         for (index, frame) in frames.iter().enumerate() {
+            // A direct conversation's envelope (docs/direct-messages.md) rides the
+            // folder whole, tag included (an MLS frame starts 0x00 0x01, so the
+            // two never collide). It needs no epoch order: process it now.
+            if let Some((&harmony_relay::TAG_DIRECT, envelope)) = frame.mls.split_first() {
+                self.process_direct_envelope(space, envelope, now_ms, &mut out.step)?;
+                out.settled[index] = true;
+                continue;
+            }
             match frame_meta(&frame.mls) {
                 Ok(meta) if meta.group_id == group_id => pending.push(Pending {
                     index,

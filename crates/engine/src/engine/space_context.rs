@@ -36,6 +36,14 @@ pub fn encode_space_context(context: &SpaceContext) -> Result<Vec<u8>, EngineErr
 pub fn decode_space_context(bytes: &[u8]) -> Result<SpaceContext, EngineError> {
     match bytes.split_first() {
         Some((&CONTEXT_VERSION, body)) => postcard::from_bytes(body)
+            .or_else(|e| {
+                // A context written before `direct` existed (v0.3.0, protocol 25)
+                // ends where that field would start; its absence means `None`
+                // (postcard's 0x00). So existing spaces keep their stored state.
+                let mut padded = body.to_vec();
+                padded.push(0);
+                postcard::from_bytes(&padded).map_err(|_| e)
+            })
             .map_err(|e| EngineError::Serialization(format!("space context: {e}"))),
         Some((v, _)) => Err(EngineError::Serialization(format!(
             "space context version {v} is not {CONTEXT_VERSION}"

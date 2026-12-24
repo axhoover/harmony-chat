@@ -405,6 +405,21 @@ impl<S: EngineStore> Engine<S> {
             .map(|(id, _)| id.clone())
     }
 
+    /// The relay folder a conversation keeps its frames and files in: the folder
+    /// of the first route space that has one (routes with a relay sort first).
+    /// The host opens it under the conversation's own key, so route members who
+    /// hold the link see only sealed files they cannot open. `None` while the
+    /// conversation is not set up yet or no shared space has a relay.
+    pub fn direct_relay(&self, conversation: &SpaceId) -> Option<harmony_core_types::DepotConfig> {
+        let record = self.direct.get(conversation)?;
+        if !matches!(record.state, DirectState::Active) {
+            return None;
+        }
+        self.direct_routes(&record.peer, false)
+            .iter()
+            .find_map(|route| self.space_context(route).and_then(|c| c.depot))
+    }
+
     /// Replace the host's [`DirectPolicy`].
     pub fn set_direct_policy(&mut self, policy: DirectPolicy) {
         self.direct_policy = policy;
@@ -990,21 +1005,30 @@ impl<S: EngineStore> Engine<S> {
             Some(SpaceEntry::Active(a)) => a.group.carrier_key_at(envelope.epoch)?,
             _ => return Ok(()),
         };
-        // An epoch we hold no key for (too old, or ahead of us) cannot be checked.
-        let Some(key) = key else {
-            return Ok(());
+        // The proof decides only whether we CARRY the envelope. One from an epoch
+        // we hold no key for (an old one from catch-up or the relay folder, or
+        // one ahead of us) cannot be checked, so it is not buffered again; we can
+        // still be its recipient, since what is inside authenticates itself (the
+        // body under the conversation key, a request by its signature).
+        let checked = match key {
+            Some(key) => {
+                let lane_bytes = ser(&envelope.lane)?;
+                let expected = proof_for(&key, route, envelope.epoch, &lane_bytes);
+                if blake3::Hash::from(expected) != blake3::Hash::from(envelope.proof) {
+                    step.events.push(EngineEvent::Dropped {
+                        space: route.clone(),
+                        reason: "direct envelope without a member's proof".into(),
+                    });
+                    return Ok(());
+                }
+                true
+            }
+            None => false,
         };
-        let lane_bytes = ser(&envelope.lane)?;
-        let expected = proof_for(&key, route, envelope.epoch, &lane_bytes);
-        if blake3::Hash::from(expected) != blake3::Hash::from(envelope.proof) {
-            step.events.push(EngineEvent::Dropped {
-                space: route.clone(),
-                reason: "direct envelope without a member's proof".into(),
-            });
-            return Ok(());
-        }
         self.direct_rt.remember(hash);
-        self.relay.observe_direct(route, now_ms, body.to_vec());
+        if checked {
+            self.relay.observe_direct(route, now_ms, body.to_vec());
+        }
         match envelope.lane {
             Lane::Request(seal) => {
                 let opened = match self.spaces.get(route) {

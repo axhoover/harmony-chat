@@ -621,3 +621,111 @@ fn a_conversation_admits_only_its_two_accounts_and_never_changes() {
     .validate()
     .is_err());
 }
+
+/// A context stored before `SpaceContext::direct` existed (v0.3.0) still
+/// decodes, as a space that is not a conversation, so existing data survives
+/// the update without a schema bump.
+#[test]
+fn a_context_from_before_direct_messages_still_decodes() {
+    use harmony_core_types::SpaceContext;
+    use harmony_engine::{decode_space_context, encode_space_context};
+    let mut context = SpaceContext::new("club".into());
+    context.approved.push(IdentityId([5; 32]));
+    let mut old = encode_space_context(&context).expect("encode");
+    // The new field is last: an absent `direct` is one 0x00 byte at the end.
+    assert_eq!(old.pop(), Some(0));
+    assert_eq!(decode_space_context(&old).expect("old decodes"), context);
+    // A conversation's context keeps its parties.
+    let dm = SpaceContext {
+        direct: Some(harmony_core_types::DirectParties::new(
+            &IdentityId([1; 32]),
+            &IdentityId([2; 32]),
+        )),
+        ..SpaceContext::default()
+    };
+    let bytes = encode_space_context(&dm).expect("encode");
+    assert_eq!(decode_space_context(&bytes).expect("decodes"), dm);
+}
+
+/// Every broadcast frame of `step` (after routing), by space.
+fn frames(n: &mut Node, step: EngineStep, now: u64) -> Vec<(SpaceId, Vec<u8>)> {
+    routed(n, step, now)
+        .effects
+        .into_iter()
+        .filter_map(|e| match e {
+            Effect::Broadcast(o) => Some((o.space, o.frame)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Bob is offline when Alice writes, and the shared space moves on two epochs
+/// before he is back. He reads the message from the space's relay folder,
+/// although its envelope's epoch is older than any carrier key he still has
+/// (it is not carried on, but its contents authenticate themselves).
+#[test]
+fn a_message_waits_in_the_relay_folder_across_epochs() {
+    use harmony_engine::{DepotFrame, TAG_DIRECT};
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let now = 1_000_000;
+    let club = shared_space(&mut [&mut a, &mut b], "club", now);
+    let t = now + 10_000;
+    let start = a.engine.start_direct(&DM, KEY, &b.id, t).unwrap();
+    pump(&mut [&mut a, &mut b], 0, start, t);
+    let accept = b.engine.accept_direct(&DM, t + 1).unwrap();
+    pump(&mut [&mut a, &mut b], 1, accept, t + 1);
+    tick_all(&mut [&mut a, &mut b], t + 5_000);
+    assert_eq!(status(&a, &DM), Some(DirectStatus::Active));
+
+    let t = t + 10_000;
+    let sent = a
+        .engine
+        .send_op(&DM, post("while you were away"), None, t)
+        .unwrap();
+    let envelopes: Vec<Vec<u8>> = frames(&mut a, sent, t)
+        .into_iter()
+        .filter(|(space, frame)| space == &club && frame.first() == Some(&TAG_DIRECT))
+        .map(|(_, frame)| frame)
+        .collect();
+    assert_eq!(envelopes.len(), 1, "one route, one envelope");
+
+    // Two commits in the shared space while Bob is away.
+    let mut commits = Vec::new();
+    for i in 0..2u64 {
+        let at = t + 1_000 + i * 10_000;
+        let update = a.engine.self_update(&club, at).unwrap();
+        commits.extend(frames(&mut a, update, at));
+        let settled = a.engine.tick(at + 5_000).unwrap();
+        commits.extend(frames(&mut a, settled, at + 5_000));
+    }
+    let back = t + 60_000;
+    for (space, frame) in &commits {
+        if space == &club {
+            let step = b
+                .engine
+                .handle_inbound(space, &IdentityId([0; 32]), frame, back)
+                .unwrap();
+            frames(&mut b, step, back);
+            let settled = b.engine.tick(back + 10).unwrap();
+            frames(&mut b, settled, back + 10);
+        }
+    }
+    assert_eq!(b.engine.epoch(&club), a.engine.epoch(&club));
+    assert!(texts(&b, &DM).is_empty());
+
+    let read = b
+        .engine
+        .apply_depot_frames(
+            &club,
+            &[DepotFrame {
+                mls: envelopes[0].clone(),
+                stored_ms: t,
+            }],
+            back,
+            back,
+        )
+        .unwrap();
+    assert_eq!(read.settled, vec![true]);
+    assert_eq!(texts(&b, &DM), vec!["while you were away"]);
+}
