@@ -6,6 +6,13 @@
 //! GDI on Windows). Both calls block, so they run on a plain thread that streams results
 //! back: the modal opens at once with names and fills thumbnails in as they arrive.
 //!
+//! On macOS the picker first asks whether THIS build may record the screen
+//! (`harmony_screen::capture_access`). macOS ties the permission to the app's code
+//! signature, and an ad-hoc sealed release is a new signature after every update, so the
+//! switch in System Settings can read "on" while this build is refused. Instead of a dead
+//! end the picker then says so and offers to ask macOS again
+//! (`harmony_screen::request_capture_access`, which clears the stale entry first).
+//!
 //! The share is started with `spawn_forever`, NOT a task of this modal's scope: closing the
 //! modal unmounts it, and a scope-bound task would be cancelled mid-start (the footgun that
 //! sank the first picker attempt).
@@ -15,7 +22,9 @@ use std::collections::HashMap;
 use base64::Engine as _;
 use dioxus::prelude::*;
 use harmony_core_types::SpaceId;
-use harmony_screen::{PixelFormat, RawFrame, ShareSource, ShareSourceId};
+use harmony_screen::{
+    AccessRequest, CaptureAccess, PixelFormat, RawFrame, ShareSource, ShareSourceId,
+};
 
 use crate::helpers::start_screen_share;
 use crate::icons::{Icon, IconName};
@@ -23,6 +32,8 @@ use crate::state::Ui;
 
 /// What the picker's loader thread reports.
 enum Loaded {
+    /// macOS has not granted screen recording to this build; nothing was listed.
+    NoAccess,
     /// The source list (or why it could not be read).
     Sources(Result<Vec<ShareSource>, String>),
     /// One source's thumbnail, as a `data:` URL.
@@ -47,14 +58,63 @@ pub(crate) fn frame_to_data_url(frame: &RawFrame) -> Option<String> {
     ))
 }
 
+/// System Settings' Screen Recording pane (macOS 13 and later; older systems open the
+/// Privacy pane).
+const SCREEN_RECORDING_SETTINGS: &str =
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture";
+
+/// This app's bundle identifier, when it runs from its macOS bundle
+/// (`Harmony.app/Contents/MacOS/<binary>`). Only then is resetting the permission entry for
+/// that identifier resetting OUR entry; a `cargo run` build is covered by its terminal's
+/// permission, which this must never touch.
+fn own_bundle_identifier() -> Option<&'static str> {
+    let exe = std::env::current_exe().ok()?;
+    let macos = exe.parent()?;
+    let contents = macos.parent()?;
+    let bundle = contents.parent()?;
+    let in_bundle = macos.file_name()? == "MacOS"
+        && contents.file_name()? == "Contents"
+        && bundle.extension()? == "app";
+    in_bundle.then_some(harmony_updater::install::BUNDLE_IDENTIFIER)
+}
+
+/// Set once this process has cleared the stale permission entry.
+static ACCESS_RESET_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Ask macOS for screen recording again, off the UI thread. The stale entry is cleared
+/// first only on the FIRST ask of this run, so a later press (in this picker or a reopened
+/// one) cannot wipe a grant the person has just switched on: a grant takes effect only
+/// after a relaunch, so this process still reads it as missing.
+async fn ask_for_access() -> AccessRequest {
+    let first = !ACCESS_RESET_DONE.swap(true, std::sync::atomic::Ordering::SeqCst);
+    let bundle = if first && cfg!(target_os = "macos") {
+        own_bundle_identifier()
+    } else {
+        None
+    };
+    tokio::task::spawn_blocking(move || harmony_screen::request_capture_access(bundle))
+        .await
+        .unwrap_or(AccessRequest {
+            reset: false,
+            granted: false,
+        })
+}
+
+/// Open System Settings at the Screen Recording list.
+fn open_screen_recording_settings() {
+    if let Err(e) = open::that(SCREEN_RECORDING_SETTINGS) {
+        tracing::warn!("could not open System Settings: {e}");
+    }
+}
+
 /// The picker's error text for a failed listing. On macOS the usual cause is a missing
 /// screen-recording permission, so say how to grant it.
 fn list_error_text(error: &str) -> String {
     if cfg!(target_os = "macos") {
         format!(
             "Couldn't list your screens and windows ({error}). Harmony needs screen-recording \
-             permission: allow it in System Settings → Privacy & Security → Screen Recording, \
-             then reopen this picker."
+             permission: allow it in System Settings → Privacy & Security → Screen & System \
+             Audio Recording, then quit and reopen Harmony."
         )
     } else {
         format!("Couldn't list your screens and windows ({error}).")
@@ -78,6 +138,10 @@ pub(crate) fn SharePicker() -> Element {
     let mut sources = use_signal(|| None::<Result<Vec<ShareSource>, String>>);
     let mut thumbs = use_signal(HashMap::<ShareSourceId, String>::new);
     let mut selected = use_signal(|| None::<ShareSourceId>);
+    // macOS only: this build may not record the screen, and what asking again did.
+    let mut no_access = use_signal(|| false);
+    let mut asked = use_signal(|| None::<AccessRequest>);
+    let mut asking = use_signal(|| false);
 
     // Load on open: names first, then thumbnails one by one, off the UI thread. If the
     // picker closes first, this task is dropped, the receiver with it, and the thread's
@@ -87,6 +151,10 @@ pub(crate) fn SharePicker() -> Element {
         let spawned = std::thread::Builder::new()
             .name("harmony-share-picker".into())
             .spawn(move || {
+                if harmony_screen::capture_access() == CaptureAccess::Missing {
+                    let _ = tx.send(Loaded::NoAccess);
+                    return;
+                }
                 let listed = harmony_screen::list_sources().map_err(|e| e.to_string());
                 let ids: Vec<ShareSourceId> = listed
                     .as_ref()
@@ -113,6 +181,7 @@ pub(crate) fn SharePicker() -> Element {
         }
         while let Some(loaded) = rx.recv().await {
             match loaded {
+                Loaded::NoAccess => no_access.set(true),
                 Loaded::Sources(list) => {
                     // Preselect the first entry (the main screen) so Share works at once.
                     if let Ok(first) = list.as_ref().map(|l| l.first().map(|s| s.id)) {
@@ -135,6 +204,54 @@ pub(crate) fn SharePicker() -> Element {
     let close = move |_| ui.share_picker.set(None);
     let picked = *selected.read();
     let body = match &*sources.read() {
+        _ if no_access() => {
+            let step = match asked() {
+                None => None,
+                Some(AccessRequest { granted: true, .. }) => {
+                    Some("macOS now allows it. Quit and reopen Harmony, then share again.")
+                }
+                Some(_) => Some(
+                    "Switch Harmony on in System Settings (it may have opened behind this \
+                     window), then choose Quit & Reopen. If Harmony isn't in the list, open \
+                     System Settings below and add it with the + button.",
+                ),
+            };
+            rsx! {
+                div { class: "share-picker-permission",
+                    p { class: "modal-error", role: "alert",
+                        "Harmony isn't allowed to record your screen."
+                    }
+                    p { class: "settings-hint",
+                        "macOS ties this permission to each build of Harmony, so after an update \
+                         System Settings can still show Harmony switched on while this version \
+                         is refused. Switching it off and on does not help; asking again does."
+                    }
+                    if let Some(step) = step {
+                        p { class: "settings-hint", role: "status", "{step}" }
+                    }
+                    div { class: "share-picker-permission-actions",
+                        button {
+                            class: "btn-accent",
+                            disabled: asking(),
+                            onclick: move |_| {
+                                asking.set(true);
+                                spawn(async move {
+                                    let result = ask_for_access().await;
+                                    asked.set(Some(result));
+                                    asking.set(false);
+                                });
+                            },
+                            if asked().is_some() { "Ask macOS again" } else { "Ask macOS for permission" }
+                        }
+                        button {
+                            class: "btn-ghost",
+                            onclick: move |_| open_screen_recording_settings(),
+                            "Open System Settings"
+                        }
+                    }
+                }
+            }
+        }
         None => rsx! { p { class: "settings-hint", "Looking for screens and windows…" } },
         Some(Err(e)) => {
             let text = list_error_text(e);
@@ -185,7 +302,9 @@ pub(crate) fn SharePicker() -> Element {
     // When listing failed, still offer the whole screen: starting a capture is what makes
     // macOS show its permission prompt.
     let fallback_entire = matches!(&*sources.read(), Some(Err(_)));
-    let share_target = if fallback_entire {
+    let share_target = if no_access() {
+        None
+    } else if fallback_entire {
         Some(ShareSourceId::EntireScreen)
     } else {
         picked

@@ -311,6 +311,14 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           ARCH: ${{ matrix.arch }}
+          # OPTIONAL stable self-signed identity (scripts/macos-signing-cert.sh,
+          # docs/releasing.md "Keeping macOS permissions across updates"). Not a Developer ID
+          # and not an update key: Gatekeeper still warns on first launch and the updater
+          # trusts nothing about it. It only keeps the bundle's code identity the same
+          # from one release to the next, so macOS keeps Harmony's screen-recording and
+          # microphone permissions across updates. Unset: an ad-hoc seal, as before.
+          MACOS_SIGNING_P12: ${{ secrets.MACOS_SIGNING_P12 }}
+          MACOS_SIGNING_P12_PASSWORD: ${{ secrets.MACOS_SIGNING_P12_PASSWORD }}
         run: |
           # dx leaves TWO .app trees: the build output (target/dx/<app>/release/macos/…) and
           # the bundle (target/dx/<app>/bundle/macos/macos/…). Publish the bundle.
@@ -324,10 +332,44 @@ jobs:
           app="${mapfile_compat[0]}"
           echo "Bundle: ${app}"
 
-          # No Developer ID: an ad-hoc seal. Keep the one `dx bundle` made if it is valid.
-          if ! codesign --verify --deep --strict "$app"; then
-            codesign --force --deep --sign - "$app"
+          if [[ -n "${MACOS_SIGNING_P12}" ]]; then
+            # The stable self-signed identity, from a throwaway keychain that is deleted
+            # again whatever happens. Referenced by its SHA-1 so an untrusted (self-signed)
+            # certificate is accepted.
+            keychain="${RUNNER_TEMP}/harmony-signing.keychain-db"
+            keychain_password="$(openssl rand -hex 24)"
+            p12="${RUNNER_TEMP}/harmony-signing.p12"
+            trap 'security delete-keychain "$keychain" >/dev/null 2>&1 || true; rm -f "$p12"' EXIT
+            printf '%s' "${MACOS_SIGNING_P12}" | base64 --decode > "$p12"
+            security create-keychain -p "$keychain_password" "$keychain"
+            security set-keychain-settings -lut 3600 "$keychain"
+            security unlock-keychain -p "$keychain_password" "$keychain"
+            security import "$p12" -k "$keychain" -P "${MACOS_SIGNING_P12_PASSWORD}" -T /usr/bin/codesign >/dev/null
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain" >/dev/null
+            rm -f "$p12"
+            identity="$(security find-identity -p codesigning "$keychain" | grep -Eo '[0-9A-F]{40}' | head -n 1 || true)"
+            if [[ -z "$identity" ]]; then
+              echo "::error::MACOS_SIGNING_P12 holds no code-signing identity (see scripts/macos-signing-cert.sh)."
+              exit 1
+            fi
+            codesign --force --deep --keychain "$keychain" --sign "$identity" "$app"
             codesign --verify --deep --strict --verbose=2 "$app"
+            # The designated requirement macOS keeps permissions against: it must name the
+            # certificate, not the code hash, or nothing was gained.
+            requirement="$(codesign -d -r- "$app" 2>&1)"
+            echo "$requirement"
+            if ! grep -q 'certificate leaf' <<<"$requirement"; then
+              echo "::error::The signed bundle's designated requirement does not name the certificate."
+              exit 1
+            fi
+          else
+            # No identity configured: an ad-hoc seal. Keep the one `dx bundle` made if it is
+            # valid. macOS then ties permissions to this build's code hash, so after each
+            # update Harmony has to ask for screen recording again (the app offers that).
+            if ! codesign --verify --deep --strict "$app"; then
+              codesign --force --deep --sign - "$app"
+              codesign --verify --deep --strict --verbose=2 "$app"
+            fi
           fi
 
           plist="${app}/Contents/Info.plist"
