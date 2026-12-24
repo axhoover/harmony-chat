@@ -291,6 +291,12 @@ P-frames, so a human MUST run this):**
 1. **Screen-recording permission:** the FIRST time you press Share, macOS shows its
    screen-recording prompt (System Settings → Privacy & Security → Screen Recording — the
    analogue of the mic TCC gate). Grant it (you may need to relaunch). Until granted, no frames flow.
+   The picker checks first (`harmony_screen::capture_access`): without the permission it shows
+   "Harmony isn't allowed to record your screen" and **Ask macOS for permission**
+   (`request_capture_access`: `tccutil reset ScreenCapture <own bundle id>`, only from the
+   bundle, then the system prompt). After an UPDATE of an ad-hoc sealed build this is the
+   expected path (macOS keeps the grant against the old build's code hash); with the
+   optional self-signed release identity (docs/releasing.md) the grant survives updates.
 2. Two instances in one channel + call (separate `HARMONY_DATA_DIR` each). On instance A press
    **Share screen** (monitor icon in the call controls) → the PICKER opens (#86a): "Screens" then "Windows", each with a thumbnail (filled in
    within a second or two; macOS 13 shows placeholders). Pick the screen, or one window, and press
@@ -367,6 +373,10 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
 - **Asset names are a contract** between the workflow and `harmony_updater::target::asset_name`
   (`Harmony-<v>-<target>.<ext>`); so is the macOS bundle identifier (`install::BUNDLE_IDENTIFIER` ==
   `crates/app/Dioxus.toml` `[bundle] identifier`, checked by the workflow before it publishes).
+- **macOS code identity:** releases are sealed ad hoc unless the OPTIONAL self-signed identity
+  secrets (`MACOS_SIGNING_P12`, `scripts/macos-signing-cert.sh`) are set; that certificate only
+  keeps TCC permissions (screen recording, mic) across updates. It is NOT an update key: never
+  let the updater trust it.
 - **Only a release build replaces itself** (`HARMONY_RELEASE_BUILD` set at compile time by the
   workflow → `updates::RELEASE_BUILD`). `cargo run` and a `.deb` install only ever show a link.
 - The install order in the app is: put the new version in place, THEN shut the session down, THEN

@@ -3084,6 +3084,18 @@ select:focus {
   min-height: 0;
 }
 
+.share-picker-permission {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.share-picker-permission-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
 /* ===================== Redesign R1: top-bar status ===================== */
 
 /* Status colours for the redesign's chips and delivery tags, per theme. Text on its

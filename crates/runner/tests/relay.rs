@@ -328,6 +328,128 @@ async fn members_never_online_together_exchange_messages_through_the_relay() {
     timeout(T, a2.join).await.expect("a2 ended").expect("clean");
 }
 
+/// A relay whose listings stall once a message file has been uploaded (a slow
+/// server): the upload itself has landed, so the send must be confirmed anyway.
+struct StallsAfterUpload {
+    inner: Arc<MemoryBackend>,
+    armed: std::sync::atomic::AtomicBool,
+    stalled: std::sync::atomic::AtomicBool,
+}
+
+impl DepotBackend for StallsAfterUpload {
+    fn list<'a>(
+        &'a self,
+        dir: &'a str,
+    ) -> harmony_depot::backend::BoxFuture<
+        'a,
+        Result<harmony_depot::DirListing, harmony_depot::BackendError>,
+    > {
+        Box::pin(async move {
+            if self.stalled.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.list(dir).await
+        })
+    }
+    fn get<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> harmony_depot::backend::BoxFuture<'a, Result<Option<Vec<u8>>, harmony_depot::BackendError>>
+    {
+        self.inner.get(path)
+    }
+    fn put<'a>(
+        &'a self,
+        path: &'a str,
+        bytes: Vec<u8>,
+    ) -> harmony_depot::backend::BoxFuture<'a, Result<(), harmony_depot::BackendError>> {
+        Box::pin(async move {
+            let result = self.inner.put(path, bytes).await;
+            if self.armed.load(std::sync::atomic::Ordering::SeqCst) && path.contains("/w/") {
+                self.stalled
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            result
+        })
+    }
+    fn mkcol<'a>(
+        &'a self,
+        dir: &'a str,
+    ) -> harmony_depot::backend::BoxFuture<'a, Result<(), harmony_depot::BackendError>> {
+        self.inner.mkcol(dir)
+    }
+    fn delete<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> harmony_depot::backend::BoxFuture<'a, Result<(), harmony_depot::BackendError>> {
+        self.inner.delete(path)
+    }
+}
+
+/// Alone in a space with a relay, a post is confirmed the moment its file lands
+/// on the relay, not when the rest of that exchange (listing, fetching, the ack)
+/// finishes: on a slow server that rest took long enough that the post read
+/// "Waiting for a peer" well after it had been delivered.
+#[tokio::test]
+async fn a_lone_members_post_is_sent_once_its_upload_lands() {
+    let memory = Arc::new(MemoryBackend::new());
+    let relay = Arc::new(StallsAfterUpload {
+        inner: Arc::clone(&memory),
+        armed: false.into(),
+        stalled: false.into(),
+    });
+    let backends = {
+        let relay = Arc::clone(&relay);
+        DepotBackends(Arc::new(move |_config: &DepotConfig| {
+            Ok(Arc::clone(&relay) as Arc<dyn DepotBackend>)
+        }))
+    };
+    let ch = SpaceId::from_label("alone");
+    let a = spawn_peer_with("alice", backends).await;
+    let mut events = a.handle.events().expect("events");
+    a.handle
+        .create_space_as(ch.clone(), "solo")
+        .await
+        .expect("create");
+    let config = relay_config(DepotMode::DepotAndPeers);
+    timeout(T, a.handle.test_depot(ch.clone(), config.clone()))
+        .await
+        .expect("test timeout")
+        .expect("relay usable");
+    a.handle
+        .edit_space_context(ch.clone(), ContextEdit::SetDepot(Some(config)))
+        .await
+        .expect("set relay");
+    wait_for(&mut events, "the relay works", |e| {
+        matches!(
+            e,
+            EngineEvent::DepotStatusChanged {
+                status: DepotStatus::Ok,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // From the next message file on, every listing hangs.
+    relay.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    a.handle
+        .send_op(ch.clone(), post("a note to self"), None)
+        .await
+        .expect("send");
+    wait_for(
+        &mut events,
+        "the post is confirmed by its upload",
+        |e| matches!(e, EngineEvent::MessageSent { space, .. } if space == &ch),
+    )
+    .await;
+    assert!(
+        relay.stalled.load(std::sync::atomic::Ordering::SeqCst),
+        "the post went to the relay"
+    );
+    a.handle.shutdown().await;
+}
+
 /// A relay folder that holds someone else's files is never written to: the test
 /// refuses it, and so does a link started from a context that names it anyway.
 #[tokio::test]

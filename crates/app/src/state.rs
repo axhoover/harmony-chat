@@ -341,6 +341,11 @@ pub(crate) struct Ui {
     /// indicator; sends during this window still work (deferred + flushed engine-side,
     /// shown via the existing "sending…" path). Cleared for a space on `SpaceLeft`.
     pub(crate) syncing: Signal<HashSet<SpaceId>>,
+    /// The subset of [`Self::syncing`] whose only cause is OUR OWN pending change
+    /// (a setting, role or member change waiting out the settle window), from
+    /// `SyncStateChanged::own_change`. Worded "Applying your change…", not
+    /// "Catching up…".
+    pub(crate) applying: Signal<HashSet<SpaceId>>,
     /// Spaces where a peer advertised a wire-protocol version NEWER than ours, from
     /// the engine's flip-only [`harmony_engine::EngineEvent::PeerVersionAhead`]
     /// (Compat-M3, #93). Drives a non-blocking, dismissible "a peer is on a newer

@@ -1333,6 +1333,12 @@ pub(crate) enum Internal {
     LeaveQuietly(SpaceId),
     /// A relay (depot) exchange finished (`loop_state::depot`).
     DepotDone(Box<crate::loop_state::depot::DepotJobResult>),
+    /// A running relay job's upload landed (before the job itself finishes).
+    DepotUploaded {
+        space: SpaceId,
+        generation: u64,
+        seq: u64,
+    },
     /// A relay file-buffer job finished (`loop_state/depot_media.rs`).
     DepotMediaDone(Box<crate::loop_state::depot_media::MediaJobResult>),
     /// A pending join's look into the relay folder finished

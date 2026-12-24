@@ -637,7 +637,7 @@ pub struct Engine<S> {
     /// sync-state event is FLIP-ONLY (like `SpeakingChanged`): we push it only when
     /// [`Self::is_syncing`] differs from this map (see [`Self::emit_sync_if_changed`]).
     /// In-memory only.
-    sync_emitted: HashMap<SpaceId, bool>,
+    sync_emitted: HashMap<SpaceId, (bool, bool)>,
     /// File content hashes whose BYTES we hold locally (a file we sent + any we have
     /// fetched + verified this session). Avoids re-fetching a file we already have.
     /// In-memory only: a restart starts empty and re-fetches on demand (the durable

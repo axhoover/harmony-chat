@@ -481,7 +481,15 @@ pub enum EngineEvent {
     /// composer's non-blocking "Syncing…" indicator (the user keeps typing; sends ride
     /// the existing "sending…" path and deliver once converged). A LOCAL, derived
     /// signal — never propagated.
-    SyncStateChanged { space: SpaceId, syncing: bool },
+    /// `own_change` is true when the ONLY reason is our own pending commit (we
+    /// changed a setting, a role or the membership and it waits out the settle
+    /// window), so the app can say so instead of "catching up". Emitted again when
+    /// that flag alone flips.
+    SyncStateChanged {
+        space: SpaceId,
+        syncing: bool,
+        own_change: bool,
+    },
     /// A frame was authenticated by MLS but its self-declared author did not match
     /// the authenticated sender; it was dropped (not stored, not buffered).
     Dropped { space: SpaceId, reason: String },
