@@ -153,6 +153,23 @@ accident.
   the FIRST install from a browser download (right-click → Open; "More info" → "Run
   anyway"). Updates the app installs itself do not go through that check: macOS only
   assesses quarantined files, and the app does not quarantine its own downloads.
+- **Keeping macOS permissions across updates (optional, no paid account).** macOS keeps
+  screen recording and the microphone against an app's code identity. An ad-hoc seal's
+  identity is the hash of that build, so after every update System Settings still shows
+  Harmony switched on while the new build is refused (switching it off and on does not
+  help). The share picker detects this (`harmony_screen::capture_access`) and offers "Ask
+  macOS for permission", which clears that one stale entry (`tccutil reset ScreenCapture
+  chat.harmony.app`) and prompts again; the grant takes effect after Quit & Reopen. To stop
+  it happening at all, sign every release with the SAME self-signed certificate: run
+  `scripts/macos-signing-cert.sh` once and store its output as the Actions secrets
+  `MACOS_SIGNING_P12` and `MACOS_SIGNING_P12_PASSWORD`. The release job then signs with it
+  (and fails if the bundle's designated requirement does not name the certificate), so the
+  identity is "chat.harmony.app + this certificate" for every build. It is NOT a Developer
+  ID (Gatekeeper still asks on first install) and NOT an update key (the updater trusts
+  nothing about it). A leak lets someone make an app macOS treats as Harmony for these
+  permissions, which still has to get onto the Mac; a lost certificate costs one more
+  permission prompt after the next update. The first release signed this way asks once
+  more, since it is a new identity.
 - The staging folder (`<data dir>/updates`) is writable by the user's other programs. The
   staged file is checked again right before it is installed; a program that can win that
   race could already replace the app itself.
@@ -176,8 +193,10 @@ after any change to `crates/updater/src/install.rs`. It needs two consecutive re
    `B`), signed in as before with its spaces and history.
    - **macOS:** run it from `/Applications`. A copy opened straight from Downloads is
      translocated and says so instead of updating. The reopened app keeps its microphone
-     and screen-recording permissions, or asks once more (an ad-hoc seal changes with each
-     build); note which.
+     and screen-recording permissions when both releases were signed with the self-signed
+     identity (above). Without it (an ad-hoc seal changes with each build), the share
+     picker says screen recording is off for this version and "Ask macOS for permission"
+     brings the prompt back; after Quit & Reopen, sharing works. Note which.
    - **Windows:** the elevation prompt appears; accept it. Decline it on a second try:
      the old version reopens and offers the update again.
    - **Linux:** the AppImage file's modification time changes and it stays executable. A

@@ -30,6 +30,10 @@ objc2-core-foundation = { version = "=0.3.2", default-features = false, features
 objc2-core-media = { version = "=0.3.2", default-features = false, features = ["CMSampleBuffer", "CMBlockBuffer", "CMFormatDescription", "CMTime", "CMBase"] }
 objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVReturn", "CVPixelBufferPool"] }
 objc2-video-toolbox = { version = "=0.3.2", default-features = false, features = ["VTCompressionSession", "VTSession", "VTErrors", "VTCompressionProperties", "objc2-core-media", "objc2-core-video"] }
+# `CGPreflightScreenCaptureAccess` / `CGRequestScreenCaptureAccess` (the screen-recording
+# permission check, `access.rs`): safe bindings from the same objc2 tree (already in
+# Cargo.lock through screencapturekit), only the `CGWindow` feature. Pinned EXACT.
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGWindow"] }
 # Real macOS screen capture via Apple's ScreenCaptureKit. Chosen over `scap` because scap
 # hard-depends on `cpal` (system-audio capture), which collides with `harmony-media-cpal`'s
 # cpal on the `alsa` native-library link (cargo forbids two `links="alsa"` crates). This
