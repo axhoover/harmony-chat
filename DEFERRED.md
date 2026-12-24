@@ -1455,3 +1455,10 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      - **Previous-epoch proofs.** A member just removed from a route space can still make valid
        carrier proofs under the previous epoch's key until the next commit (the same grace as
        signals); it can only spend carrier buffer space.
+     - **The other party can welcome our new linked device.** When a sibling asks to join, the
+       other party may add it before one of our devices does; it then joins the right group
+       (the context names only the two accounts) but may briefly miss our other devices' view.
+       No third party can get in.
+     - **The anonymous envelope writer lives as long as the link**, and its uploads go up in the
+       same job as the device's own frames, so folder timestamps can still tie them together. A
+       fresh writer per envelope and a separate, jittered upload would hide it.
