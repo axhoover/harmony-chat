@@ -2443,6 +2443,7 @@ impl Runner {
                 last_typing_ms: HashMap::new(),
                 owed_beat_ms: HashMap::new(),
                 in_background: false,
+                off_screen: false,
             },
             call: crate::loop_state::call::CallState {
                 media_spaces: HashSet::new(),

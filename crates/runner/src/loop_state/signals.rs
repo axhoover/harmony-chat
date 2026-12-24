@@ -29,6 +29,10 @@ pub(crate) struct SignalState {
     /// The app is in the background ([`Command::SetForeground`]): we said goodbye, and
     /// no "online" beat goes out until it comes back.
     pub(crate) in_background: bool,
+    /// The app is off the screen ([`Command::SetForeground`] with `false`) but we stay
+    /// online because a call is running (an iPhone keeps a call's app alive in the
+    /// background). When the last call ends we say goodbye then.
+    pub(crate) off_screen: bool,
 }
 
 /// How long after the roster grows before we beat there (see
@@ -147,12 +151,30 @@ impl LoopState {
         engine: &mut Engine<S>,
         foreground: bool,
     ) {
+        self.signals.off_screen = !foreground;
         if foreground {
             self.signals.in_background = false;
             for space in engine.active_spaces() {
                 self.beat_space(engine, &space, true).await;
             }
+        } else if !self.call.media_spaces.is_empty() {
+            // In a call the phone keeps running (its audio session holds the app in
+            // the background), and the others still hear us: stay online until the
+            // call ends ([`Self::goodbye_if_off_screen`]).
+            tracing::info!("app left the screen during a call; staying online");
         } else {
+            self.signals.in_background = true;
+            self.broadcast_goodbye(engine).await;
+        }
+    }
+
+    /// After a call ended: if the app is off the screen and no call is left, say the
+    /// goodbye [`Self::set_foreground`] held back for the call.
+    pub(crate) async fn goodbye_if_off_screen<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        if self.signals.off_screen
+            && !self.signals.in_background
+            && self.call.media_spaces.is_empty()
+        {
             self.signals.in_background = true;
             self.broadcast_goodbye(engine).await;
         }

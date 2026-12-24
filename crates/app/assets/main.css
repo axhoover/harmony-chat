@@ -549,10 +549,11 @@ select:focus {
 .shell {
   display: grid;
   grid-template-columns: 72px 240px minmax(0, 1fr) 0;
-  grid-template-rows: 52px minmax(0, 1fr);
+  grid-template-rows: 52px auto minmax(0, 1fr);
   grid-template-areas:
-    "spaces pane topbar  topbar"
-    "spaces pane feed    members";
+    "spaces pane topbar    topbar"
+    "spaces pane callstrip callstrip"
+    "spaces pane feed      members";
   height: 100vh;
 }
 
@@ -6479,6 +6480,10 @@ html[data-platform="ios"] .participant-screen.fullscreen-video {
   height: 100%;
 }
 html[data-platform="ios"] .participant-screen.fullscreen-video { width: 100%; }
+/* The message box: the caret and the keyboard already show where typing goes, and the
+   ring drew a blue box around the field every time it was tapped (Alex, 2026-12-24).
+   The ring stays for a hardware keyboard's Tab focus elsewhere. */
+html[data-platform="ios"] .composer-input:focus-visible { outline-color: transparent; }
 /* No rubber-band bounce of the whole page; lists inside still scroll. */
 html[data-platform="ios"],
 html[data-platform="ios"] body { overscroll-behavior: none; }
@@ -6874,4 +6879,188 @@ html[data-platform="ios"] .feed { touch-action: pan-y; }
 .swipe-settle { transition: transform .15s ease; }
 @media (prefers-reduced-motion: reduce) {
   .swipe-settle { transition: none; }
+}
+
+/* ---- Message density (Settings → Appearance; `data-density`) ----
+   Compact: small avatars, tight groups and a narrow feed margin. No attribute
+   (Automatic) means compact only at phone width; `cozy` keeps the roomy layout
+   everywhere. Only the variables differ, so both triggers share one set of rules. */
+html[data-density="compact"] {
+  --feed-pad-x: 12px;
+  --msg-avatar: 28px;
+  --msg-avatar-font: .8571rem;
+  --msg-gutter: 8px;
+  --msg-group-pad: 3px;
+}
+@media (max-width: 559px) {
+  html:not([data-density="cozy"]) {
+    --feed-pad-x: 10px;
+    --msg-avatar: 28px;
+  --msg-avatar-font: .8571rem;
+    --msg-gutter: 8px;
+    --msg-group-pad: 3px;
+  }
+}
+html .feed {
+  padding-left: var(--feed-pad-x, 24px);
+  padding-right: var(--feed-pad-x, 24px);
+}
+.msg-group {
+  gap: var(--msg-gutter, 12px);
+  padding: var(--msg-group-pad, 8px) 0;
+}
+.msg-group .avatar {
+  width: var(--msg-avatar, 38px);
+  height: var(--msg-avatar, 38px);
+  font-size: var(--msg-avatar-font, 1.1429rem);
+}
+/* The continuation time sits in the avatar gutter, whatever its width. */
+.msg-group .msg-line-time {
+  left: calc(-1 * (var(--msg-avatar, 38px) + var(--msg-gutter, 12px) + 2px));
+  width: calc(var(--msg-avatar, 38px) + 4px);
+}
+
+/* ---- Phone top bar: search plus one "More" menu on the right ----
+   Members, pins, the inbox and "about this space" are separate buttons on wider
+   windows; on a phone they fold into More (TopBar), which carries the inbox count. */
+.topbar-more-wrap {
+  display: none;
+  position: relative;
+  flex: 0 0 auto;
+}
+.topbar-more {
+  position: relative;
+  display: inline-flex;
+  width: 34px;
+  height: 34px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.topbar-more:hover,
+.topbar-more[aria-expanded="true"] {
+  background: var(--surface-2);
+  color: var(--text);
+}
+.topbar-more .topbar-bell-badge { top: -2px; right: -2px; }
+.context-menu-scrim.topbar-more-scrim { z-index: 59; }
+.context-menu.topbar-more-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+}
+.topbar-more-menu .context-menu-item {
+  gap: 10px;
+  min-height: 44px;
+}
+.topbar-more-count {
+  margin-left: auto;
+  min-width: 18px;
+  padding: 0 5px;
+  border-radius: 9px;
+  background: var(--accent-strong);
+  color: #1a1a1f;
+  font-size: 0.7857rem;
+  font-weight: 800;
+  text-align: center;
+}
+@media (max-width: 559px) {
+  .topbar-more-wrap { display: inline-flex; }
+  .topbar-more-wrap ~ .topbar-bell,
+  .topbar .topbar-members,
+  .topbar .topbar-pins,
+  .topbar .topbar-fold { display: none; }
+  .topbar .status-chip.alone { display: none; }
+  .bug-report-fab { display: none; }
+  /* The title takes the room the buttons gave up. */
+  .topbar-title { flex: 1 1 auto; min-width: 0; }
+  .topbar-title .topbar-channel { flex: 0 1 auto; min-width: 0; }
+  .topbar-title .topbar-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
+/* "About this space" opens from More on a narrow window, not from the info button
+   beside the channel name, so it hangs from the right edge (it ran off screen). */
+@media (max-width: 819px) {
+  .status-popover { left: auto; right: 12px; }
+}
+@media (max-width: 559px) {
+  .status-popover { left: 8px; right: 8px; width: auto; max-width: none; }
+}
+
+/* The call strip (nav.rs `CallStrip`): a phone's (or a narrow window's) Mute and Leave
+   under the top bar. Wider windows have the call panel in the channel list instead. */
+.call-strip {
+  grid-area: callstrip;
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 12px;
+  background: color-mix(in srgb, var(--success) 10%, var(--surface));
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+.call-strip-open {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.call-strip-open .icon { color: var(--text-muted); flex: 0 0 auto; }
+.call-strip-room {
+  font-weight: 600;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.call-strip-count {
+  color: var(--text-muted);
+  font-size: 0.857rem;
+  white-space: nowrap;
+}
+.call-strip-controls {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 8px;
+}
+.call-strip-controls .call-btn.icon-only {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+}
+@media (max-width: 819px) {
+  .call-strip { display: flex; }
+  /* The strip carries the controls; the call view keeps to who is talking. */
+  .call-view { padding: 8px 12px; }
+}
+@media (max-width: 559px) {
+  /* One row of smaller tiles that scrolls sideways, so the chat stays in view. */
+  .call-grid {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .call-grid .participant {
+    flex: 0 0 auto;
+    width: 104px;
+    padding: 8px 6px;
+  }
+  .call-grid .participant.sharing { width: min(280px, 80vw); }
+  .call-grid.theater { flex-wrap: wrap; overflow-x: visible; }
+  .call-grid.theater .participant.focused { width: 100%; }
 }

@@ -10,8 +10,8 @@ use crate::helpers::{
     persist_settings, push_voice_processing, toggle_self_test, update_device_selection,
 };
 use crate::settings::{
-    self, Announce, CallIndicatorStyle, Contrast, Motion, NoiseLevel, NotifyLevel, Settings, Theme,
-    LETTER_SPACING_RANGE, LINE_HEIGHT_RANGE, TEXT_SCALE_RANGE, WORD_SPACING_RANGE,
+    self, Announce, CallIndicatorStyle, Contrast, Density, Motion, NoiseLevel, NotifyLevel,
+    Settings, Theme, LETTER_SPACING_RANGE, LINE_HEIGHT_RANGE, TEXT_SCALE_RANGE, WORD_SPACING_RANGE,
 };
 use crate::state::Ui;
 use crate::updates::UpdateState;
@@ -121,6 +121,17 @@ pub(crate) fn AppearanceSection() -> Element {
                             selected: settings.theme == theme,
                             "{label}"
                         }
+                    }
+                }
+            }
+            Row { id: "appearance-density",
+                select {
+                    id: ctl("appearance-density"),
+                    onchange: move |e| {
+                        update_settings(ui, |s| s.density = Density::from_select(&e.value()));
+                    },
+                    for (density , value , label) in Density::OPTIONS {
+                        option { value: "{value}", selected: settings.density == density, "{label}" }
                     }
                 }
             }

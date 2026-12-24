@@ -219,6 +219,47 @@ impl CallIndicatorStyle {
     }
 }
 
+/// How tightly the message list is packed (Settings → Appearance). `Auto` is
+/// cozy on a wide window and compact on a phone-sized one (CSS decides, by width),
+/// so a phone gets the denser feed without anyone changing a setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Density {
+    /// Cozy on a wide window, compact on a narrow (phone) one (the default).
+    #[default]
+    Auto,
+    /// Roomy: full-size avatars and spacing everywhere.
+    Cozy,
+    /// Dense: small avatars and tight spacing everywhere.
+    Compact,
+}
+
+impl Density {
+    /// Every density with its `<select>` value and label, in menu order.
+    pub const OPTIONS: [(Density, &'static str, &'static str); 3] = [
+        (Density::Auto, "auto", "Automatic (compact on a phone)"),
+        (Density::Cozy, "cozy", "Cozy"),
+        (Density::Compact, "compact", "Compact"),
+    ];
+
+    /// Parse a `<select>` value back into a density, defaulting to `Auto`.
+    pub fn from_select(value: &str) -> Self {
+        Self::OPTIONS
+            .iter()
+            .find(|(_, v, _)| *v == value)
+            .map_or(Density::Auto, |(d, _, _)| *d)
+    }
+
+    /// The `data-density` root attribute: none for `Auto`, so CSS picks by width.
+    fn data_attr(self) -> Option<&'static str> {
+        match self {
+            Density::Auto => None,
+            Density::Cozy => Some("cozy"),
+            Density::Compact => Some("compact"),
+        }
+    }
+}
+
 /// How hard the mic's noise suppressor works (Settings → Audio). Mirrors the runner's
 /// [`harmony_runner::NoiseSuppression`], with a stable serialized name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,6 +529,8 @@ pub struct Settings {
     /// How a space's active voice call is shown in the rail (icon / icon+count /
     /// none). Default [`CallIndicatorStyle::IconOnly`].
     pub call_indicator: CallIndicatorStyle,
+    /// How tightly the message list is packed (`data-density`).
+    pub density: Density,
     /// Per-user PLAYBACK volume (the call-ui mixer gain), keyed by identity hex. `1.0` /
     /// absent = unchanged, `0.0` = local mute, up to `2.0` = boost. A LOCAL listening
     /// preference: seeded to the runner via `set_volume` on call start and updated as the
@@ -623,6 +666,7 @@ impl Settings {
                 self.underline_links.then_some("true"),
             ),
             ("data-name-colors", (!self.name_colors).then_some("off")),
+            ("data-density", self.density.data_attr()),
         ];
         let vars = vec![
             (
@@ -694,6 +738,7 @@ impl Default for Settings {
             input_device: None,
             output_device: None,
             call_indicator: CallIndicatorStyle::IconOnly,
+            density: Density::Auto,
             volumes: BTreeMap::new(),
             last_read: BTreeMap::new(),
             private_left: std::collections::BTreeSet::new(),
@@ -885,6 +930,7 @@ mod tests {
             input_device: Some("Built-in Microphone".to_string()),
             output_device: None,
             call_indicator: CallIndicatorStyle::IconCount,
+            density: Density::Compact,
             volumes: BTreeMap::from([("ab12".to_string(), 0.0), ("cd34".to_string(), 1.5)]),
             private_left: std::collections::BTreeSet::from(["ef56".to_string()]),
             last_read: BTreeMap::from([("general".to_string(), 42), ("random".to_string(), 7)]),
@@ -1023,6 +1069,18 @@ mod tests {
     }
 
     #[test]
+    fn density_select_round_trip_and_defaults_to_auto() {
+        for (d, value, _) in Density::OPTIONS {
+            assert_eq!(Density::from_select(value), d);
+        }
+        assert_eq!(Density::from_select("bogus"), Density::Auto);
+        // A settings file from before the field loads as Auto (CSS picks by width).
+        let s: Settings = serde_json::from_str("{}").expect("empty settings parse");
+        assert_eq!(s.density, Density::Auto);
+        assert_eq!(Density::Auto.data_attr(), None);
+    }
+
+    #[test]
     fn call_indicator_select_round_trip() {
         for style in [
             CallIndicatorStyle::None,
@@ -1133,6 +1191,7 @@ mod tests {
             contrast: Contrast::High,
             underline_links: true,
             name_colors: false,
+            density: Density::Compact,
             text_scale: 9.0,
             line_height: f32::NAN,
             letter_spacing_em: -1.0,
@@ -1145,6 +1204,7 @@ mod tests {
             .attrs
             .contains(&("data-underline-links", Some("true"))));
         assert!(hooks.attrs.contains(&("data-name-colors", Some("off"))));
+        assert!(hooks.attrs.contains(&("data-density", Some("compact"))));
         assert!(hooks.vars.contains(&("--text-scale", "1.75".to_string())));
         assert!(hooks.vars.contains(&("--line-height", "1.50".to_string())));
         assert!(hooks

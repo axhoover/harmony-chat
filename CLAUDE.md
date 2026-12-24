@@ -201,11 +201,21 @@ All wire protocol and cores are OS-agnostic; only the impure shell (`app`, `runn
   --platform ios --device` from a Mac with a free Apple account; no wire, engine or store
   difference. Off on iOS: `rfd` (a `file_dialog` stand-in picks nothing), `arboard` (webview
   clipboard), `keyring` ("stay signed in" is a file, as on macOS), `notify-rust`, the update
-  check, mDNS (raw multicast needs Apple's entitlement), calls and screen capture. The app
-  says goodbye when it leaves the screen (`RunnerHandle::set_foreground`). Swipes (left on a
+  check, mDNS (raw multicast needs Apple's entitlement) and screen capture/watching. Voice
+  calls work: `media-cpal`'s `ios_session.rs` (its one `unsafe` island, scoped
+  `#[allow(unsafe_code)]`) sets the `AVAudioSession` to PlayAndRecord/VoiceChat with
+  DefaultToSpeaker + AllowBluetoothHFP while a call's source/sink is open (the default
+  category has NO microphone), and the app asks for the microphone before joining. The app
+  says goodbye when it leaves the screen (`RunnerHandle::set_foreground`), except during a
+  call (`background_modes = ["audio"]` keeps it running; goodbye when the call ends). Swipes (left on a
   message = reply, right = back to the drawer) are `crates/app/src/touch.rs`, injected on iOS
   only; they only press existing buttons, and a test checks the classes they press still exist. CI's `ios` job runs
-  clippy for `aarch64-apple-ios`; keep new OS-specific code compiling there. iroh must stay
+  clippy for `aarch64-apple-ios`; keep new OS-specific code compiling there. Built and run on a
+  real iPhone 12 (iOS 27, 2026-12-24): the window is NOT given the desktop size on iOS (it put the
+  page in a 1280x800 frame), the keyboard inset is re-measured for a second after each viewport or
+  focus change, the keyboard's form bar is hidden (`ios_keyboard.rs`, the app's one `unsafe`: it
+  swaps `-[WKContentView inputAccessoryView]` for nil), and tapping or dragging the feed hides the
+  keyboard. An iOS 27 SDK build traps at launch (no UIScene in tao); docs/ios.md has the stopgap. iroh must stay
   at 1.6 or later: 1.0's `netwatch`/`netdev` do not build for iOS with `libc` >= 0.2.190.
 - **Linux — CI-built + unit-tested only; real-device audio is DEFERRED** (no test machine; see
   DEFERRED.md). cpal→ALSA compiles and unit tests pass in CI, but no one has driven a live call.
@@ -646,7 +656,10 @@ that still binds new work:
   (that would depend on arrival order). `RunnerHandle::start_call(space, channel)` checks the kind
   first and joins a room (ending a call in another channel of that space first); there is no
   `#general` room. The app shows calls only in voice channels and gives every space it founds a
-  "General" voice channel (`helpers::add_default_voice_channel`). `harmony_model::fold_calls`
+  "General" voice channel (`helpers::add_default_voice_channel`). CLICKING a voice
+  channel's row joins its call (Discord-style; never on launch or keyboard navigation),
+  and the app is in ONE call at a time (joining leaves a call in another space); on a
+  phone or narrow window `nav::CallStrip` under the top bar carries Mute and Leave. `harmony_model::fold_calls`
   keeps `rooms` (who is in which channel's call) and opens/closes call lines PER ROOM; a line
   shows in the feed of the channel its event names (`store::feed_channel`). The MEDIA
   plane is unchanged and still per SPACE (one key schedule, one set of media connections): the
@@ -759,9 +772,8 @@ that still binds new work:
   sets it on `Command::SetStatus`/`RunnerHandle::set_status` and beats every active channel at once
   (`broadcast_status`); every later heartbeat repeats it. The app persists the choice in `Settings.{status_state,status_custom}`
   (serde-default), seeds it via `set_status` on start, colours the members-sidebar dot
-  (`helpers::member_dot`: Active=green/Away=amber/Dnd=red, offline-wins) + shows the custom line, and on an
-  online→offline transition appends a SUBTLE, once-per-transition grey "X went offline" feed line
-  (`build_feed`, offline only — no "online" line).
+  (`helpers::member_dot`: Active=green/Away=amber/Dnd=red, offline-wins) + shows the custom line. Presence changes
+  put NOTHING in the chat feed (no "went offline"/"online" lines; Alex, 2026-12-24): the dot is enough.
   See DEFERRED.md #96.
 - **Screen-share start/stop rides the member-state signal on the message plane (#85a).** The runner
   calls `Engine::send_screen_share` on a successful start, and on stop / end-call / leave while
@@ -954,8 +966,8 @@ that still binds new work:
   trains people to stop looking. The same fold decides whether an unsent message reads
   "Waiting for a peer" or "Sending…" (R8). Feed grouping, day dividers and the "new since you
   were last here" divider are pure rules in `crates/app/src/feed.rs`, applied by `build_feed`.
-  A member's account events show as LOCAL, session-only feed lines (R7, `state::NoticeKind`, the
-  same rail as "went offline"): a rotated root ("account key changed"), revoked devices, and an
+  A member's account events show as LOCAL, session-only feed lines (R7, `state::NoticeKind` /
+  `FeedNotice`): a rotated root ("account key changed"), revoked devices, and an
   `AccountForked` as a highlighted warning (`role="alert"`). A newly linked device gets no line.
 - **The app meets WCAG 2.2 AA, and tests hold it there (`crates/app/src/a11y.rs`, `keyboard.rs`).**
   Everything is app-side and display-only (no wire, engine or store change). New UI MUST:

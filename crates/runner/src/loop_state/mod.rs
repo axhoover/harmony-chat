@@ -784,7 +784,7 @@ impl LoopState {
                 self.auto_fetch_avatars(engine, &step);
                 // A file message just arrived live: fetch its bytes from the author
                 // (the sender is presumably online — exactly when to auto-pull).
-                self.auto_fetch_files(engine, &step);
+                self.auto_fetch_files(engine, &step, files::Arrival::Live);
                 // A peer that just came online (via a beat OR a fresh message) should
                 // learn us back: reply with our own beat (debounced).
                 self.reply_to_new_presence(engine, &step).await;
@@ -916,6 +916,8 @@ impl LoopState {
                         // A replayed batch may carry profile announces; fetch their
                         // avatars too (the ref-only announce never pulls bytes).
                         self.auto_fetch_avatars(engine, &applied.step);
+                        // Photos posted while we were away show without a click.
+                        self.auto_fetch_files(engine, &applied.step, files::Arrival::CatchUp);
                         self.drain(applied.step).await;
                         // The responder has more: pull the next window from it.
                         if let Some(request) = applied.follow_up {
@@ -1483,6 +1485,30 @@ mod tests {
             throttle.should_report(t0 + Duration::from_millis(401), 1_000, 1_000),
             "the final report is never throttled"
         );
+    }
+
+    /// A live file is always pulled; a catch-up replay pulls only images up to
+    /// the cap, so a large or non-image file from history stays click-to-fetch.
+    #[test]
+    fn catch_up_auto_fetches_only_small_images() {
+        let file = |mime: &str, size: u64| FileRef {
+            hash: [7; 32],
+            size,
+            name: "f".into(),
+            mime: mime.into(),
+        };
+        let photo = file("image/jpeg", 3 * 1024 * 1024);
+        let huge = file("image/png", CATCH_UP_AUTO_FETCH_MAX_BYTES + 1);
+        let video = file("video/mp4", 1024);
+        let doc = file("application/pdf", 1024);
+        for f in [&photo, &huge, &video, &doc] {
+            assert!(Arrival::Live.auto_fetches(f), "live pulls {}", f.mime);
+        }
+        assert!(Arrival::CatchUp.auto_fetches(&photo));
+        assert!(Arrival::CatchUp.auto_fetches(&file("image/webp", CATCH_UP_AUTO_FETCH_MAX_BYTES)));
+        assert!(!Arrival::CatchUp.auto_fetches(&huge));
+        assert!(!Arrival::CatchUp.auto_fetches(&video));
+        assert!(!Arrival::CatchUp.auto_fetches(&doc));
     }
 
     /// Voice rooms: a member's newest call op (by `(logical, id)`, whatever the

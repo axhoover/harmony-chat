@@ -466,6 +466,88 @@ async fn going_to_the_background_shows_offline_then_online() {
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
+/// A phone in a call keeps running when it leaves the screen (its audio session holds
+/// the app), so it stays ONLINE then, and says goodbye only once the call ends.
+#[tokio::test]
+async fn leaving_the_screen_in_a_call_stays_online_until_the_call_ends() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = space();
+    let a_id = a.id.clone();
+    let presence = move |e: &EngineEvent, want: bool| {
+        matches!(e, EngineEvent::PresenceChanged { identity, online, .. }
+            if *identity == a_id && *online == want)
+    };
+    let offline = |e: &EngineEvent| presence(e, false);
+    // B must see A online first (presence events are flip-only); see
+    // `going_to_the_background_shows_offline_then_online` for why this dance.
+    let seen_online = std::cell::Cell::new(false);
+    let note = |e: &EngineEvent| {
+        if presence(e, true) {
+            seen_online.set(true);
+        }
+    };
+    let a_addr = a.handle.local_peer_addr();
+    timeout(T, found(&a.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut b_events, "B joined", |e| {
+        note(e);
+        is_joined(e, &ch)
+    })
+    .await;
+    let room = voice_channel(&a.handle, &ch).await;
+    wait_for_channel(&b.handle, &ch, room).await;
+    if !seen_online.get() {
+        timeout(T, a.handle.set_foreground(true))
+            .await
+            .expect("foreground timeout")
+            .expect("foreground ok");
+        wait_for(&mut b_events, "B sees A online", |e| presence(e, true)).await;
+    }
+    timeout(T, start_voice(&a.handle, &ch, room))
+        .await
+        .expect("start_call timeout")
+        .expect("start_call ok");
+    timeout(T, a.handle.set_foreground(false))
+        .await
+        .expect("background timeout")
+        .expect("background ok");
+    // A goodbye would reach B within milliseconds; none may come while A is in the call.
+    let early = timeout(Duration::from_secs(2), async {
+        loop {
+            match b_events.recv().await {
+                Some(ev) if offline(&ev) => return,
+                Some(_) => continue,
+                None => std::future::pending::<()>().await,
+            }
+        }
+    })
+    .await;
+    assert!(early.is_err(), "A said goodbye while still in the call");
+
+    timeout(T, a.handle.end_call(ch.clone()))
+        .await
+        .expect("end_call timeout")
+        .expect("end_call ok");
+    wait_for(&mut b_events, "B sees A offline after the call", |e| {
+        offline(e)
+    })
+    .await;
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
 /// Shutdown is BOUNDED even when a neighbour vanished without closing anything: B's
 /// runner task is aborted (its endpoint is dropped with no QUIC close and no
 /// gossip goodbye), so A's goodbye, gossip `Disconnect` and connection close all
@@ -4021,6 +4103,151 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
         Some(laptop.id.clone())
     );
     phone.shutdown().await;
+}
+
+/// Wait until `events` reports the file `hash` held locally.
+async fn wait_file_available(events: &mut StateEvents, what: &str, hash: [u8; 32]) {
+    wait_for(
+        events,
+        what,
+        |e| matches!(e, EngineEvent::FileAvailable { hash: h } if *h == hash),
+    )
+    .await;
+}
+
+/// A photo sent from one device of an account reaches the account's OTHER
+/// device: live, it is fetched with no click (the bug: the auto-fetch skipped
+/// every message authored by our own account, so a picture sent from the
+/// laptop never showed on a newly linked phone), and one sent before the link
+/// (in the transferred history) downloads on request from the sibling.
+#[tokio::test]
+async fn a_linked_device_gets_the_files_its_sibling_sends() {
+    use harmony_runner::link::{open_link, NewDeviceLink};
+
+    init_tracing();
+    let laptop = spawn_peer("alice").await;
+    let ch = space();
+    timeout(T, found(&laptop.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    let photo = |seed: &str| {
+        let bytes = format!("harmony-sibling-photo-{seed}-")
+            .repeat(4_000)
+            .into_bytes();
+        let hash = *blake3::hash(&bytes).as_bytes();
+        (bytes, hash)
+    };
+    let send_photo = |bytes: Vec<u8>, name: &str| {
+        laptop.handle.send_file(
+            ch.clone(),
+            harmony_core_types::ChannelId::GENERAL,
+            RawFile {
+                bytes,
+                name: name.to_string(),
+            },
+            None,
+        )
+    };
+    let (before, before_hash) = photo("before");
+    timeout(T, send_photo(before, "before.jpg"))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    let before_id = timeout(T, laptop.handle.history(ch.clone()))
+        .await
+        .expect("history timeout")
+        .expect("history ok")
+        .into_iter()
+        .find(|m| m.content.file_refs().iter().any(|f| f.hash == before_hash))
+        .map(|m| m.id)
+        .expect("the laptop logged its photo");
+
+    // Link a phone and bring it into the space.
+    let phone_link = NewDeviceLink::start(NetMode::Local, "phone".into())
+        .await
+        .expect("start link");
+    let code = phone_link.code();
+    let phone_side = tokio::spawn(phone_link.connected());
+    let request = timeout(T, open_link(NetMode::Local, &code))
+        .await
+        .expect("dial timeout")
+        .expect("dial ok");
+    let linking = phone_side.await.expect("join").expect("phone connected");
+    let receiving = tokio::spawn(linking.receive());
+    timeout(T, request.approve(&laptop.handle, Vec::new()))
+        .await
+        .expect("approve timeout")
+        .expect("approve ok");
+    let linked = receiving.await.expect("join").expect("received");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (keystore, state) = linked
+        .finish(dir.path().join("keystore.json"), PASSWORD)
+        .expect("finish keystore");
+    let mut store = RedbStore::open(dir.path().join("store.redb")).expect("store");
+    state.import_history(&mut store).expect("import");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        Arc::new(engine.keystore().attestation_signer().expect("signer")),
+    )
+    .await
+    .expect("transport");
+    let (phone, _phone_join) = Runner::spawn(engine, transport, runner_config());
+    let mut phone_events = phone.events().expect("phone events");
+    timeout(T, join(&phone, &ch, vec![state.bootstrap.clone()]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut phone_events, "phone joined", |e| is_joined(e, &ch)).await;
+
+    // Live: the laptop posts a photo and the phone pulls it with no click.
+    let (live, live_hash) = photo("live");
+    timeout(T, send_photo(live.clone(), "live.jpg"))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_file_available(
+        &mut phone_events,
+        "phone auto-fetches the live photo",
+        live_hash,
+    )
+    .await;
+    let read = timeout(T, phone.file_bytes(live_hash))
+        .await
+        .expect("read timeout")
+        .expect("read ok")
+        .expect("the phone holds the photo");
+    assert_eq!(read, live, "the photo reads back byte-identically");
+
+    // From the linked history: the Download button pulls it from the laptop.
+    assert!(
+        !timeout(T, phone.has_file(before_hash))
+            .await
+            .expect("has_file timeout")
+            .expect("has_file ok"),
+        "a file from the transferred history is not held yet"
+    );
+    timeout(T, phone.fetch_file(ch.clone(), before_id))
+        .await
+        .expect("fetch timeout")
+        .expect("fetch ok");
+    wait_file_available(
+        &mut phone_events,
+        "phone fetches the earlier photo",
+        before_hash,
+    )
+    .await;
+
+    phone.shutdown().await;
+    laptop.handle.shutdown().await;
 }
 
 // ---------------------------------------------------------------------------
