@@ -23,7 +23,11 @@ Changing it needs **Manage space** (`ContextEdit::SetDepot`, checked by every me
   back to peers, see §5).
 - `retention_days` (1 to 365, default 30): files older than this are deleted even if a
   member never read them, EXCEPT files holding a commit (§6).
-- `max_mb` (16 to 65 536, default 512): the folder's size cap (§6).
+- `max_mb` (16 to 65 536, default 512): the size cap for MESSAGES (§6).
+- `media_mb` (0 to 65 536, default 1024): the FILE BUFFER's budget, apart from the message
+  cap (§9). `0` keeps files peer to peer only.
+- `media_file_mb` (1 to 300, default 100, at most `media_mb`): the largest file that goes
+  through the relay; bigger files travel only peer to peer.
 - The URL must be `https://` (plain `http://` only to loopback, for tests). Its `Debug`
   output never shows the password.
 
@@ -76,7 +80,9 @@ that remains.
 ```
 <root>/harmony-relay.txt                     plain note (what this folder is)
 <root>/<space tag>/w/<run>/<seq:016x>.hd     sealed FrameFile { writer, frames }
-<root>/<space tag>/a/<device tag>.hd         sealed AckFile { device, cursors, updated_ms }
+<root>/<space tag>/a/<device tag>.hd         sealed AckFile { device, cursors, media, updated_ms }
+<root>/<space tag>/m/<file tag>.hd           sealed MediaManifest { hash, size } (§9)
+<root>/<space tag>/m/<file tag>-<idx>.hd     sealed chunk idx of a buffered file (§9)
 ```
 
 - A **run** is one start of a runner (random 128-bit id). A run only ever appends files
@@ -282,3 +288,45 @@ records), turn the switch off.
 
 Residuals are in DEFERRED.md #120.
 
+## 9. Files through the relay
+
+A post carries only a file's `FileRef` (hash, size, name, type); the bytes come from the
+sender on demand, peer to peer. With only that, a member who was offline when a file was
+sent sees the post but cannot open the file until the sender is online at the same time.
+So the relay folder also holds a bounded FILE BUFFER (`harmony_depot::media`, runner
+`loop_state/depot_media.rs`).
+
+**Putting a file in.** After a post with a file (or a custom emoji's image) is sent, the
+sender's client queues the file if the space's relay takes it (`media_mb > 0` and the file
+is at most `media_file_mb`, `DepotConfig::carries_file`). A media job, separate from the
+message job so a large upload never holds up messages, cuts it into 3 MiB chunks, seals each
+under the space's seal key with its own path as AAD (a chunk cannot move to another file or
+position), uploads them, and writes the manifest LAST. The file's tag is a keyed hash of its
+content hash, so the server cannot match a buffered file to a known one. A file without a
+manifest is an upload in progress; one abandoned for a day is deleted.
+
+**The budget, and what goes first.** Files have their own budget (`media_mb`), apart from
+the message cap, so a file can never push out messages or membership changes. When a new
+file does not fit, the sender's client deletes the OLDEST buffered files until it does
+(`make_room`): recent files are the ones people are about to open, and older ones have had
+longer to reach everyone. A file bigger than the budget, or than `media_file_mb`, stays peer
+to peer only, so one large video cannot empty the buffer.
+
+**Getting a file out.** Every member's client polls the buffer (every 60 s with peers, 20 s
+in Relay only, and at once when a post with a file arrives through the relay) and downloads,
+one per job, the buffered files that a LIVE message of the space references and that it does
+not hold yet; a file someone clicks goes first. The bytes stream chunk by chunk into the blob
+store (`IrohTransport::import_blob_stream`), never whole in memory, with progress shown as for
+a peer download.
+
+**Deleting.** Each device's ack file lists the buffered files it holds (`AckFile::media`). A
+file goes once every device in the roster lists it, after the retention, or over the budget
+(oldest first), whichever comes first (`plan_media`, pure, every hour). After that, the file
+still comes from the sender (or any member's direct copy) when they are online.
+
+**Trust.** Anyone with the share link can delete or fill the buffer (availability, §7), and
+a former member still holds the seal key, so nothing read from the buffer is trusted: a
+client downloads only a hash a live message references, reads at most the largest file
+anyone may send, and keeps the bytes only if their BLAKE3 hash is that reference. A file that
+fails the check is deleted from the buffer and left alone for an hour; the post is not
+affected. Residuals are in DEFERRED.md #120.

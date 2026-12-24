@@ -47,6 +47,7 @@ pub(crate) mod admission;
 pub(crate) mod call;
 pub(crate) mod depot;
 pub(crate) mod depot_join;
+pub(crate) mod depot_media;
 mod files;
 pub(crate) mod invites;
 pub(crate) mod membership;
@@ -917,6 +918,7 @@ impl LoopState {
             },
             Internal::OverlayReady(space) => self.on_overlay_ready(space).await,
             Internal::DepotDone(result) => self.on_depot_done(engine, result).await,
+            Internal::DepotMediaDone(result) => self.on_depot_media_done(result),
             Internal::DepotJoinPolled(poll) => self.on_depot_join_polled(engine, *poll).await,
             Internal::DepotJoinScanned(result) => self.on_depot_join_scanned(engine, *result).await,
             Internal::DepotJoinClaimed(result) => self.on_depot_join_claimed(engine, *result).await,
@@ -1056,6 +1058,7 @@ impl LoopState {
         self.pump_mailbox(engine);
         // Relays: start a due exchange with each space's depot (detached).
         self.pump_depots(engine);
+        self.pump_depot_media(engine);
         // Joins through the relay folder (docs/relay.md §8): a pending join looks
         // for its Welcome; members answer requests left there.
         self.pump_depot_joins(engine);

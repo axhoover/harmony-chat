@@ -103,6 +103,7 @@ impl RunId {
 pub struct DepotKeys {
     seal: [u8; 32],
     device: [u8; 32],
+    pub(crate) media: [u8; 32],
     space: Tag,
 }
 
@@ -126,6 +127,7 @@ impl DepotKeys {
         Self {
             seal: blake3::derive_key("harmony-chat 2026-12-11 depot v1 seal key", topic_key),
             device: blake3::derive_key("harmony-chat 2026-12-11 depot v1 device tag", topic_key),
+            media: blake3::derive_key("harmony-chat 2026-12-24 depot v1 media tag", topic_key),
             space: Tag(first16(blake3::derive_key(
                 "harmony-chat 2026-12-11 depot v1 space folder",
                 topic_key,
@@ -325,6 +327,9 @@ pub struct FrameFile {
 pub struct AckFile {
     pub device: Tag,
     pub cursors: Vec<(RunId, u64)>,
+    /// The buffered FILES (`crate::media`) this device holds, by tag: a file
+    /// goes once every device of the space lists it.
+    pub media: Vec<Tag>,
     /// The writer's clock when written (display/debug only).
     pub updated_ms: u64,
 }
@@ -412,6 +417,7 @@ mod tests {
         let ack = AckFile {
             device: Tag([5; 16]),
             cursors: vec![(run, 3)],
+            media: vec![Tag([7; 16])],
             updated_ms: 9,
         };
         let sealed = k.seal_ack(&ack).expect("seal");

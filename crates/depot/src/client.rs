@@ -19,7 +19,7 @@ const MAX_FOREIGN_NAMES: usize = 5;
 
 /// A listed name we may join onto a path: one plain segment, nothing that could
 /// climb out of the folder or be read as a query.
-fn is_safe_name(name: &str) -> bool {
+pub(crate) fn is_safe_name(name: &str) -> bool {
     !name.is_empty()
         && name != "."
         && name != ".."
@@ -68,8 +68,8 @@ pub enum Fetched {
 /// One space's depot.
 #[derive(Clone)]
 pub struct DepotClient {
-    backend: Arc<dyn DepotBackend>,
-    keys: DepotKeys,
+    pub(crate) backend: Arc<dyn DepotBackend>,
+    pub(crate) keys: DepotKeys,
 }
 
 impl std::fmt::Debug for DepotClient {
@@ -107,7 +107,7 @@ impl DepotClient {
         self.make_dirs(Some(run)).await
     }
 
-    async fn make_dirs(&self, run: Option<&RunId>) -> Result<(), DepotError> {
+    pub(crate) async fn make_dirs(&self, run: Option<&RunId>) -> Result<(), DepotError> {
         self.backend.mkcol(&self.keys.space_dir()).await?;
         self.backend.mkcol(&self.keys.writers_dir()).await?;
         self.backend.mkcol(&self.keys.acks_dir()).await?;
@@ -490,6 +490,7 @@ mod tests {
         bob.write_ack(&AckFile {
             device: bob_dev,
             cursors: reader.cursors(),
+            media: Vec::new(),
             updated_ms: 0,
         })
         .await
@@ -498,6 +499,7 @@ mod tests {
             .write_ack(&AckFile {
                 device: alice_dev,
                 cursors: vec![(alice_run, 2)],
+                media: Vec::new(),
                 updated_ms: 0,
             })
             .await

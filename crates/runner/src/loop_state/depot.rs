@@ -126,6 +126,10 @@ pub(crate) struct DepotLink {
     commits: CommitFiles,
     /// The last upload was refused at the folder's size cap: prune at once.
     full: bool,
+    /// The file buffer (`depot_media`).
+    pub(crate) media: super::depot_media::MediaLink,
+    /// The buffered files our last ack listed.
+    acked_media: Vec<Tag>,
 }
 
 impl DepotLink {
@@ -141,6 +145,16 @@ impl DepotLink {
     /// so a member who missed the change to a new link can still learn it.
     pub(crate) fn failing(&self) -> bool {
         matches!(self.status, DepotStatus::Failing { .. })
+    }
+
+    /// The folder passed its checks and our folders exist (the file buffer
+    /// waits for this).
+    pub(crate) fn ready(&self) -> bool {
+        self.prepared
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub(crate) fn healthy(&self, now: Instant) -> bool {
@@ -161,6 +175,9 @@ impl DepotLink {
     }
 }
 
+/// What our ack file says: our read cursors and the buffered files we hold.
+type AckContents = (Vec<(RunId, u64)>, Vec<Tag>);
+
 /// What a job reports back.
 pub(crate) struct DepotJobResult {
     space: SpaceId,
@@ -170,7 +187,7 @@ pub(crate) struct DepotJobResult {
     uploaded: Option<u64>,
     listing: Option<(Listing, Option<u64>)>,
     fetched: Vec<(RunId, u64, Fetched)>,
-    acked: Option<Vec<(RunId, u64)>>,
+    acked: Option<AckContents>,
     pruned: bool,
     /// What pruning learned about expired files (replaces the link's map).
     commits: Option<CommitFiles>,
@@ -192,7 +209,7 @@ struct DepotJob {
     previous: Listing,
     reuse_listing: bool,
     reader: Reader,
-    ack: Option<Vec<(RunId, u64)>>,
+    ack: Option<AckContents>,
     max_bytes: u64,
     /// Who must read a file before it goes, the space's limits, and what
     /// earlier prunes learned. Used when a prune is due, or at once when the
@@ -260,15 +277,16 @@ impl DepotJob {
             let fetched = self.client.fetch(&run, seq).await?;
             out.fetched.push((run, seq, fetched));
         }
-        if let Some(cursors) = &self.ack {
+        if let Some((cursors, media)) = &self.ack {
             self.client
                 .write_ack(&AckFile {
                     device: self.device,
                     cursors: cursors.clone(),
+                    media: media.clone(),
                     updated_ms: now_ms(),
                 })
                 .await?;
-            out.acked = Some(cursors.clone());
+            out.acked = Some((cursors.clone(), media.clone()));
         }
         if let (true, Some(server_now)) = (self.prune_due || full.is_some(), server_now) {
             let (roster, policy, known) = &self.prune;
@@ -389,8 +407,11 @@ impl LoopState {
             status: DepotStatus::Connecting,
             commits: BTreeMap::new(),
             full: false,
+            media: super::depot_media::MediaLink::new(now),
+            acked_media: Vec::new(),
         };
         if let Some(old) = old {
+            link.media.carry_over(old.media);
             // Same run, new folder or login: keep numbering and what is queued.
             link.outbox = old.outbox;
             if let Some(upload) = old.upload {
@@ -536,6 +557,25 @@ impl LoopState {
         }]);
     }
 
+    /// Who must hold a file of `space`'s relay before it goes: every device in
+    /// the roster, and ours.
+    pub(crate) fn depot_roster<S: RunnerStore>(
+        &self,
+        engine: &Engine<S>,
+        space: &SpaceId,
+    ) -> BTreeSet<Tag> {
+        let Some(link) = self.depot.links.get(space) else {
+            return BTreeSet::new();
+        };
+        let keys = link.client.keys();
+        engine
+            .peer_devices(space)
+            .into_iter()
+            .map(|(d, _)| keys.device_tag(&d))
+            .chain(std::iter::once(link.device))
+            .collect()
+    }
+
     /// Start a job for every link that is due and idle. Called every tick.
     pub(crate) fn pump_depots<S: RunnerStore>(&mut self, engine: &Engine<S>) {
         for space in std::mem::take(&mut self.depot.dirty) {
@@ -553,18 +593,7 @@ impl LoopState {
             .map(|(s, _)| s.clone())
             .collect();
         for space in spaces {
-            let roster: BTreeSet<Tag> = {
-                let Some(link) = self.depot.links.get(&space) else {
-                    continue;
-                };
-                let keys = link.client.keys();
-                engine
-                    .peer_devices(&space)
-                    .into_iter()
-                    .map(|(d, _)| keys.device_tag(&d))
-                    .chain(std::iter::once(link.device))
-                    .collect()
-            };
+            let roster = self.depot_roster(engine, &space);
             let Some(link) = self.depot.links.get_mut(&space) else {
                 continue;
             };
@@ -596,7 +625,7 @@ impl LoopState {
                 link.next_seq += 1;
             }
             let ack_cursors = link.ack_cursors(run);
-            let ack_due = ack_cursors != link.acked
+            let ack_due = (ack_cursors != link.acked || link.media.held != link.acked_media)
                 && link
                     .last_ack
                     .is_none_or(|at| now.saturating_duration_since(at) >= DEPOT_ACK_INTERVAL);
@@ -627,7 +656,7 @@ impl LoopState {
                 previous: link.listing.clone(),
                 reuse_listing: link.polls % DEPOT_FULL_LIST_EVERY != 0,
                 reader: link.reader.clone(),
-                ack: ack_due.then_some(ack_cursors),
+                ack: ack_due.then(|| (ack_cursors, link.media.held.clone())),
                 max_bytes: link.config.max_bytes(),
                 prune,
                 prune_due,
@@ -678,8 +707,9 @@ impl LoopState {
                     }
                 }
             }
-            if let Some(acked) = &result.acked {
+            if let Some((acked, media)) = &result.acked {
                 link.acked = acked.clone();
+                link.acked_media = media.clone();
                 link.last_ack = Some(now);
             }
             if result.pruned {
@@ -789,7 +819,7 @@ impl LoopState {
             }
         }
         let offered = link.reader.offer();
-        let mut step = None;
+        let mut step: Option<EngineStep> = None;
         if !offered.is_empty() {
             let frames: Vec<DepotFrame> = offered
                 .iter()
@@ -816,6 +846,16 @@ impl LoopState {
         }
         link.reader.advance(&listing);
         link.listing = listing;
+        // A post with a file arrived through the relay: its sender may well be
+        // offline, so look in the file buffer now rather than at the next poll.
+        let has_file = step.as_ref().is_some_and(|step| {
+            step.events.iter().any(|event| {
+                matches!(event, EngineEvent::MessageReceived(m) if !m.content.file_refs().is_empty())
+            })
+        });
+        if has_file {
+            link.media.poke();
+        }
         step
     }
 }

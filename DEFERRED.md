@@ -1356,6 +1356,23 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        read them, so a long-absent device can catch up) until it is removed from the space or
        the size cap needs the room; the cap wins, so a device away while the folder was full
        may still be stranded and must catch up from a peer.
+     - **Files through the relay (docs/relay.md §9) are built, with these limits:**
+       - The upload queue is in memory: a file whose upload had not finished when the
+         sender quit is not resumed (its chunks are deleted as abandoned after a day). Only
+         the sender uploads; a member who later holds the file does not re-buffer an
+         evicted one.
+       - Every member's client downloads every buffered file a live message references (so
+         the copy can be deleted once all devices hold it). There is no per-device "only
+         small files" setting yet; a device that never downloads keeps a file buffered until
+         the retention or the budget removes it.
+       - Over the budget the OLDEST files go first (Alex agreed 2026-12-24). A member who was
+         away while many files were sent may find the early ones evicted; they then need the
+         sender online, as before.
+       - Anyone holding the share link can delete buffered files or fill the media folder
+         (availability). A former member still holds the seal key, so every download is
+         checked against the referencing post's BLAKE3 hash; a file that fails is deleted and
+         left alone for an hour.
+       - The budget binds Harmony clients only, like the message cap.
      - **A deleted space's relay is not cleaned up** (the folder stays until retention).
      - **The relay is per space, not per private channel** (each private channel is its own
        space and needs its own relay).

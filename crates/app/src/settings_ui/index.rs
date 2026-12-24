@@ -455,7 +455,9 @@ pub(crate) const ENTRIES: &[Entry] = &[
     e("relay-link", S::SpaceRelay, "Share link", "A Nextcloud folder share link with upload and editing allowed.", "nextcloud url link password public"),
     e("relay-mode", S::SpaceRelay, "Mode", "Relay and peers keeps working if the relay goes down. Relay only sends everything through the relay.", "mode peer p2p only both"),
     e("relay-retention", S::SpaceRelay, "Keep files for (days)", "Files are deleted once every member has read them, or after this many days. Membership changes are kept until every device has them, so a device away for longer can still catch up.", "retention days prune delete expire"),
-    e("relay-max", S::SpaceRelay, "Size limit (MB)", "Members stop writing at this size and delete the oldest files first. Set a Nextcloud quota as well: anyone holding the link can still fill the folder.", "size quota limit full space megabytes"),
+    e("relay-max", S::SpaceRelay, "Message limit (MB)", "Room for messages. Members stop writing at this size and delete the oldest messages first. Set a Nextcloud quota as well: anyone holding the link can still fill the folder.", "size quota limit full space megabytes"),
+    e("relay-media", S::SpaceRelay, "File buffer (MB)", "Room for attached files, apart from messages, so members who are offline can still open them. When a new file does not fit, the oldest files are deleted first. A file is deleted once every member's device has it. 0 sends files only peer to peer.", "files media photos videos attachments buffer storage megabytes"),
+    e("relay-media-file", S::SpaceRelay, "Largest file (MB)", "Bigger files travel only peer to peer, so one large video cannot empty the buffer.", "files media size limit largest video"),
     e("relay-advanced", S::SpaceRelay, "Other WebDAV server", "", "webdav login user password advanced"),
     e("relay-save", S::SpaceRelay, "Save", "Nothing is saved unless the folder holds only Harmony's files.", "test save remove"),
     // --- Space: danger zone ---

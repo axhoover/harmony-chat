@@ -434,7 +434,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 24) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 25) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -445,7 +445,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 14: relay joins (`JoinTicket.{relay, topic_check}`, relay-routed mailbox Welcomes and pending-add routes); 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
+  any change to `Message`/`Content` (stored as postcard). (= 15: the relay file buffer limits `DepotConfig::{media_mb, media_file_mb}` in the stored group context; 14: relay joins (`JoinTicket.{relay, topic_check}`, relay-routed mailbox Welcomes and pending-add routes); 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
   `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
@@ -646,6 +646,18 @@ that still binds new work:
   Anyone who sees a joiner's KeyPackage can welcome it into a FAKE group, so EVERY invite link
   carries `topic_check` (`RunnerHandle::invite_check`, `harmony_depot::topic_check`) and the
   joiner accepts a Welcome (direct or relay) only if its topic key matches (join kept pending).
+  **Files through the relay (protocol v25, docs/relay.md §9).** The folder also holds a FILE
+  BUFFER (`harmony_depot::media`, runner `loop_state/depot_media.rs`, its own detached job so a
+  big upload never holds up messages): the sender puts each sent file there in sealed 3 MiB
+  chunks plus a manifest written LAST, and every member's client downloads the buffered files
+  a live message of the space references. Its budget (`DepotConfig::media_mb`, 0 = off) is
+  APART from the message cap so files never push out messages or commits; a file over
+  `media_file_mb` stays peer to peer; over the budget the OLDEST files go first (Alex,
+  2026-12-24); a file goes once every roster device lists it in its ack (`AckFile::media`),
+  or after the retention. NEVER trust a buffered file: download only a hash a live message
+  references, stream it into the blob store (`IrohTransport::import_blob_stream`), keep it
+  only if its BLAKE3 hash matches, and delete one that fails (a former member still has the
+  seal key). Avatar/file bytes still never ride gossip, store-and-forward or a record.
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
   `Invite { version, space, secret, name, contacts, relay, topic_check }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so

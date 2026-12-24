@@ -257,6 +257,7 @@ mod tests {
                 ack: Some(AckFile {
                     device,
                     cursors: cursors.to_vec(),
+                    media: Vec::new(),
                     updated_ms: 0,
                 }),
                 modified_ms: Some(modified),

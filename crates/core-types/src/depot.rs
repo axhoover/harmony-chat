@@ -32,6 +32,15 @@ pub const MIN_DEPOT_MAX_MB: u32 = 16;
 pub const MAX_DEPOT_MAX_MB: u32 = 65_536;
 /// The default size cap, in MiB.
 pub const DEFAULT_DEPOT_MAX_MB: u32 = 512;
+/// Largest MEDIA budget of a space's depot, in MiB (64 GiB). `0` turns files
+/// through the relay off.
+pub const MAX_DEPOT_MEDIA_MB: u32 = 65_536;
+/// The default media budget, in MiB.
+pub const DEFAULT_DEPOT_MEDIA_MB: u32 = 1024;
+/// Largest "largest file" setting, in MiB: the largest file anyone may send.
+pub const MAX_DEPOT_MEDIA_FILE_MB: u32 = (crate::MAX_FILE_BYTES / (1024 * 1024)) as u32;
+/// The default largest file the relay carries, in MiB.
+pub const DEFAULT_DEPOT_MEDIA_FILE_MB: u32 = 100;
 
 /// How a space with a depot moves its messages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -68,8 +77,19 @@ pub struct DepotConfig {
     /// device away for longer must still be able to follow the group).
     pub retention_days: u16,
     /// The folder's size cap in MiB: members' clients stop writing at it and
-    /// delete the oldest files to get under it.
+    /// delete the oldest files to get under it. Counts messages only: files
+    /// have their own budget ([`Self::media_mb`]).
     pub max_mb: u32,
+    /// The MEDIA budget in MiB: how much room attached files may take in the
+    /// folder (`0` = files never go through the relay). When a new file does
+    /// not fit, the OLDEST files are deleted to make room; a file is also
+    /// deleted once every device of the space holds it, or after the retention.
+    /// Kept apart from [`Self::max_mb`] so files never push out messages or
+    /// membership changes.
+    pub media_mb: u32,
+    /// The largest file, in MiB, that goes through the relay (bigger ones
+    /// travel only peer to peer), so one big file cannot empty the buffer.
+    pub media_file_mb: u32,
 }
 
 impl std::fmt::Debug for DepotConfig {
@@ -85,6 +105,8 @@ impl std::fmt::Debug for DepotConfig {
             .field("mode", &self.mode)
             .field("retention_days", &self.retention_days)
             .field("max_mb", &self.max_mb)
+            .field("media_mb", &self.media_mb)
+            .field("media_file_mb", &self.media_file_mb)
             .finish()
     }
 }
@@ -111,6 +133,12 @@ pub enum DepotConfigError {
     Retention,
     #[error("the size limit must be {MIN_DEPOT_MAX_MB} to {MAX_DEPOT_MAX_MB} MB")]
     MaxSize,
+    #[error("the file buffer must be 0 (off) to {MAX_DEPOT_MEDIA_MB} MB")]
+    MediaSize,
+    #[error(
+        "the largest file must be 1 to {MAX_DEPOT_MEDIA_FILE_MB} MB, and no bigger than the file buffer"
+    )]
+    MediaFileSize,
 }
 
 impl DepotConfig {
@@ -123,12 +151,28 @@ impl DepotConfig {
             mode: DepotMode::default(),
             retention_days: DEFAULT_DEPOT_RETENTION_DAYS,
             max_mb: DEFAULT_DEPOT_MAX_MB,
+            media_mb: DEFAULT_DEPOT_MEDIA_MB,
+            media_file_mb: DEFAULT_DEPOT_MEDIA_FILE_MB,
         }
     }
 
     /// The size cap in bytes.
     pub fn max_bytes(&self) -> u64 {
         u64::from(self.max_mb) * 1024 * 1024
+    }
+
+    /// The media budget in bytes (`0`: files do not go through the relay).
+    pub fn media_bytes(&self) -> u64 {
+        u64::from(self.media_mb) * 1024 * 1024
+    }
+
+    /// Whether a file of `size` bytes goes through the relay: files are on,
+    /// and it fits both the largest-file limit and the budget.
+    pub fn carries_file(&self, size: u64) -> bool {
+        size > 0
+            && self.media_mb > 0
+            && size <= u64::from(self.media_file_mb) * 1024 * 1024
+            && size <= self.media_bytes()
     }
 
     /// Check the limits and the URL's shape (no network).
@@ -153,6 +197,14 @@ impl DepotConfig {
         }
         if !(MIN_DEPOT_MAX_MB..=MAX_DEPOT_MAX_MB).contains(&self.max_mb) {
             return Err(DepotConfigError::MaxSize);
+        }
+        if self.media_mb > MAX_DEPOT_MEDIA_MB {
+            return Err(DepotConfigError::MediaSize);
+        }
+        if !(1..=MAX_DEPOT_MEDIA_FILE_MB).contains(&self.media_file_mb)
+            || (self.media_mb > 0 && self.media_file_mb > self.media_mb)
+        {
+            return Err(DepotConfigError::MediaFileSize);
         }
         let (scheme, rest) = self.url.split_once("://").ok_or(DepotConfigError::Scheme)?;
         let authority = rest.split('/').next().unwrap_or_default();
@@ -311,8 +363,7 @@ pub fn nextcloud_share_config(link: &str, share_password: &str) -> Option<DepotC
         username: "anonymous".into(),
         password: share_password.to_string(),
         mode: DepotMode::default(),
-        retention_days: DEFAULT_DEPOT_RETENTION_DAYS,
-        max_mb: DEFAULT_DEPOT_MAX_MB,
+        ..DepotConfig::new("")
     };
     config.validate().ok().map(|()| config)
 }
@@ -410,6 +461,35 @@ mod tests {
         config.max_mb = DEFAULT_DEPOT_MAX_MB;
         config.password = "x".repeat(MAX_DEPOT_PASSWORD_BYTES + 1);
         assert_eq!(config.validate(), Err(DepotConfigError::TooLong));
+    }
+
+    #[test]
+    fn the_media_budget_and_largest_file_are_bounded() {
+        const MB: u64 = 1024 * 1024;
+        let mut config = DepotConfig::new("https://h/d");
+        assert_eq!(config.validate(), Ok(()));
+        assert!(config.carries_file(1));
+        assert!(config.carries_file(u64::from(DEFAULT_DEPOT_MEDIA_FILE_MB) * MB));
+        assert!(!config.carries_file(u64::from(DEFAULT_DEPOT_MEDIA_FILE_MB) * MB + 1));
+        assert!(!config.carries_file(0));
+        config.media_mb = MAX_DEPOT_MEDIA_MB + 1;
+        assert_eq!(config.validate(), Err(DepotConfigError::MediaSize));
+        // A largest file bigger than the buffer could never fit.
+        config.media_mb = 50;
+        config.media_file_mb = 51;
+        assert_eq!(config.validate(), Err(DepotConfigError::MediaFileSize));
+        config.media_file_mb = 0;
+        assert_eq!(config.validate(), Err(DepotConfigError::MediaFileSize));
+        config.media_file_mb = MAX_DEPOT_MEDIA_FILE_MB + 1;
+        config.media_mb = MAX_DEPOT_MEDIA_MB;
+        assert_eq!(config.validate(), Err(DepotConfigError::MediaFileSize));
+        config.media_file_mb = MAX_DEPOT_MEDIA_FILE_MB;
+        assert_eq!(config.validate(), Ok(()));
+        assert!(config.carries_file(crate::MAX_FILE_BYTES));
+        // Files off: nothing goes through the relay, whatever the largest file says.
+        config.media_mb = 0;
+        assert_eq!(config.validate(), Ok(()));
+        assert!(!config.carries_file(1));
     }
 
     #[test]
