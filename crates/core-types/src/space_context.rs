@@ -359,7 +359,10 @@ impl SpaceContext {
 
     /// Check every limit. A context that fails is never committed by this build.
     pub fn validate(&self) -> Result<(), SpaceContextError> {
-        self.meta.validate()?;
+        // A direct conversation has no name or other metadata (checked below).
+        if self.direct.is_none() {
+            self.meta.validate()?;
+        }
         if self.invites.len() > MAX_INVITES {
             return Err(SpaceContextError::TooManyInvites);
         }
@@ -401,7 +404,8 @@ impl SpaceContext {
         }
         if let Some(direct) = &self.direct {
             direct.validate()?;
-            let bare = self.invites.is_empty()
+            let bare = self.meta == SpaceMeta::default()
+                && self.invites.is_empty()
                 && self.approved.is_empty()
                 && self.roles.is_empty()
                 && self.depot.is_none()

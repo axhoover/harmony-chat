@@ -301,6 +301,7 @@ impl<S: EngineStore> Engine<S> {
             .delete_membership(MembershipSlot::JoinTicket, space)?;
         let mut step = EngineStep::default();
         step.events.push(EngineEvent::SpaceLeft(space.clone()));
+        self.forget_direct(space, &mut step)?;
         Ok(step)
     }
 

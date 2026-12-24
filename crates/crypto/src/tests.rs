@@ -1699,7 +1699,10 @@ fn carrier_key_is_shared_by_members_and_keeps_the_previous_epoch() {
     let (next, fresh) = group_a.carrier_key().expect("fresh");
     assert_eq!(next, epoch + 1);
     assert_ne!(*fresh, *key_a);
-    let old = group_a.carrier_key_at(epoch).expect("lookup").expect("kept");
+    let old = group_a
+        .carrier_key_at(epoch)
+        .expect("lookup")
+        .expect("kept");
     assert_eq!(*old, *key_a);
     assert!(group_a.carrier_key_at(epoch + 5).expect("lookup").is_none());
     // The carrier key differs from the signal key's label: distinct secrets.
@@ -1712,11 +1715,17 @@ fn carried_bodies_open_only_under_their_key_and_aad() {
     let b = Peer::new(2);
     let (group_a, _group_b) = two_member_group(&a, &b);
     let key = [7u8; 32];
-    let one = group_a.seal_carried_body(&key, b"aad", b"hello").expect("seal");
-    let two = group_a.seal_carried_body(&key, b"aad", b"hello").expect("seal");
+    let one = group_a
+        .seal_carried_body(&key, b"aad", b"hello")
+        .expect("seal");
+    let two = group_a
+        .seal_carried_body(&key, b"aad", b"hello")
+        .expect("seal");
     assert_ne!(one, two, "a fresh nonce each time");
     assert_eq!(
-        open_carried_body(&key, b"aad", &one).expect("open").as_slice(),
+        open_carried_body(&key, b"aad", &one)
+            .expect("open")
+            .as_slice(),
         b"hello"
     );
     assert!(open_carried_body(&[8u8; 32], b"aad", &one).is_err());

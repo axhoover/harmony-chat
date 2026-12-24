@@ -46,7 +46,7 @@ pub(super) const KIND_ACCOUNT: u32 = 2; // body = postcard(AccountAnnounce)
 /// derive travel: the author is the MLS sender, the space is the arrival group,
 /// and the id is computed from the rest (see the module docs). Append fields to the
 /// end only.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct WireMessage {
     pub(super) time: SendTime,
     pub(super) lifetime_ms: Option<u64>,

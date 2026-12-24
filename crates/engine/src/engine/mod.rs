@@ -663,6 +663,13 @@ pub struct Engine<S> {
     /// ([`harmony_store::MembershipSlot::Departures`]) so a restart of the designated member still
     /// removes them: the `Leave` op that marked them is never re-processed.
     departing: HashMap<SpaceId, BTreeSet<SignatureKey>>,
+    /// Direct conversations and requests (docs/direct-messages.md), durable in
+    /// [`harmony_store::MembershipSlot::Direct`].
+    direct: BTreeMap<SpaceId, direct::DirectRecord>,
+    /// Who may reach us directly, as the host decides.
+    direct_policy: direct::DirectPolicy,
+    /// In-memory routing state for direct envelopes.
+    direct_rt: direct::DirectRuntime,
     config: EngineConfig,
 }
 
@@ -719,6 +726,7 @@ impl<S: EngineStore> Engine<S> {
         let mut clock = LamportClock::new();
         let mut spaces = HashMap::new();
         let departing = departures::load_all(&store)?;
+        let direct = direct::load_records(&store)?;
         // Joins still waiting for a Welcome (DEFERRED.md #8). A space that also
         // has group state is a join that completed; group state wins.
         for (space, joining) in lifecycle::load_pending_joins(&store)? {
@@ -828,6 +836,9 @@ impl<S: EngineStore> Engine<S> {
             dirty_groups: BTreeSet::new(),
             batch_saved: BTreeSet::new(),
             departing,
+            direct,
+            direct_policy: direct::DirectPolicy::default(),
+            direct_rt: direct::DirectRuntime::default(),
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified
@@ -1343,7 +1354,13 @@ mod codec;
 mod commit;
 mod departures;
 mod depot;
+mod direct;
 pub use depot::{depot_frame_is_commit, DepotApplied, DepotFrame, DEPOT_COMMIT_WINDOW_MS};
+pub use direct::{
+    DirectPolicy, DirectStatus, DirectSummary, JOIN_ASK_RESEND_MS, MAX_DIRECT_OUTBOX,
+    MAX_DIRECT_ROUTES, MAX_REQUEST_ITEMS, MAX_REQUEST_ITEM_BYTES, REQUEST_EXPIRY_MS,
+    REQUEST_RESEND_MS, SIBLING_NOTICE_INTERVAL_MS,
+};
 mod inbound;
 mod lifecycle;
 mod ops;
