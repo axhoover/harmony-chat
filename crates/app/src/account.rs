@@ -41,6 +41,7 @@ pub(crate) fn decode_link_code(text: &str) -> Result<LinkCode, String> {
 // === Stay signed in ===
 
 /// The service name entries live under in the OS secret store.
+#[cfg(not(target_os = "ios"))]
 const KEYCHAIN_SERVICE: &str = "harmony-chat";
 
 /// Where "stay signed in" keeps its secret.
