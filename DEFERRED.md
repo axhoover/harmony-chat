@@ -1440,4 +1440,18 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      - **Spaces founded before protocol 26** do not grant `SEND_DIRECT_MESSAGES` to everyone (their
        stored role table predates the bit), so requests through them need an owner to turn it on.
      - **Carrier metadata:** route members see envelope sizes and times, and which envelopes share
-       a tag within one UTC day on one route (docs/direct-messages.md §6).
+       a tag within one UTC day on one route; a gossip neighbour sees which endpoint first sent an
+       envelope (docs/direct-messages.md §7).
+     - **The direct lane can be flushed.** A route member can fill the anonymous 8 MiB per-space
+       lane with junk that carries valid proofs and push out every pending envelope (oldest
+       first), and can make every member try up to 16 X-Wing decapsulations per Request-lane
+       envelope. Envelopes already ride gossip, so one is at most 256 KiB; a per-neighbour rate
+       limit or a fair share per source endpoint would bound this. Live delivery and the relay
+       folder are not affected by the lane (the folder has its own cap, `max_mb`).
+     - **K never rotates.** A device removed from the conversation (revoked, stolen) keeps the
+       key, so it can still compute the daily tags and the borrowed folder's names and keep
+       seeing sizes and timing (not content: the MLS group moved on) for the conversation's life.
+       Rotating K needs a new conversation id or a K carried in the group context.
+     - **Previous-epoch proofs.** A member just removed from a route space can still make valid
+       carrier proofs under the previous epoch's key until the next commit (the same grace as
+       signals); it can only spend carrier buffer space.

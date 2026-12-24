@@ -1292,9 +1292,10 @@ impl LoopState {
                 Some((&harmony_engine::TAG_RELAY, _)) if relay_only => return,
                 // A direct conversation's envelope (docs/direct-messages.md) is
                 // kept in the folder too, whole, so the other person gets it
-                // with nobody else online. Its send outcome stays with gossip.
+                // with nobody else online, under a writer that names no device.
+                // Its send outcome stays with gossip.
                 Some((&harmony_engine::TAG_DIRECT, _)) => {
-                    self.depot_enqueue(&space, &out.frame, None);
+                    self.depot_enqueue_envelope(&space, &out.frame);
                 }
                 _ => {}
             }
