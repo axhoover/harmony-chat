@@ -11,8 +11,9 @@
 use dioxus::prelude::*;
 use harmony_core_types::{
     nextcloud_share_config, ContextEdit, DepotConfig, DepotMode, Permissions, SpaceId,
-    DEFAULT_DEPOT_MAX_MB, DEFAULT_DEPOT_RETENTION_DAYS, MAX_DEPOT_MAX_MB, MAX_DEPOT_RETENTION_DAYS,
-    MIN_DEPOT_MAX_MB, MIN_DEPOT_RETENTION_DAYS,
+    DEFAULT_DEPOT_MAX_MB, DEFAULT_DEPOT_MEDIA_FILE_MB, DEFAULT_DEPOT_MEDIA_MB,
+    DEFAULT_DEPOT_RETENTION_DAYS, MAX_DEPOT_MAX_MB, MAX_DEPOT_MEDIA_FILE_MB, MAX_DEPOT_MEDIA_MB,
+    MAX_DEPOT_RETENTION_DAYS, MIN_DEPOT_MAX_MB, MIN_DEPOT_RETENTION_DAYS,
 };
 use harmony_engine::DepotStatus;
 
@@ -21,14 +22,92 @@ use super::{ctl, Block, Row, SectionBlock};
 use crate::roles_ui;
 use crate::state::Ui;
 
+/// The relay's limits as typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Limits {
+    pub(crate) retention_days: u16,
+    pub(crate) max_mb: u32,
+    /// The file buffer; 0 = files do not go through the relay.
+    pub(crate) media_mb: u32,
+    pub(crate) media_file_mb: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            retention_days: DEFAULT_DEPOT_RETENTION_DAYS,
+            max_mb: DEFAULT_DEPOT_MAX_MB,
+            media_mb: DEFAULT_DEPOT_MEDIA_MB,
+            media_file_mb: DEFAULT_DEPOT_MEDIA_FILE_MB,
+        }
+    }
+}
+
+impl Limits {
+    fn of(config: &DepotConfig) -> Self {
+        Self {
+            retention_days: config.retention_days,
+            max_mb: config.max_mb,
+            media_mb: config.media_mb,
+            media_file_mb: config.media_file_mb,
+        }
+    }
+
+    /// Parse the four fields, or say what is wrong (pure, tested).
+    pub(crate) fn parse(
+        days: &str,
+        max_mb: &str,
+        media_mb: &str,
+        file_mb: &str,
+    ) -> Result<Self, String> {
+        let retention_days = match days.trim().parse::<u16>() {
+            Ok(d) if (MIN_DEPOT_RETENTION_DAYS..=MAX_DEPOT_RETENTION_DAYS).contains(&d) => d,
+            _ => {
+                return Err(format!(
+                    "Keep files for {MIN_DEPOT_RETENTION_DAYS} to {MAX_DEPOT_RETENTION_DAYS} days."
+                ))
+            }
+        };
+        let max_mb = match max_mb.trim().parse::<u32>() {
+            Ok(m) if (MIN_DEPOT_MAX_MB..=MAX_DEPOT_MAX_MB).contains(&m) => m,
+            _ => {
+                return Err(format!(
+                    "The message limit must be {MIN_DEPOT_MAX_MB} to {MAX_DEPOT_MAX_MB} MB."
+                ))
+            }
+        };
+        let media_mb = match media_mb.trim().parse::<u32>() {
+            Ok(m) if m <= MAX_DEPOT_MEDIA_MB => m,
+            _ => {
+                return Err(format!(
+                    "The file buffer must be 0 (off) to {MAX_DEPOT_MEDIA_MB} MB."
+                ))
+            }
+        };
+        let media_file_mb = match file_mb.trim().parse::<u32>() {
+            Ok(m) if (1..=MAX_DEPOT_MEDIA_FILE_MB).contains(&m) && (media_mb == 0 || m <= media_mb) => m,
+            _ => {
+                return Err(format!(
+                    "The largest file must be 1 to {MAX_DEPOT_MEDIA_FILE_MB} MB, and no bigger than the file buffer."
+                ))
+            }
+        };
+        Ok(Self {
+            retention_days,
+            max_mb,
+            media_mb,
+            media_file_mb,
+        })
+    }
+}
+
 /// What the person typed, turned into a config (pure, tested).
 pub(crate) fn config_from_form(
     link: &str,
     link_password: &str,
     advanced: Option<(&str, &str, &str)>,
     mode: DepotMode,
-    retention_days: u16,
-    max_mb: u32,
+    limits: Limits,
     current: Option<&DepotConfig>,
 ) -> Result<DepotConfig, String> {
     let mut config =
@@ -51,8 +130,10 @@ pub(crate) fn config_from_form(
             return Err("Paste the folder's share link first.".into());
         };
     config.mode = mode;
-    config.retention_days = retention_days;
-    config.max_mb = max_mb;
+    config.retention_days = limits.retention_days;
+    config.max_mb = limits.max_mb;
+    config.media_mb = limits.media_mb;
+    config.media_file_mb = limits.media_file_mb;
     config.validate().map_err(|e| e.to_string())?;
     Ok(config)
 }
@@ -94,20 +175,27 @@ pub(crate) fn RelaySection(space: SpaceId) -> Element {
     let initial_mode = current
         .as_ref()
         .map_or(DepotMode::DepotAndPeers, |c| c.mode);
-    let initial_days = current
-        .as_ref()
-        .map_or(DEFAULT_DEPOT_RETENTION_DAYS, |c| c.retention_days);
+    let initial = current.as_ref().map_or_else(Limits::default, Limits::of);
     let mut mode = use_signal(|| initial_mode);
-    let mut days = use_signal(|| initial_days.to_string());
-    let initial_mb = current.as_ref().map_or(DEFAULT_DEPOT_MAX_MB, |c| c.max_mb);
-    let mut max_mb = use_signal(|| initial_mb.to_string());
+    let mut days = use_signal(|| initial.retention_days.to_string());
+    let mut max_mb = use_signal(|| initial.max_mb.to_string());
+    let mut media_mb = use_signal(|| initial.media_mb.to_string());
+    let mut media_file_mb = use_signal(|| initial.media_file_mb.to_string());
     let mut message = use_signal(String::new);
     let mut busy = use_signal(|| false);
 
     let status_line = status_text(status.as_ref(), current.is_some());
     let where_line = current.as_ref().map(|c| {
+        let files = if c.media_mb == 0 {
+            "files only peer to peer".to_string()
+        } else {
+            format!(
+                "files up to {} MB in a {} MB buffer",
+                c.media_file_mb, c.media_mb
+            )
+        };
         format!(
-            "Relay at {} · {} · files kept up to {} days · at most {} MB",
+            "Relay at {} · {} · kept up to {} days · messages at most {} MB · {files}",
             c.host(),
             mode_label(c.mode),
             c.retention_days,
@@ -121,21 +209,15 @@ pub(crate) fn RelaySection(space: SpaceId) -> Element {
         let Some(session) = ui.session.peek().clone() else {
             return;
         };
-        let retention = match days.peek().trim().parse::<u16>() {
-            Ok(d) if (MIN_DEPOT_RETENTION_DAYS..=MAX_DEPOT_RETENTION_DAYS).contains(&d) => d,
-            _ => {
-                message.set(format!(
-                    "Keep files for {MIN_DEPOT_RETENTION_DAYS} to {MAX_DEPOT_RETENTION_DAYS} days."
-                ));
-                return;
-            }
-        };
-        let cap = match max_mb.peek().trim().parse::<u32>() {
-            Ok(m) if (MIN_DEPOT_MAX_MB..=MAX_DEPOT_MAX_MB).contains(&m) => m,
-            _ => {
-                message.set(format!(
-                    "The size limit must be {MIN_DEPOT_MAX_MB} to {MAX_DEPOT_MAX_MB} MB."
-                ));
+        let limits = match Limits::parse(
+            &days.peek(),
+            &max_mb.peek(),
+            &media_mb.peek(),
+            &media_file_mb.peek(),
+        ) {
+            Ok(limits) => limits,
+            Err(e) => {
+                message.set(e);
                 return;
             }
         };
@@ -153,8 +235,7 @@ pub(crate) fn RelaySection(space: SpaceId) -> Element {
                 .as_ref()
                 .map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str())),
             *mode.peek(),
-            retention,
-            cap,
+            limits,
             saved.as_ref(),
         ) {
             Ok(config) => config,
@@ -294,6 +375,26 @@ pub(crate) fn RelaySection(space: SpaceId) -> Element {
                         oninput: move |e| max_mb.set(e.value()),
                     }
                 }
+                Row { id: "relay-media",
+                    input {
+                        id: ctl("relay-media"),
+                        r#type: "number",
+                        min: "0",
+                        max: "{MAX_DEPOT_MEDIA_MB}",
+                        value: "{media_mb}",
+                        oninput: move |e| media_mb.set(e.value()),
+                    }
+                }
+                Row { id: "relay-media-file",
+                    input {
+                        id: ctl("relay-media-file"),
+                        r#type: "number",
+                        min: "1",
+                        max: "{MAX_DEPOT_MEDIA_FILE_MB}",
+                        value: "{media_file_mb}",
+                        oninput: move |e| media_file_mb.set(e.value()),
+                    }
+                }
                 Block { id: "relay-advanced",
                     label { class: "relay-check",
                         input {
@@ -374,8 +475,10 @@ mod tests {
             "pw",
             None,
             DepotMode::DepotOnly,
-            7,
-            DEFAULT_DEPOT_MAX_MB,
+            Limits {
+                retention_days: 7,
+                ..Limits::default()
+            },
             None,
         )
         .expect("config");
@@ -400,8 +503,10 @@ mod tests {
                 "app-pw",
             )),
             DepotMode::DepotAndPeers,
-            30,
-            DEFAULT_DEPOT_MAX_MB,
+            Limits {
+                retention_days: 30,
+                ..Limits::default()
+            },
             None,
         )
         .expect_err("refused");
@@ -411,8 +516,10 @@ mod tests {
             "",
             None,
             DepotMode::DepotAndPeers,
-            30,
-            DEFAULT_DEPOT_MAX_MB,
+            Limits {
+                retention_days: 30,
+                ..Limits::default()
+            },
             None
         )
         .is_err());
@@ -421,8 +528,10 @@ mod tests {
             "",
             None,
             DepotMode::DepotAndPeers,
-            30,
-            DEFAULT_DEPOT_MAX_MB,
+            Limits {
+                retention_days: 30,
+                ..Limits::default()
+            },
             None
         )
         .is_err());
@@ -436,14 +545,43 @@ mod tests {
             "",
             None,
             DepotMode::DepotOnly,
-            9,
-            DEFAULT_DEPOT_MAX_MB,
+            Limits {
+                retention_days: 9,
+                ..Limits::default()
+            },
             Some(&saved),
         )
         .expect("config");
         assert_eq!(config.url, saved.url);
         assert_eq!(config.mode, DepotMode::DepotOnly);
         assert_eq!(config.retention_days, 9);
+    }
+
+    #[test]
+    fn limits_parse_and_reach_the_config() {
+        let limits = Limits::parse("7", "64", "0", "300").expect("files off");
+        assert_eq!(limits.media_mb, 0);
+        let limits = Limits::parse(" 30 ", "512", "2048", "250").expect("limits");
+        let config = config_from_form(
+            "https://c.example.com/s/AbC",
+            "",
+            None,
+            DepotMode::DepotAndPeers,
+            limits,
+            None,
+        )
+        .expect("config");
+        assert_eq!((config.media_mb, config.media_file_mb), (2048, 250));
+        assert!(Limits::parse("30", "512", "100", "101").is_err());
+        assert!(Limits::parse("30", "512", "1024", "0").is_err());
+        assert!(Limits::parse("30", "512", "1024", "301").is_err());
+        assert!(Limits::parse("30", "512", "-1", "10").is_err());
+        assert!(Limits::parse("0", "512", "1024", "10").is_err());
+        assert!(Limits::parse("30", "8", "1024", "10").is_err());
+        assert_eq!(
+            Limits::parse("30", "512", "1024", "100"),
+            Ok(Limits::default())
+        );
     }
 
     #[test]

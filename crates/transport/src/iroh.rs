@@ -599,6 +599,35 @@ impl IrohTransport {
         Ok(hash)
     }
 
+    /// Import a blob from a stream of byte chunks (the relay's file buffer,
+    /// `docs/relay.md` §9) WITHOUT holding the whole file in memory, returning
+    /// iroh's content hash (the BLAKE3 of the bytes). The caller compares it to
+    /// the hash it expected: a blob that does not match is left untagged and
+    /// unprotected, so the store's GC reclaims it. The import ends when the
+    /// sender side of `chunks` is dropped.
+    pub async fn import_blob_stream(
+        &self,
+        chunks: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    ) -> Result<[u8; 32], TransportError> {
+        let stream = futures_lite::stream::unfold(chunks, |mut chunks| async move {
+            chunks
+                .recv()
+                .await
+                .map(|chunk| (Ok::<_, std::io::Error>(bytes::Bytes::from(chunk)), chunks))
+        });
+        let tag = self
+            .blobs
+            .blobs()
+            .add_stream(stream)
+            .await
+            .temp_tag()
+            .await
+            .map_err(|e| TransportError::Blob(e.to_string()))?;
+        let hash = *tag.hash().as_bytes();
+        drop(tag);
+        Ok(hash)
+    }
+
     /// Replace the GC keep-set: the blob hashes the durable store's garbage
     /// collector must PROTECT on its next run. Everything else is reclaimed. The
     /// host recomputes this (files referenced by a live message + avatars) and calls
