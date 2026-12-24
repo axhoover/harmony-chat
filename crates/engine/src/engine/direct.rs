@@ -1455,11 +1455,25 @@ impl<S: EngineStore> Engine<S> {
                 }
                 self.save_record(conversation)?;
                 // Our first messages again, over the group: the other side drops
-                // the copies it already took from the request.
+                // the copies it already took from the request. They were
+                // delivered (the peer accepted the request that carried them),
+                // so they count as sent, and the re-send reports nothing: it may
+                // go out before any route can confirm it (no peer, the
+                // conversation's relay link not open yet).
                 let me = self.me.clone();
                 for wire in &first {
                     let id = message_of(&me, conversation, wire).id;
-                    step.append(self.resend_unbatched(conversation, &id, now_ms)?);
+                    let mut resent = self.resend_unbatched(conversation, &id, now_ms)?;
+                    for effect in &mut resent.effects {
+                        if let crate::types::Effect::Broadcast(out) = effect {
+                            out.origin = None;
+                        }
+                    }
+                    step.append(resent);
+                    step.events.push(EngineEvent::MessageSent {
+                        space: conversation.clone(),
+                        message: id,
+                    });
                 }
                 self.flush_outbox(conversation, now_ms, step)?;
                 self.push_direct_changed(conversation, step);

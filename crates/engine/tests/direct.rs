@@ -258,8 +258,13 @@ fn a_request_is_accepted_and_both_sides_talk() {
     pump(&mut [&mut a, &mut b], 1, accept, t + 1);
     assert_eq!(texts(&b, &DM), vec!["hi bob"]);
     // The add settles and the Welcome reaches Alice.
-    tick_all(&mut [&mut a, &mut b], t + 5_000);
+    let settled = tick_all(&mut [&mut a, &mut b], t + 5_000);
     assert_eq!(status(&a, &DM), Some(DirectStatus::Active));
+    // The request delivered "hi bob": it counts as sent on Alice's side even
+    // with nobody to confirm its re-send over the group.
+    let first = a.engine.history(&DM).unwrap()[0].id.clone();
+    assert!(settled[0].iter().any(|e| matches!(e,
+        EngineEvent::MessageSent { space, message } if space == &DM && message == &first)));
     assert_eq!(status(&b, &DM), Some(DirectStatus::Active));
 
     let reply = b
