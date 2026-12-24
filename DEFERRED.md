@@ -1420,15 +1420,14 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 ## Direct messages (see docs/direct-messages.md)
 
 123. **Direct messages, part 1 (protocol 26) leaves these for later:**
-     - **No relay-folder lane.** Envelopes ride gossip and the in-memory direct lane of route
-       members (14 days, 8 MiB per space); the WebDAV relay does not keep them yet (planned:
-       a `d/` lane with its own budget, deleted on a delivered receipt). Until then two people
-       who are never online with a third member of a shared space wait for an overlap.
+     - **Relay folder: no budget of its own.** Envelopes share the route folder's message cap,
+       and a conversation's frames and files use the borrowed folder's caps (`max_mb`, `media_mb`)
+       like a space would; nothing reserves room for direct messages or deletes an envelope on a
+       delivered receipt. A conversation also polls the folder like a space does (one more link
+       per conversation).
      - **No delivered / read receipts** (planned `KIND_RECEIPT`); "sent" means it reached a
        live overlay of a route space, as for space messages.
-     - **No attachments.** The relay file buffer is keyed from a SPACE's topic key, which other
-       members hold; DM files need a per-file key. Calls and screen share are not offered in a
-       conversation either.
+     - **Calls and screen share** are not offered in a conversation.
      - **No personal relay folder** for notes to self between one's own devices; with no shared
        space with another of one's devices a note stays on this device.
      - **The block list is local** (`DirectPolicy`, kept by the app) and is not synced across

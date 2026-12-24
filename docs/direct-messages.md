@@ -14,7 +14,8 @@ Code: `crates/engine/src/engine/direct.rs` (the protocol), `crates/crypto/src/di
 (the request seal and the carried-body AEAD), `crates/crypto/src/signal.rs` (the per-epoch
 carrier key), `crates/relay` (the direct lane), `crates/runner/src/loop_state/direct.rs`
 (routing). Tests: `crates/engine/tests/direct.rs`, `crates/runner/tests/runner.rs`
-(`a_direct_conversation_rides_the_shared_space`). Design record:
+(`a_direct_conversation_rides_the_shared_space`), `crates/runner/tests/relay.rs`
+(`a_direct_conversation_uses_the_shared_relay_while_nobody_is_online`). Design record:
 https://claude.ai/artifact/19eJ2SRpSN3Ld9hmEqiJ7m.
 
 ## 1. A conversation is a space
@@ -123,7 +124,31 @@ A note to self (`start_direct` with our own account) is created at once and join
 devices the same way. It is carried only through spaces where another device of ours is a
 member.
 
-## 5. The runner and the app
+## 5. Through a relay folder
+
+Two people who are never online at the same time, with no third member of a shared space
+online either, still reach each other when a shared space has a relay folder (docs/relay.md):
+
+- **Envelopes** sent on a route that has a relay are also uploaded to that route's folder,
+  whole (`TAG_DIRECT ‖ envelope`, under the route's own seal; an MLS frame starts `0x00 0x01`,
+  so the two never collide). Every member's reader hands them to `process_direct_envelope`
+  (`Engine::apply_depot_frames`). This carries requests and Welcomes, which exist before the
+  conversation has a folder of its own.
+- **The conversation's own folder.** Once a conversation is active it BORROWS the relay of
+  its first route that has one (`Engine::direct_relay`): the runner opens a relay link for the
+  conversation's space id on that WebDAV folder, under keys derived from the conversation key
+  K (`DepotKeys::derive(K)`), so it gets its own directory, its own writer runs, acks from the
+  conversation's devices only, and its own FILE BUFFER (docs/relay.md §9). Its MLS frames go
+  there as in any space with a relay (the upload confirms a send), and every file sent in the
+  conversation is buffered there, so files reach an offline peer, or one's own other device for
+  a note to self. Route members who hold the share link see one more sealed directory they
+  cannot open (and could delete: availability, as for any relay).
+- **Old envelopes.** An envelope read from a folder or a catch-up batch may be from an epoch of
+  the route whose carrier key we no longer hold. Its proof then cannot be checked, so we do not
+  carry it on, but we still read it if it is ours: the body authenticates under K and a request
+  under its signature.
+
+## 6. The runner and the app
 
 The runner parks every effect naming a conversation (`Effect::Broadcast`, a Welcome or
 KeyPackage) in `drain`, and after each loop handler hands them to `Engine::route_direct`,
@@ -137,7 +162,7 @@ ordinary `send_op` / `history_page` on the conversation id. Events: `DirectChang
 `DirectRemoved { conversation }`, `DirectWaiting { conversation, message }`. The policy is not
 persisted by the engine: the app keeps it and sets it at every start.
 
-## 6. What carriers and others learn
+## 7. What carriers and others learn
 
 - A carrier (member of a route space) sees that SOME member sent an envelope of some size at
   some time on that space, and, within one UTC day, which envelopes share a tag. It cannot read

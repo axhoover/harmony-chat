@@ -696,6 +696,10 @@ that still binds new work:
   their own account. No shared space left: frames wait in the record's outbox
   (`DirectWaiting`) and go when there is one again (Alex chose this "pause", 2026-12-24).
   `RunnerHandle::spaces` leaves conversations out; they get no beats or catch-up of their own.
+  With a relay on a route, envelopes are also uploaded to that folder, and an active conversation
+  BORROWS that relay under keys derived from K (`Engine::direct_relay`; its own directory, acks and
+  file buffer), so messages and files reach someone who is never online with anyone. An envelope
+  whose route epoch we no longer hold a carrier key for is read if it is ours, never carried on.
   Never give a conversation a topic of its own or put K, a request or a body anywhere a route
   member can read it.
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
