@@ -119,6 +119,9 @@ fn OverviewSection(space: SpaceId) -> Element {
                     dd { "{connection}" }
                 }
             }
+            Row { id: "space-icon",
+                crate::space_admin::SpaceIconPicker { key: "{space.to_hex()}", space: space.clone() }
+            }
             Block { id: "space-profile",
                 crate::space_admin::SpaceProfileForm { key: "{space.to_hex()}", space: space.clone() }
             }
