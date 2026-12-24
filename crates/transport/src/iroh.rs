@@ -25,6 +25,7 @@ use iroh_blobs::store::{GcConfig, ProtectCb, ProtectOutcome};
 use iroh_blobs::{BlobsProtocol, Hash};
 use iroh_gossip::api::{Event, GossipSender};
 use iroh_gossip::net::Gossip;
+#[cfg(not(target_os = "ios"))]
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use tokio::sync::{mpsc, watch};
 
@@ -1183,19 +1184,33 @@ pub(crate) async fn bind_endpoint(
         // `presets::N0` already binds all interfaces, enables the n0 public
         // relays (`default_relay_mode`), and wires DNS/pkarr address lookup
         // for dial-by-EndpointId. We add mDNS so same-LAN peers also find
-        // each other directly.
-        NetMode::Internet => Endpoint::builder(presets::N0)
-            .secret_key(secret_key)
-            // Post-quantum hybrid key exchange first (see `pq_tls`); classical
-            // groups only as a fallback for non-harmony relay/pkarr servers.
-            .crypto_provider(crate::pq_tls::crypto_provider())
-            .alpns(alpns)
-            .address_lookup(MdnsAddressLookup::builder())
-            .bind()
-            .await
-            .map_err(|e| TransportError::Bind(Box::new(e)))?,
+        // each other directly (not on iOS: see `with_local_discovery`).
+        NetMode::Internet => with_local_discovery(
+            Endpoint::builder(presets::N0)
+                .secret_key(secret_key)
+                // Post-quantum hybrid key exchange first (see `pq_tls`); classical
+                // groups only as a fallback for non-harmony relay/pkarr servers.
+                .crypto_provider(crate::pq_tls::crypto_provider())
+                .alpns(alpns),
+        )
+        .bind()
+        .await
+        .map_err(|e| TransportError::Bind(Box::new(e)))?,
     };
     Ok(endpoint)
+}
+
+/// Adds mDNS address lookup, so peers on the same network find each other directly.
+#[cfg(not(target_os = "ios"))]
+fn with_local_discovery(builder: iroh::endpoint::Builder) -> iroh::endpoint::Builder {
+    builder.address_lookup(MdnsAddressLookup::builder())
+}
+
+/// On iOS mDNS stays off: it sends raw multicast, which an iPhone app may do only with
+/// Apple's restricted multicast entitlement. DNS/pkarr lookup and the relays still work.
+#[cfg(target_os = "ios")]
+fn with_local_discovery(builder: iroh::endpoint::Builder) -> iroh::endpoint::Builder {
+    builder
 }
 
 /// This endpoint's dialable address (see [`IrohTransport::local_peer_addr`]).

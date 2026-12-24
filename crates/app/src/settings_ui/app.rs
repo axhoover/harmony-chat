@@ -43,7 +43,7 @@ pub(crate) fn AppearanceSection() -> Element {
     let import_css = move |_| {
         let mut custom_css = ui.custom_css;
         spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new()
+            let Some(file) = crate::file_dialog::AsyncFileDialog::new()
                 .add_filter("CSS", &["css"])
                 .set_title("Import a custom stylesheet")
                 .pick_file()
@@ -87,7 +87,7 @@ pub(crate) fn AppearanceSection() -> Element {
             ("harmony-custom.css", ui.custom_css.peek().clone())
         };
         spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new()
+            let Some(file) = crate::file_dialog::AsyncFileDialog::new()
                 .add_filter("CSS", &["css"])
                 .set_file_name(suggested)
                 .set_title("Save stylesheet")
@@ -731,7 +731,7 @@ pub(crate) fn AdvancedSection() -> Element {
                                 let Ok(bytes) = serde_json::to_vec_pretty(&snapshot) else {
                                     return;
                                 };
-                                let Some(file) = rfd::AsyncFileDialog::new()
+                                let Some(file) = crate::file_dialog::AsyncFileDialog::new()
                                     .add_filter("Harmony settings", &["json"])
                                     .set_file_name("harmony-settings.json")
                                     .set_title("Export settings")
@@ -752,7 +752,7 @@ pub(crate) fn AdvancedSection() -> Element {
                         class: "btn-ghost",
                         onclick: move |_| {
                             spawn(async move {
-                                let Some(file) = rfd::AsyncFileDialog::new()
+                                let Some(file) = crate::file_dialog::AsyncFileDialog::new()
                                     .add_filter("Harmony settings", &["json"])
                                     .set_title("Import settings")
                                     .pick_file()

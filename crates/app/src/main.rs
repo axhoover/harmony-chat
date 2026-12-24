@@ -79,17 +79,30 @@ use settings::{CallIndicatorStyle, Settings, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_
 /// the old webview-only path "worked on Mac" but not Windows). On the rare native
 /// failure, falls back to the webview API so macOS still copies. Call from an event
 /// handler (the fallback's `spawn` needs a reactive scope).
+#[cfg(not(target_os = "ios"))]
 fn copy_to_clipboard(text: String) {
     match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(&text)) {
         Ok(()) => {}
         Err(e) => {
             tracing::warn!(error = %e, "native clipboard copy failed; trying webview clipboard");
-            spawn(async move {
-                let js = format!("navigator.clipboard.writeText({text:?})");
-                let _ = document::eval(&js).await;
-            });
+            copy_with_webview(text);
         }
     }
+}
+
+/// iOS: `arboard` has no iOS backend, and WKWebView's clipboard API works when called
+/// from a tap, which is where every copy starts.
+#[cfg(target_os = "ios")]
+fn copy_to_clipboard(text: String) {
+    copy_with_webview(text);
+}
+
+/// Copy through the webview's `navigator.clipboard`.
+fn copy_with_webview(text: String) {
+    spawn(async move {
+        let js = format!("navigator.clipboard.writeText({text:?})");
+        let _ = document::eval(&js).await;
+    });
 }
 
 /// The bundled stylesheet (palette + layout). `asset!` embeds it; the desktop
@@ -153,26 +166,53 @@ fn main() {
         .with_inner_size(LogicalSize::new(1280.0, 800.0))
         .with_min_inner_size(LogicalSize::new(760.0, 480.0));
 
+    let config = Config::new()
+        .with_window(window)
+        // The loop's LAST event (window closed, Cmd+Q, SIGTERM): stop the
+        // runner so it says goodbye before the process exits.
+        .with_custom_event_handler(|event, _| {
+            if matches!(event, dioxus::desktop::tao::event::Event::LoopDestroyed) {
+                quit::stop_runner_blocking();
+            }
+        });
+    // iPhone (docs/ios.md): the page runs edge to edge and `ios.css` keeps it inside the
+    // safe area and above the keyboard. The window sizes above are ignored on iOS.
+    #[cfg(target_os = "ios")]
+    let config = config.with_custom_head(IOS_HEAD.to_string());
+
     dioxus::LaunchBuilder::desktop()
-        .with_cfg(
-            Config::new()
-                .with_window(window)
-                // The loop's LAST event (window closed, Cmd+Q, SIGTERM): stop the
-                // runner so it says goodbye before the process exits.
-                .with_custom_event_handler(|event, _| {
-                    if matches!(event, dioxus::desktop::tao::event::Event::LoopDestroyed) {
-                        quit::stop_runner_blocking();
-                    }
-                }),
-        )
+        .with_cfg(config)
         .launch(App);
 }
+
+/// Extra `<head>` for the iPhone build: an edge-to-edge viewport (`viewport-fit=cover`, so
+/// `env(safe-area-inset-*)` has values), the `data-platform="ios"` hook the iOS styles key
+/// off, and `--keyboard-inset`, how much of the window the on-screen keyboard covers (from
+/// `visualViewport`, which WKWebView shrinks when the keyboard opens).
+#[cfg(target_os = "ios")]
+const IOS_HEAD: &str = r#"<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<script>
+(() => {
+  const root = document.documentElement;
+  root.dataset.platform = "ios";
+  const vv = window.visualViewport;
+  if (!vv) return;
+  const update = () => {
+    const covered = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
+    root.style.setProperty("--keyboard-inset", covered + "px");
+    if (vv.offsetTop > 0) window.scrollTo(0, 0);
+  };
+  vv.addEventListener("resize", update);
+  vv.addEventListener("scroll", update);
+})();
+</script>"#;
 
 // ============================================================================
 // App-wide reactive state (a bundle of signals shared via context)
 // ============================================================================
 
 mod file_asset;
+mod file_dialog;
 mod helpers;
 mod media_prep;
 mod roles_ui;
@@ -410,6 +450,25 @@ fn App() -> Element {
         while let Ok(name) = eval.recv::<String>().await {
             if let Some(action) = keyboard::Action::parse(&name) {
                 keyboard::run(ui, action);
+            }
+        }
+    });
+
+    // iPhone (docs/ios.md): iOS suspends the app seconds after it leaves the screen, so
+    // say goodbye then (peers show us offline at once, not after the staleness sweep)
+    // and beat online again on return. A desktop app stays online while it runs.
+    #[cfg(target_os = "ios")]
+    use_future(move || async move {
+        let mut eval = document::eval(
+            r#"document.addEventListener("visibilitychange", () =>
+                   dioxus.send(document.visibilityState === "visible"));"#,
+        );
+        while let Ok(visible) = eval.recv::<bool>().await {
+            let Some(session) = ui.session.peek().clone() else {
+                continue;
+            };
+            if let Err(e) = session.handle.set_foreground(visible).await {
+                tracing::warn!(error = %e, visible, "could not tell the runner about the app's visibility");
             }
         }
     });
@@ -4232,7 +4291,7 @@ async fn add_custom_emoji_from_dialog(
     handle: harmony_runner::RunnerHandle,
     space: SpaceId,
 ) {
-    let Some(file) = rfd::AsyncFileDialog::new()
+    let Some(file) = crate::file_dialog::AsyncFileDialog::new()
         .set_title("Add a custom emoji")
         .add_filter("Image", &["png", "gif", "webp", "jpg", "jpeg"])
         .pick_file()
@@ -5976,7 +6035,7 @@ fn save_file_to_disk(ui: Ui, hash: [u8; 32], name: String, size: u64) {
     };
     spawn(async move {
         // Ask for the destination FIRST, so a cancel does no disk work at all.
-        let Some(handle) = rfd::AsyncFileDialog::new()
+        let Some(handle) = crate::file_dialog::AsyncFileDialog::new()
             .set_file_name(&name)
             .set_title("Save file")
             .save_file()
@@ -6439,7 +6498,7 @@ fn Composer(space: SpaceId) -> Element {
         let channel = channel_in_view_now(ui, &space);
         let lifetime = ui.settings.peek().message_lifetime_ms;
         spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new()
+            let Some(file) = crate::file_dialog::AsyncFileDialog::new()
                 .set_title("Attach a file")
                 .pick_file()
                 .await

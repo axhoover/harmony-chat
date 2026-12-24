@@ -45,10 +45,6 @@ directories = "=6.0.0"
 base64 = "=0.22.1"
 postcard = { version = "=1.1.3", features = ["use-std"] }
 
-# Native "Choose image…" file dialog for the own-profile avatar picker. Pinned to
-# the version dioxus-desktop already pulls in (no new tree); we use only its async
-# dialog (`AsyncFileDialog`) so the picker never blocks the render thread.
-rfd = "=0.17.2"
 
 # Local-time message timestamps (display only), replacing the unmaintained chrono
 # (RUSTSEC-2026-0543). Default features read the system time zone (and bundle the tz
@@ -103,12 +99,22 @@ harmony-updater.workspace = true
 # live in the crate, the runner drives the loop, and the app renders the resulting fMP4
 # segments via `<video>`/MSE. The render machinery (Part C) imports nothing protocol-y.
 harmony-screen.workspace = true
+zeroize = "1.9.0"
+qrcode = { version = "0.15", default-features = false }
+
+# Desktop-only OS integrations. iOS has no backend for these (the iPhone build uses the
+# webview clipboard, a file stub until the photo picker lands, a file for "stay signed
+# in", and no OS notifications yet): see docs/ios.md.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+# Native "Choose image…" file dialog for the own-profile avatar picker. Pinned to
+# the version dioxus-desktop already pulls in (no new tree); we use only its async
+# dialog (`AsyncFileDialog`) so the picker never blocks the render thread.
+rfd = "=0.17.2"
+# The native clipboard (see `copy_to_clipboard`).
 arboard = { version = "3.6.1", default-features = false }
 # "Stay signed in" (identity v2, DEFERRED #98): the OS secret store (macOS
 # Keychain, Windows Credential Manager, Linux Secret Service over pure-Rust zbus).
 keyring = "4.2.0"
-zeroize = "1.9.0"
-qrcode = { version = "0.15", default-features = false }
 # OS notifications for new messages (Settings → Notifications): D-Bus over the zbus 5
 # keyring already uses on Linux/BSD, NSUserNotification on macOS, WinRT toasts on Windows.
 # 4.18.0, not 4.19: 4.19 moves to zbus 6, which would put a second zbus in the tree.

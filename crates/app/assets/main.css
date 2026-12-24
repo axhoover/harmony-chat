@@ -6414,6 +6414,35 @@ kbd {
   white-space: nowrap;
 }
 
+/* ============================================================================
+   iPhone (docs/ios.md). `main.rs` sets data-platform="ios" and an edge-to-edge
+   viewport on iOS only, so none of this applies on the desktop. The app root fills
+   the safe area (clear of the notch, the status bar and the home indicator) and
+   stops above the on-screen keyboard; the narrow-window layout above does the rest.
+   ============================================================================ */
+html[data-platform="ios"] .app-root {
+  position: fixed;
+  top: env(safe-area-inset-top);
+  right: env(safe-area-inset-right);
+  bottom: max(env(safe-area-inset-bottom), var(--keyboard-inset, 0px));
+  left: env(safe-area-inset-left);
+  width: auto;
+  height: auto;
+  overflow: hidden;
+  /* A transform makes this box the containing block of every `position: fixed` child
+     (drawers, scrims, dialogs), so they stay inside the safe area too. */
+  transform: translateZ(0);
+}
+html[data-platform="ios"] .gate,
+html[data-platform="ios"] .shell,
+html[data-platform="ios"] .participant-screen.fullscreen-video {
+  height: 100%;
+}
+html[data-platform="ios"] .participant-screen.fullscreen-video { width: 100%; }
+/* No rubber-band bounce of the whole page; lists inside still scroll. */
+html[data-platform="ios"],
+html[data-platform="ios"] body { overscroll-behavior: none; }
+
 /* A space's picture (SpaceMeta::icon): fills the rail icon, keeping its shape. */
 .space-icon.has-picture {
   background: var(--surface-2);
