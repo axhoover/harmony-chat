@@ -621,3 +621,28 @@ fn a_conversation_admits_only_its_two_accounts_and_never_changes() {
     .validate()
     .is_err());
 }
+
+/// A context stored before `SpaceContext::direct` existed (v0.3.0) still
+/// decodes, as a space that is not a conversation, so existing data survives
+/// the update without a schema bump.
+#[test]
+fn a_context_from_before_direct_messages_still_decodes() {
+    use harmony_core_types::SpaceContext;
+    use harmony_engine::{decode_space_context, encode_space_context};
+    let mut context = SpaceContext::new("club".into());
+    context.approved.push(IdentityId([5; 32]));
+    let mut old = encode_space_context(&context).expect("encode");
+    // The new field is last: an absent `direct` is one 0x00 byte at the end.
+    assert_eq!(old.pop(), Some(0));
+    assert_eq!(decode_space_context(&old).expect("old decodes"), context);
+    // A conversation's context keeps its parties.
+    let dm = SpaceContext {
+        direct: Some(harmony_core_types::DirectParties::new(
+            &IdentityId([1; 32]),
+            &IdentityId([2; 32]),
+        )),
+        ..SpaceContext::default()
+    };
+    let bytes = encode_space_context(&dm).expect("encode");
+    assert_eq!(decode_space_context(&bytes).expect("decodes"), dm);
+}

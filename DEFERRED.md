@@ -1438,5 +1438,7 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        (the guard allows any party), which ends the conversation for them; there is no UI for it.
      - **Crossing requests** settle on the smaller id only when each side's request reaches the
        other; a request lost on one side leaves two conversations until it is re-sent (6 h).
+     - **Spaces founded before protocol 26** do not grant `SEND_DIRECT_MESSAGES` to everyone (their
+       stored role table predates the bit), so requests through them need an owner to turn it on.
      - **Carrier metadata:** route members see envelope sizes and times, and which envelopes share
        a tag within one UTC day on one route (docs/direct-messages.md §6).
