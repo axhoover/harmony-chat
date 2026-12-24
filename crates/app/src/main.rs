@@ -255,7 +255,7 @@ fn App() -> Element {
         members: use_signal(HashMap::new),
         presence: use_signal(HashMap::new),
         member_status: use_signal(HashMap::new),
-        offline_notices: use_signal(HashMap::new),
+        feed_notices: use_signal(HashMap::new),
         files_held: use_signal(HashSet::new),
         file_state: use_signal(HashMap::new),
         notice: use_signal(|| None),
@@ -1378,7 +1378,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.members.write().remove(&space);
                 ui.presence.write().remove(&space);
                 ui.member_status.write().remove(&space);
-                ui.offline_notices.write().remove(&space);
+                ui.feed_notices.write().remove(&space);
                 ui.connections.write().remove(&space);
                 ui.syncing.write().remove(&space);
                 ui.applying.write().remove(&space);
@@ -1552,34 +1552,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 {
                     watching::on_share_changed(ui, &space, &identity, false);
                 }
-                // Were they ONLINE before this event? (Read before the insert below.)
-                // Only a genuine online→offline transition surfaces the offline notice;
-                // a first-ever "offline" sighting (e.g. an opening goodbye) does not.
-                let was_online = ui
-                    .presence
-                    .peek()
-                    .get(&space)
-                    .and_then(|m| m.get(&identity))
-                    .copied();
                 // A peer that drops offline can no longer be in a call (it may have
                 // crashed without sending a Leave). Evict it from every call set so a
                 // phantom participant does not linger in the indicator count.
                 if !online {
-                    // Subtle, once-per-transition "X went offline" feed line. ONLY on a
-                    // real online→offline flip (no spam): a member we never saw online
-                    // gets no line, and a repeat offline event (presence is flip-only,
-                    // but be defensive) gets none either. Offline only — no "online" line.
-                    if was_online == Some(true) {
-                        ui.offline_notices
-                            .write()
-                            .entry(space.clone())
-                            .or_default()
-                            .push(OfflineNotice {
-                                wall_clock_ms: screen::now_ms(),
-                                identity: identity.clone(),
-                                kind: NoticeKind::WentOffline,
-                            });
-                    }
                     let mut map = ui.call_participants.write();
                     for set in map.values_mut() {
                         set.remove(&identity);
@@ -5045,15 +5021,15 @@ fn Feed() -> Element {
     // messages, and cloning them on every render cost more than folding them.
     let messages = ui.messages.read();
     let list: &[Message] = messages.get(&space).map_or(&[], Vec::as_slice);
-    let notices = ui.offline_notices.read();
-    let offline_notices: &[OfflineNotice] = notices.get(&space).map_or(&[], Vec::as_slice);
+    let notices = ui.feed_notices.read();
+    let feed_notices: &[FeedNotice] = notices.get(&space).map_or(&[], Vec::as_slice);
     let models = ui.models.read();
     let empty_model = harmony_model::SpaceModel::default();
     let model = models.get(&space).unwrap_or(&empty_model);
     let channel = channel_in_view(&ui.selected_channel.read(), &models, &space);
-    // "X went offline" notices are space-wide; they show in #general.
-    let offline_notices = if channel.is_general() {
-        offline_notices
+    // Local feed notices are space-wide; they show in #general.
+    let feed_notices = if channel.is_general() {
+        feed_notices
     } else {
         &[]
     };
@@ -5084,7 +5060,7 @@ fn Feed() -> Element {
         &settings.status,
         &ui.profiles.read(),
         &ui.send_status.read(),
-        offline_notices,
+        feed_notices,
         channel,
         first_shown,
         feed::today(),
@@ -7636,7 +7612,7 @@ fn open_invite(ui: Ui, space: SpaceId) {
 }
 
 /// Add a local feed notice about `identity` (redesign R7) to every space we know
-/// them in. Session-only, like the "went offline" lines.
+/// them in. Session-only, never logged or sent.
 /// Members who left `space` (or were removed) still hold its relay share link:
 /// tell the members who can replace it (docs/relay.md §7). Local feed lines only.
 fn note_relay_link_holders(ui: Ui, space: &SpaceId, before: &[IdentityId]) {
@@ -7656,11 +7632,11 @@ fn note_relay_link_holders(ui: Ui, space: &SpaceId, before: &[IdentityId]) {
         return;
     }
     let now = screen::now_ms();
-    let mut notices = ui.offline_notices;
+    let mut notices = ui.feed_notices;
     let mut notices = notices.write();
     let lines = notices.entry(space.clone()).or_default();
     for identity in gone {
-        lines.push(OfflineNotice {
+        lines.push(FeedNotice {
             wall_clock_ms: now,
             identity,
             kind: NoticeKind::RelayLinkHeld,
@@ -7690,10 +7666,10 @@ fn push_member_notice(ui: Ui, identity: &IdentityId, kind: NoticeKind) {
         .map(|(space, _)| space.clone())
         .collect();
     let now = screen::now_ms();
-    let mut notices = ui.offline_notices;
+    let mut notices = ui.feed_notices;
     let mut notices = notices.write();
     for space in spaces {
-        notices.entry(space).or_default().push(OfflineNotice {
+        notices.entry(space).or_default().push(FeedNotice {
             wall_clock_ms: now,
             identity: identity.clone(),
             kind,
@@ -8377,7 +8353,7 @@ fn feed_scroll_js(force: bool) -> String {
 /// Only messages at index `>= first_shown` in `list` produce items (the feed window,
 /// see [`FEED_WINDOW_MESSAGES`]); earlier ones still feed the call-state, reaction and
 /// reply-preview folds, so a shown line renders exactly as it would in a full build.
-/// Offline notices timed before the first shown message are dropped with them.
+/// Local feed notices timed before the first shown message are dropped with them.
 /// Whether `message` is a line of `channel`'s feed: a post in that channel, a call
 /// line of that (voice) channel's call, or (in `#general` only) a "left the space"
 /// line or an unsupported-message placeholder. Edits, deletes, reactions, emoji, channel changes, pins and votes are
@@ -8424,7 +8400,7 @@ fn feed_window_start(list: &[Message], channel: &ChannelId, window: usize) -> (u
 }
 
 // A pure render fold over many independent display inputs (the local profile fields,
-// the profile/send-status maps, and the local offline notices); bundling them into a
+// the profile/send-status maps, and the local feed notices); bundling them into a
 // struct would not make the call sites clearer.
 #[allow(clippy::too_many_arguments)]
 fn build_feed(
@@ -8437,7 +8413,7 @@ fn build_feed(
     my_status: &str,
     profiles: &HashMap<IdentityId, ProfileView>,
     send_status: &HashMap<MessageId, SendStatus>,
-    offline_notices: &[OfflineNotice],
+    feed_notices: &[FeedNotice],
     channel: ChannelId,
     first_shown: usize,
     today: Option<jiff::civil::Date>,
@@ -8466,10 +8442,10 @@ fn build_feed(
         }
         current_day = Some(current_day.map_or(day, |d| d.max(day)));
     };
-    // LOCAL "X went offline" notices to interleave by wall-clock time (sorted
+    // LOCAL feed notices (account events) to interleave by wall-clock time (sorted
     // defensively; appended in arrival order, so already ~increasing). Folded in as
     // grey system lines exactly like the call open/close lines.
-    let mut notices: Vec<&OfflineNotice> = offline_notices.iter().collect();
+    let mut notices: Vec<&FeedNotice> = feed_notices.iter().collect();
     notices.sort_by_key(|n| n.wall_clock_ms);
     let mut notice_idx = 0usize;
 
@@ -8494,7 +8470,7 @@ fn build_feed(
     for (index, message) in list.iter().enumerate() {
         // Outside the feed window: fold state only, emit nothing (see doc).
         let shown = index >= first_shown;
-        // Flush any offline notices that belong before this message in the timeline.
+        // Flush any feed notices that belong before this message in the timeline.
         while notice_idx < notices.len()
             && notices[notice_idx].wall_clock_ms <= message.time.wall_clock_ms
         {
@@ -8715,8 +8691,8 @@ fn build_feed(
             lines: vec![line],
         }));
     }
-    // Any offline notices after the last loaded message (the common case: a peer went
-    // offline "now") trail the feed in order.
+    // Any feed notices after the last loaded message (the common case: an account
+    // event "now") trail the feed in order.
     while notice_idx < notices.len() {
         let n = notices[notice_idx];
         day_break(&mut items, &mut current_author, n.wall_clock_ms);
@@ -9166,7 +9142,7 @@ mod tests {
         assert!(!group.lines[1].revise.edited);
     }
 
-    /// `build_feed` interleaves LOCAL "X went offline" notices as grey system lines by
+    /// `build_feed` interleaves LOCAL feed notices as grey system lines by
     /// wall-clock time: one whose stamp falls between two messages lands between them,
     /// and one stamped after the last message trails the feed.
     /// Account events (R7) render as their own lines, and only a fork is a warning.
@@ -9174,7 +9150,7 @@ mod tests {
     fn build_feed_shows_account_notices_and_flags_forks() {
         let me = IdentityId([9; 32]);
         let list = vec![msg(1_000, 1, 1, "hi")];
-        let notice = |kind| OfflineNotice {
+        let notice = |kind| FeedNotice {
             wall_clock_ms: 2_000,
             identity: IdentityId([1; 32]),
             kind,
@@ -9218,23 +9194,23 @@ mod tests {
     }
 
     #[test]
-    fn build_feed_interleaves_offline_notices() {
+    fn build_feed_interleaves_feed_notices() {
         let me = IdentityId([9; 32]);
         let profiles = HashMap::new();
         let send_status = HashMap::new();
         let list = vec![msg(1_000, 1, 1, "first"), msg(3_000, 2, 1, "second")];
         let notices = vec![
             // Between the two messages (1_000 < 2_000 < 3_000).
-            OfflineNotice {
+            FeedNotice {
                 wall_clock_ms: 2_000,
                 identity: IdentityId([1; 32]),
-                kind: NoticeKind::WentOffline,
+                kind: NoticeKind::DevicesRemoved(1),
             },
             // After the last message -> trails the feed.
-            OfflineNotice {
+            FeedNotice {
                 wall_clock_ms: 9_000,
                 identity: IdentityId([1; 32]),
-                kind: NoticeKind::WentOffline,
+                kind: NoticeKind::DevicesRemoved(1),
             },
         ];
         let items = build_feed(
@@ -9260,8 +9236,10 @@ mod tests {
                 FeedItem::Group(_) | FeedItem::Day { .. } | FeedItem::New => None,
             })
             .collect();
-        assert_eq!(systems.len(), 2, "both offline notices surface");
-        assert!(systems.iter().all(|s| s.ends_with("went offline")));
+        assert_eq!(systems.len(), 2, "both notices surface");
+        assert!(systems
+            .iter()
+            .all(|s| s.ends_with("signed out one of their devices")));
         // The mid-timeline notice splits the two messages into TWO author groups (it
         // breaks grouping); the trailing notice comes after the second group.
         let kinds: Vec<&str> = items
@@ -9346,7 +9324,7 @@ mod tests {
     }
 
     /// The feed window (`first_shown`): messages before it emit NOTHING (no lines,
-    /// no call lines, no earlier offline notices), yet still drive the folds, so the
+    /// no call lines, no earlier feed notices), yet still drive the folds, so the
     /// shown tail renders exactly as in a full build. Item keys are identical in both
     /// builds, so sliding the window never re-keys a still-shown item.
     #[test]
@@ -9369,16 +9347,16 @@ mod tests {
         ];
         let notices = vec![
             // Before the window: dropped with the hidden messages.
-            OfflineNotice {
+            FeedNotice {
                 wall_clock_ms: 1_500,
                 identity: IdentityId([1; 32]),
-                kind: NoticeKind::WentOffline,
+                kind: NoticeKind::DevicesRemoved(1),
             },
             // Inside the window: kept.
-            OfflineNotice {
+            FeedNotice {
                 wall_clock_ms: 5_500,
                 identity: IdentityId([1; 32]),
-                kind: NoticeKind::WentOffline,
+                kind: NoticeKind::DevicesRemoved(1),
             },
         ];
         let build = |first| {
@@ -9416,7 +9394,7 @@ mod tests {
                 "group:1".to_string(),
                 "Call ended".to_string(),
                 format!(
-                    "{} went offline",
+                    "{} signed out one of their devices",
                     profile::short_label(&IdentityId([1; 32]))
                 ),
                 "group:1".to_string(),

@@ -163,25 +163,22 @@ pub(crate) struct StatusView {
     pub(crate) custom: String,
 }
 
-/// A LOCAL, ephemeral "X went offline" feed notice (presence-status milestone): one is
-/// appended when a member we had seen ONLINE transitions to offline. Not a message and
-/// never propagated — it lives only in this client's session. `identity` is resolved to
+/// A LOCAL, ephemeral feed notice about a member's account (redesign R7): a rotated
+/// root, signed-out devices, a fork, a departed member still holding the relay link.
+/// Presence changes get NO line (Alex, 2026-12-24). Not a message and never propagated — it lives only in this client's session. `identity` is resolved to
 /// the current display name at render time (rename-safe); `wall_clock_ms` positions it
 /// in the feed timeline.
 #[derive(Clone, PartialEq)]
-pub(crate) struct OfflineNotice {
+pub(crate) struct FeedNotice {
     pub(crate) wall_clock_ms: u64,
     pub(crate) identity: IdentityId,
-    /// What happened. Besides "went offline", the account events of a member
-    /// (redesign R7) use the same local, session-only feed line.
+    /// What happened.
     pub(crate) kind: NoticeKind,
 }
 
 /// The kind of a local feed notice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NoticeKind {
-    /// The member's presence flipped from online to offline.
-    WentOffline,
     /// The member's account root key was rotated (a recovery, or a planned rotation).
     KeyChanged,
     /// The account root of a member we had VERIFIED was rotated, so the mark was
@@ -201,7 +198,6 @@ impl NoticeKind {
     /// The feed text for a member named `name`.
     pub(crate) fn text(self, name: &str) -> String {
         match self {
-            NoticeKind::WentOffline => format!("{name} went offline"),
             NoticeKind::KeyChanged => {
                 format!("{name}'s account key changed. Their earlier messages are still theirs.")
             }
@@ -311,11 +307,10 @@ pub(crate) struct Ui {
     /// offline blip; dropped when the member leaves / the space is left. Absent = no
     /// manual override (a peer too old to advertise one, or who never set one) -> Active.
     pub(crate) member_status: Signal<HashMap<SpaceId, HashMap<IdentityId, StatusView>>>,
-    /// Per-space LOCAL "X went offline" feed notices (presence-status milestone),
-    /// appended on an online→offline transition and interleaved into the feed by
+    /// Per-space LOCAL feed notices (account events, redesign R7), interleaved into the feed by
     /// `wall_clock_ms`. Ephemeral + session-only (never logged, never propagated);
     /// cleared for a space on `SpaceLeft`.
-    pub(crate) offline_notices: Signal<HashMap<SpaceId, Vec<OfflineNotice>>>,
+    pub(crate) feed_notices: Signal<HashMap<SpaceId, Vec<FeedNotice>>>,
     /// Content hashes of the file attachments held COMPLETELY in the local blob store.
     /// Only the fact is kept here, never the bytes (DEFERRED.md #24): images and videos
     /// stream from the store over the `harmony-file` protocol and other files are saved

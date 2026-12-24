@@ -208,7 +208,7 @@ signal state. `Delta` is a small enum (`PostInserted`, `PostChanged`, `PostRemov
 
 What moves in: `fold_reactions`, `custom_emoji::fold_custom_emoji`,
 `helpers::unread_after`, the revision fold (`revisions.rs`, being added by the app-polish
-thread), the online/offline transition logic behind "X went offline", and the data half
+thread), and the data half
 of `build_feed` (grouping, reply previews). The app keeps the visual half.
 
 **Lazy loading.** The model does not need the whole log in memory. It loads a window of
