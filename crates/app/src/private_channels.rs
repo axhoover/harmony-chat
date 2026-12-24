@@ -26,6 +26,7 @@ use harmony_model::{PrivateLink, SpaceModel};
 use harmony_transport::PeerAddr;
 
 use crate::helpers::{persist_settings, select_space, show_notice, space_badge, space_label};
+use crate::icons::{Icon, IconName};
 use crate::state::{Session, Ui};
 use crate::{a11y, roles_ui};
 
@@ -283,7 +284,7 @@ pub(crate) fn PrivateRows(parent: SpaceId) -> Element {
                         class: "rail-channel rail-private rail-private-invitation",
                         title: "Joining connects you to the people this invitation names and adds the private channel to this space.",
                         span { class: "rail-private-wait",
-                            span { class: "rail-hash", "aria-hidden": "true", "🔒" }
+                            span { class: "rail-hash", "aria-hidden": "true", Icon { name: IconName::Lock, size: 18 } }
                             span { class: "rail-name", "Invitation from {from}" }
                         }
                         button {
@@ -346,7 +347,7 @@ pub(crate) fn PrivateRows(parent: SpaceId) -> Element {
                                 "aria-label": "Private channel {label}",
                                 "aria-current": if is_open { "page" } else { "false" },
                                 onclick: move |_| select_space(ui, open.clone()),
-                                span { class: "rail-hash", "aria-hidden": "true", "🔒" }
+                                span { class: "rail-hash", "aria-hidden": "true", Icon { name: IconName::Lock, size: 18 } }
                                 span { class: "rail-name", title: "{name}", "{name}" }
                                 if mention_count > 0 {
                                     span {
@@ -381,7 +382,7 @@ pub(crate) fn PrivateRows(parent: SpaceId) -> Element {
                                     onclick: move |_| {
                                         ui.space_settings.clone().set(Some(settings.clone()));
                                     },
-                                    "⚙"
+                                    Icon { name: IconName::Settings, size: 16 }
                                 }
                             }
                             button {
@@ -391,7 +392,7 @@ pub(crate) fn PrivateRows(parent: SpaceId) -> Element {
                                 onclick: move |_| {
                                     ui.leave_confirm.clone().set(Some(leave.clone()));
                                 },
-                                "✕"
+                                Icon { name: IconName::X, size: 16 }
                             }
                         }
                     }
@@ -403,7 +404,7 @@ pub(crate) fn PrivateRows(parent: SpaceId) -> Element {
                             class: "rail-channel rail-private rail-private-pending",
                             title: "You were invited to this private channel. Joining continues in the background until one of its members is online.",
                             span { class: "rail-private-wait",
-                                span { class: "rail-hash", "aria-hidden": "true", "🔒" }
+                                span { class: "rail-hash", "aria-hidden": "true", Icon { name: IconName::Lock, size: 18 } }
                                 span { class: "rail-name", "private channel" }
                                 span { class: "rail-private-status", "joining…" }
                             }
@@ -423,7 +424,7 @@ pub(crate) fn PrivateRows(parent: SpaceId) -> Element {
                                         }
                                     });
                                 },
-                                "✕"
+                                Icon { name: IconName::X, size: 16 }
                             }
                         }
                     }

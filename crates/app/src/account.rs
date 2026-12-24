@@ -14,6 +14,7 @@ use harmony_transport::{LinkCode, NetMode};
 use tokio::sync::oneshot;
 use zeroize::Zeroizing;
 
+use crate::icons::{Icon, IconName};
 use crate::state::{AccountAlert, Ui};
 
 /// The scheme + path prefix of a device-link code.
@@ -462,7 +463,7 @@ pub(crate) fn AccountAlertOverlay() -> Element {
         },
         AccountAlert::Forked => rsx! {
             div { class: "update-banner", role: "alert",
-                span { class: "update-banner-icon", "aria-hidden": "true", "⚠" }
+                span { class: "update-banner-icon", "aria-hidden": "true", Icon { name: IconName::AlertTriangle, size: 18 } }
                 span { class: "update-banner-text",
                     "Your account was recovered on two devices at once. If you did not do this, recover it again with your recovery phrase."
                 }
@@ -471,7 +472,7 @@ pub(crate) fn AccountAlertOverlay() -> Element {
                     title: "Dismiss",
                     "aria-label": "Dismiss warning",
                     onclick: move |_| ui.account_alert.clone().set(None),
-                    "✕"
+                    Icon { name: IconName::X, size: 16 }
                 }
             }
         },
