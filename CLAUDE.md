@@ -202,7 +202,9 @@ All wire protocol and cores are OS-agnostic; only the impure shell (`app`, `runn
   difference. Off on iOS: `rfd` (a `file_dialog` stand-in picks nothing), `arboard` (webview
   clipboard), `keyring` ("stay signed in" is a file, as on macOS), `notify-rust`, the update
   check, mDNS (raw multicast needs Apple's entitlement), calls and screen capture. The app
-  says goodbye when it leaves the screen (`RunnerHandle::set_foreground`). CI's `ios` job runs
+  says goodbye when it leaves the screen (`RunnerHandle::set_foreground`). Swipes (left on a
+  message = reply, right = back to the drawer) are `crates/app/src/touch.rs`, injected on iOS
+  only; they only press existing buttons, and a test checks the classes they press still exist. CI's `ios` job runs
   clippy for `aarch64-apple-ios`; keep new OS-specific code compiling there. iroh must stay
   at 1.6 or later: 1.0's `netwatch`/`netdev` do not build for iOS with `libc` >= 0.2.190.
 - **Linux — CI-built + unit-tested only; real-device audio is DEFERRED** (no test machine; see

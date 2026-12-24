@@ -946,6 +946,7 @@ pub(crate) fn SearchBox() -> Element {
     let text = ui.community.read().search.clone();
     rsx! {
         input {
+            id: SEARCH_INPUT_ID,
             class: "topbar-search",
             r#type: "search",
             placeholder: "Search",
@@ -976,6 +977,9 @@ pub(crate) fn SearchBox() -> Element {
         }
     }
 }
+
+/// The top bar's search field, focused when a phone opens search.
+pub(crate) const SEARCH_INPUT_ID: &str = "topbar-search";
 
 /// One search hit, ready to render.
 #[derive(Clone, PartialEq)]

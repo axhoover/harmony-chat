@@ -6722,3 +6722,116 @@ html[data-platform="ios"] body { overscroll-behavior: none; }
   gap: 8px;
   flex-wrap: wrap;
 }
+
+/* ============================================================================
+   Phone-sized direct messages and top bar (the iPhone build and any narrow
+   window). The rail is folded away below 820 px, so the menu button carries the
+   Direct messages badge; a conversation's name opens the person.
+   ============================================================================ */
+.topbar-menu { position: relative; }
+.topbar-menu-badge {
+  position: absolute;
+  top: -2px;
+  right: -4px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--danger);
+  color: #fff;
+  font-size: 0.714rem;
+  font-weight: 800;
+  line-height: 16px;
+  text-align: center;
+  pointer-events: none;
+}
+
+/* The conversation's name is a button that reads as the title. */
+.topbar-title { flex: 0 1 auto; overflow: hidden; }
+.topbar-person {
+  min-width: 0;
+  padding: 4px 6px;
+  margin: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-weight: 600;
+  font-size: 1.071rem;
+  cursor: pointer;
+}
+.topbar-person:hover {
+  background: var(--surface-2);
+}
+.topbar-channel { min-width: 0; }
+.topbar-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Search folds into a button on phones; open, it takes the whole bar. */
+.topbar-search-toggle {
+  display: none;
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.topbar-search-toggle:hover,
+.topbar-search-toggle[aria-expanded="true"] {
+  background: var(--surface-2);
+  color: var(--text);
+}
+@media (max-width: 559px) {
+  .topbar { gap: 4px; padding: 0 8px; }
+  .topbar-topic,
+  .topbar-info { display: none; }
+  .topbar-search-toggle { display: inline-flex; }
+  .topbar .topbar-search { display: none; }
+  .topbar.searching > * { display: none; }
+  .topbar.searching > .topbar-search-toggle { display: inline-flex; }
+  .topbar.searching > .topbar-search {
+    display: block;
+    flex: 1 1 auto;
+    width: auto;
+    max-width: none;
+    order: -1;
+  }
+  .search-panel {
+    left: 8px;
+    right: 8px;
+    width: auto;
+  }
+}
+
+/* Touch screens: rows big enough for a finger (44 pt, Apple's minimum). */
+@media (pointer: coarse) {
+  .dm-row .rail-channel-open,
+  .dm-new .member-row,
+  .inbox-unread-open { min-height: 44px; }
+  .dm-avatar { width: 32px; height: 32px; }
+}
+html[data-platform="ios"] .dm-row .rail-channel-open,
+html[data-platform="ios"] .dm-new .member-row,
+html[data-platform="ios"] .inbox-unread-open { min-height: 44px; }
+html[data-platform="ios"] .dm-avatar { width: 32px; height: 32px; }
+
+/* iPhone swipes (touch.rs): the feed leaves sideways moves to the script, and a
+   message being swiped left for a reply follows the finger a little. */
+html[data-platform="ios"] .feed { touch-action: pan-y; }
+.msg-line.swipe-reply { transition: none; }
+.msg-line.swipe-settle { transition: transform .15s ease; }
+@media (prefers-reduced-motion: reduce) {
+  .msg-line.swipe-settle { transition: none; }
+}

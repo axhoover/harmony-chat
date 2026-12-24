@@ -37,6 +37,13 @@ pub(crate) fn select_space(mut ui: Ui, space: SpaceId) {
     ui.feed_window.set(crate::FEED_WINDOW_MESSAGES);
     ui.selected.set(Some(space.clone()));
     ui.show_settings.set(false);
+    // Narrow windows and the iPhone: opening a conversation is like picking a
+    // channel, so the drawer it was picked from closes. (Switching to a SPACE keeps
+    // the drawer open, so a channel can be picked there next.)
+    if crate::direct::is_direct(ui, &space) {
+        ui.nav_drawer.set(false);
+        ui.members_drawer.set(false);
+    }
     view_channel(ui, &space, channel);
 }
 

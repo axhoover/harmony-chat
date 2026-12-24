@@ -214,6 +214,25 @@ pub(crate) fn rail_badge(
     })
 }
 
+/// The requests waiting for our answer, newest first (the inbox's "Needs you"). PURE.
+pub(crate) fn waiting_requests(directs: &HashMap<SpaceId, DirectSummary>) -> Vec<DirectSummary> {
+    let mut list: Vec<DirectSummary> = directs
+        .values()
+        .filter(|d| matches!(d.status, DirectStatus::RequestReceived { .. }))
+        .cloned()
+        .collect();
+    let received = |d: &DirectSummary| match d.status {
+        DirectStatus::RequestReceived { received_ms, .. } => received_ms,
+        _ => d.created_ms,
+    };
+    list.sort_by(|a, b| {
+        received(b)
+            .cmp(&received(a))
+            .then_with(|| a.conversation.cmp(&b.conversation))
+    });
+    list
+}
+
 /// The list's order: note to self, then requests, then conversations; inside a
 /// group the newest activity first. `activity` is the newest message's wall clock
 /// (else when this device learned of the conversation). PURE.
@@ -766,11 +785,17 @@ pub(crate) fn DirectTitle(space: SpaceId) -> Element {
             summary.status,
             DirectStatus::RequestSent { expired: true, .. }
         );
+    let peer = summary.peer.clone();
     rsx! {
         h1 { class: "topbar-title",
-            span { class: "topbar-channel",
+            // The name opens the person: the profile drawer on a phone or a narrow
+            // window (the iPhone design's Person sheet), their card on a wide one.
+            button {
+                class: "topbar-channel topbar-person",
+                title: if note { "About your notes" } else { "About this conversation" },
+                onclick: move |_| open_person(ui, peer.clone()),
                 Icon { name: if note { IconName::Pencil } else { IconName::MessageSquare }, size: 20 }
-                "{name}"
+                span { class: "topbar-name", "{name}" }
                 if verified {
                     verify::VerifiedBadge { class: "topbar-verified", label: "Verified".to_string() }
                 }
@@ -788,6 +813,33 @@ pub(crate) fn DirectTitle(space: SpaceId) -> Element {
         }
         div { class: "topbar-spacer" }
     }
+}
+
+/// The width below which the conversation's profile is a drawer (main.css's
+/// `max-width: 1099px` block, where the member list becomes one).
+const PROFILE_DRAWER_QUERY: &str = "(max-width: 1099px)";
+
+/// Show who a conversation is with: the profile drawer where the profile column is
+/// one (a phone, a narrow window), else their profile card. The note to self has no
+/// card, so it always uses the column.
+pub(crate) fn open_person(mut ui: Ui, peer: IdentityId) {
+    let note = ui.session.peek().as_ref().is_some_and(|s| s.me == peer);
+    spawn(async move {
+        let js = format!("return window.matchMedia('{PROFILE_DRAWER_QUERY}').matches;");
+        let narrow = document::eval(&js)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if narrow {
+            ui.nav_drawer.set(false);
+            ui.members_drawer.set(true);
+        } else if !note {
+            open_profile_card(ui, peer);
+        } else if ui.settings.peek().members_pane_compact {
+            crate::layout::toggle_compact(ui, crate::layout::PaneSide::Members);
+        }
+    });
 }
 
 /// Replaces the composer while a request we received waits for an answer: who is
@@ -1308,6 +1360,41 @@ mod tests {
             (sp(9), HashMap::from([(ChannelId::GENERAL, 50)])),
         ]);
         assert_eq!(rail_badge(&directs, &unread), 5);
+    }
+
+    #[test]
+    fn waiting_requests_lists_only_requests_to_us_newest_first() {
+        let request = |peer: u8, at: u64| {
+            summary(
+                peer,
+                DirectStatus::RequestReceived {
+                    via: sp(7),
+                    received_ms: at,
+                    preview: vec![],
+                },
+                vec![sp(7)],
+            )
+        };
+        let older = request(2, 10);
+        let newer = request(3, 20);
+        let sent = summary(
+            4,
+            DirectStatus::RequestSent {
+                sent_ms: 5,
+                expired: false,
+            },
+            vec![sp(7)],
+        );
+        let open = summary(5, active(), vec![sp(7)]);
+        let directs: HashMap<SpaceId, DirectSummary> = [older.clone(), newer.clone(), sent, open]
+            .into_iter()
+            .map(|d| (d.conversation.clone(), d))
+            .collect();
+        let order: Vec<SpaceId> = waiting_requests(&directs)
+            .into_iter()
+            .map(|d| d.conversation)
+            .collect();
+        assert_eq!(order, vec![newer.conversation, older.conversation]);
     }
 
     #[test]

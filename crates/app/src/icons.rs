@@ -61,6 +61,7 @@ pub(crate) enum IconName {
     Smile,
     Trash,
     Upload,
+    User,
     Users,
     Volume,
     VolumeOff,
@@ -220,6 +221,10 @@ impl IconName {
                 "m17 8-5-5-5 5",
                 "M12 3v12",
             ],
+            IconName::User => &[
+                "M8 7a4 4 0 1 0 8 0a4 4 0 1 0-8 0",
+                "M6 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2",
+            ],
             IconName::Users => &[
                 "M5 7a4 4 0 1 0 8 0a4 4 0 1 0-8 0",
                 "M3 21v-2a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v2",
@@ -322,6 +327,7 @@ mod tests {
         IconName::Smile,
         IconName::Trash,
         IconName::Upload,
+        IconName::User,
         IconName::Users,
         IconName::Volume,
         IconName::VolumeOff,

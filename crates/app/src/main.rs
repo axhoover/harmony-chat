@@ -176,9 +176,10 @@ fn main() {
             }
         });
     // iPhone (docs/ios.md): the page runs edge to edge and `ios.css` keeps it inside the
-    // safe area and above the keyboard. The window sizes above are ignored on iOS.
+    // safe area and above the keyboard; `touch.rs` adds the swipes. The window sizes
+    // above are ignored on iOS.
     #[cfg(target_os = "ios")]
-    let config = config.with_custom_head(IOS_HEAD.to_string());
+    let config = config.with_custom_head(format!("{IOS_HEAD}<script>{}</script>", touch::SWIPE_JS));
 
     dioxus::LaunchBuilder::desktop()
         .with_cfg(config)
@@ -3136,11 +3137,24 @@ fn TopBar() -> Element {
         .values()
         .flat_map(|per_channel| per_channel.values())
         .fold(0u32, |sum, n| sum.saturating_add(*n));
+    // Direct messages count like mentions (each is addressed to us), and so does a
+    // request waiting for an answer: on a phone the bell and the menu button are
+    // the only places that can say so while the rail is folded away.
+    let dm_badge = direct::rail_badge(&ui.directs.read(), &ui.unread.read());
+    let total_mentions = total_mentions.saturating_add(dm_badge);
     let mention_label = if total_mentions > 99 {
         "99+".to_string()
     } else {
         total_mentions.to_string()
     };
+    let dm_badge_label = if dm_badge > 99 {
+        "99+".to_string()
+    } else {
+        dm_badge.to_string()
+    };
+    // Phones (≤ 559 px): the search field folds into a button and, opened, takes the
+    // whole bar.
+    let mut searching = use_signal(|| false);
     let popover_open = *ui.status_popover.read();
     let nav_open = *ui.nav_drawer.read();
     let members_open = *ui.members_drawer.read();
@@ -3152,20 +3166,35 @@ fn TopBar() -> Element {
         .as_ref()
         .filter(|s| ui.directs.read().contains_key(*s))
         .cloned();
+    // In a conversation the narrow-window "members" button opens the person instead.
+    let dm_person = dm_open
+        .as_ref()
+        .and_then(|s| direct::summary(ui, s))
+        .map(|d| direct::title(ui, &d));
+    let menu_label = if dm_badge > 0 {
+        format!("Channels and spaces, {dm_badge} new in direct messages")
+    } else {
+        "Channels and spaces".to_string()
+    };
+    let searching_now = searching() && selected_for_pins;
 
     rsx! {
-        header { class: "topbar",
+        header { class: if searching_now { "topbar searching" } else { "topbar" },
             // Narrow windows (R13): opens the channel list (CSS hides it otherwise).
+            // It carries the Direct messages badge, which sits in the folded rail.
             button {
                 class: "topbar-menu",
                 title: "Channels and spaces",
-                aria_label: "Channels and spaces",
+                aria_label: "{menu_label}",
                 aria_expanded: "{nav_open}",
                 onclick: move |_| {
                     ui.members_drawer.clone().set(false);
                     ui.nav_drawer.clone().set(!nav_open);
                 },
                 Icon { name: IconName::Menu, size: 20 }
+                if dm_badge > 0 {
+                    span { class: "topbar-menu-badge", aria_hidden: "true", "{dm_badge_label}" }
+                }
             }
             // Wide windows: fold the channel list to icons (or unfold it).
             button {
@@ -3206,7 +3235,7 @@ fn TopBar() -> Element {
                             span { class: "topbar-channel",
                                 Icon { name: channel_icon, size: 20 }
                                 span { class: "sr-only", "#" }
-                                "{channel}"
+                                span { class: "topbar-name", "{channel}" }
                             }
                             span { class: "sr-only", " in " }
                             span { class: "topbar-space", "{space_name}" }
@@ -3249,21 +3278,62 @@ fn TopBar() -> Element {
             }
             // Narrow windows (R13): opens the members drawer (CSS hides it otherwise).
             if has_space {
-                button {
-                    class: "topbar-members",
-                    title: "Members",
-                    aria_label: "Members",
-                    aria_expanded: "{members_open}",
-                    onclick: move |_| {
-                        ui.nav_drawer.clone().set(false);
-                        ui.members_drawer.clone().set(!members_open);
-                    },
-                    Icon { name: IconName::Users, size: 20 }
+                if let Some(person) = dm_person.clone() {
+                    button {
+                        class: "topbar-members",
+                        title: "About {person}",
+                        aria_label: "About {person}",
+                        aria_expanded: "{members_open}",
+                        onclick: move |_| {
+                            ui.nav_drawer.clone().set(false);
+                            ui.members_drawer.clone().set(!members_open);
+                        },
+                        Icon { name: IconName::User, size: 20 }
+                    }
+                } else {
+                    button {
+                        class: "topbar-members",
+                        title: "Members",
+                        aria_label: "Members",
+                        aria_expanded: "{members_open}",
+                        onclick: move |_| {
+                            ui.nav_drawer.clone().set(false);
+                            ui.members_drawer.clone().set(!members_open);
+                        },
+                        Icon { name: IconName::Users, size: 20 }
+                    }
                 }
             }
             // Search the selected space (community search, with filters), then the
             // channel's pins.
             if selected_for_pins {
+                // Phones only (CSS): the search field folds into this button.
+                button {
+                    class: "topbar-search-toggle",
+                    title: if searching_now { "Close search" } else { "Search" },
+                    aria_label: if searching_now { "Close search" } else { "Search" },
+                    aria_expanded: "{searching_now}",
+                    onclick: move |_| {
+                        let open = !searching_now;
+                        searching.set(open);
+                        if open {
+                            // After the re-render shows the field (hidden until then).
+                            spawn(async move {
+                                let js = format!(
+                                    "setTimeout(() => {{ {} }}, 30);",
+                                    a11y::focus_js(community::SEARCH_INPUT_ID)
+                                );
+                                let _ = document::eval(&js).await;
+                            });
+                        } else {
+                            let mut panels = ui.community;
+                            let mut p = panels.write();
+                            p.search.clear();
+                            p.search_open = false;
+                        }
+                    },
+                    Icon { name: if searching_now { IconName::X } else { IconName::Search }, size: 20 }
+                }
                 community::SearchBox {}
                 button {
                     class: "topbar-pins",
@@ -3292,7 +3362,7 @@ fn TopBar() -> Element {
             button {
                 class: if total_mentions > 0 { "topbar-bell has-mentions" } else { "topbar-bell" },
                 title: "Inbox: unread and mentions",
-                "aria-label": if total_mentions > 0 { format!("Inbox, {total_mentions} unread mentions") } else { "Inbox".to_string() },
+                "aria-label": if total_mentions > 0 { format!("Inbox, {total_mentions} unread mentions and direct messages") } else { "Inbox".to_string() },
                 "aria-expanded": if *ui.mention_inbox.read() { "true" } else { "false" },
                 onclick: move |_| {
                     let open = *ui.mention_inbox.peek();
