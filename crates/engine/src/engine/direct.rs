@@ -133,7 +133,15 @@ pub(super) struct DirectRecord {
     state: DirectState,
     created_ms: u64,
     /// Encoded [`DirectInner`]s waiting for a route.
-    outbox: Vec<Vec<u8>>,
+    outbox: Vec<Held>,
+}
+
+/// One frame waiting for a route, with the message whose send outcome it
+/// reports when it finally goes out.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Held {
+    plain: Vec<u8>,
+    origin: Option<MessageId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -767,9 +775,19 @@ impl<S: EngineStore> Engine<S> {
         let routes = self.direct_routes(&record.peer.clone(), false);
         if routes.is_empty() {
             if let Some(record) = self.direct.get_mut(conversation) {
-                record.outbox.push(plain);
+                record.outbox.push(Held {
+                    plain,
+                    origin: origin.clone(),
+                });
                 if record.outbox.len() > MAX_DIRECT_OUTBOX {
-                    record.outbox.remove(0);
+                    let dropped = record.outbox.remove(0);
+                    if let Some(message) = dropped.origin {
+                        step.events.push(EngineEvent::MessageSendFailed {
+                            space: conversation.clone(),
+                            message,
+                            reason: "too many messages waiting for a shared space".into(),
+                        });
+                    }
                 }
             }
             self.save_record(conversation)?;
@@ -1496,8 +1514,15 @@ impl<S: EngineStore> Engine<S> {
             .get_mut(conversation)
             .map(|r| std::mem::take(&mut r.outbox))
             .unwrap_or_default();
-        for plain in outbox {
-            self.send_plain_on(conversation, &routes, &plain, None, now_ms, step)?;
+        for held in outbox {
+            self.send_plain_on(
+                conversation,
+                &routes,
+                &held.plain,
+                held.origin,
+                now_ms,
+                step,
+            )?;
         }
         self.save_record(conversation)?;
         self.push_direct_changed(conversation, step);
