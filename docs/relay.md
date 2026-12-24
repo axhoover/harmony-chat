@@ -118,7 +118,10 @@ on the new epoch. This is the same boundary as CLAUDE.md "Deferred boundary" (#6
 
 - Every `TAG_LIVE` frame is queued for upload. With a relay, a successful upload is what
   confirms a send (`MessageSent`), so a lone member's message is "sent" once it is in the
-  folder. In `DepotOnly` the frame is not gossiped, and catch-up requests (`TAG_RELAY`)
+  folder. The job reports the upload the moment it lands (`Internal::DepotUploaded`),
+  before it goes on to list, fetch, ack and prune, which can take a while on a slow server.
+  While the space's relay works, the app labels an unsent message "Sending to the relay…"
+  rather than "Waiting for a peer" (`status::send_path`). In `DepotOnly` the frame is not gossiped, and catch-up requests (`TAG_RELAY`)
   are not made.
 - While the relay is healthy (an OK in the last 120 s) or in `DepotOnly`, the runner skips
   the periodic gossip catch-up: the relay covers it.
