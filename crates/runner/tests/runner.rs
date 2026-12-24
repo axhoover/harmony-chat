@@ -390,6 +390,55 @@ async fn two_peers_live_message() {
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
+/// A phone app leaving the screen (`set_foreground(false)`) says goodbye at once, so
+/// its peers show it offline; coming back shows it online again (docs/ios.md).
+#[tokio::test]
+async fn going_to_the_background_shows_offline_then_online() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+
+    let ch = space();
+    let a_addr = a.handle.local_peer_addr();
+    timeout(T, found(&a.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
+
+    let a_id = a.id.clone();
+    let presence = move |e: &EngineEvent, want: bool| {
+        matches!(e, EngineEvent::PresenceChanged { identity, online, .. }
+            if *identity == a_id && *online == want)
+    };
+    wait_for(&mut b_events, "B sees A online", |e| presence(e, true)).await;
+
+    timeout(T, a.handle.set_foreground(false))
+        .await
+        .expect("background timeout")
+        .expect("background ok");
+    wait_for(&mut b_events, "B sees A offline", |e| presence(e, false)).await;
+
+    timeout(T, a.handle.set_foreground(true))
+        .await
+        .expect("foreground timeout")
+        .expect("foreground ok");
+    wait_for(&mut b_events, "B sees A online again", |e| {
+        presence(e, true)
+    })
+    .await;
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
 /// Shutdown is BOUNDED even when a neighbour vanished without closing anything: B's
 /// runner task is aborted (its endpoint is dropped with no QUIC close and no
 /// gossip goodbye), so A's goodbye, gossip `Disconnect` and connection close all

@@ -609,6 +609,10 @@ impl LoopState {
                 }
                 let _ = reply.send(());
             }
+            Command::SetForeground { foreground, reply } => {
+                self.set_foreground(engine, foreground).await;
+                let _ = reply.send(());
+            }
             Command::SetStatus {
                 state,
                 custom,

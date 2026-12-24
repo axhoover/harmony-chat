@@ -442,6 +442,25 @@ fn App() -> Element {
         }
     });
 
+    // iPhone (docs/ios.md): iOS suspends the app seconds after it leaves the screen, so
+    // say goodbye then (peers show us offline at once, not after the staleness sweep)
+    // and beat online again on return. A desktop app stays online while it runs.
+    #[cfg(target_os = "ios")]
+    use_future(move || async move {
+        let mut eval = document::eval(
+            r#"document.addEventListener("visibilitychange", () =>
+                   dioxus.send(document.visibilityState === "visible"));"#,
+        );
+        while let Ok(visible) = eval.recv::<bool>().await {
+            let Some(session) = ui.session.peek().clone() else {
+                continue;
+            };
+            if let Err(e) = session.handle.set_foreground(visible).await {
+                tracing::warn!(error = %e, visible, "could not tell the runner about the app's visibility");
+            }
+        }
+    });
+
     // Base theme fallback: embed the bundled stylesheet's TEXT inline as
     // `<style id="harmony-base-css">`, PREPENDED to <head> so it stays the BASE
     // layer beneath the user CSS below. The manganis `document::Stylesheet` is the

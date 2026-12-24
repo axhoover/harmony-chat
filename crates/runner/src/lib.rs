@@ -1158,6 +1158,14 @@ pub(crate) enum Command {
         quality: ScreenQuality,
         reply: oneshot::Sender<()>,
     },
+    /// The app went to the background (`foreground = false`) or came back. A phone
+    /// app is suspended seconds after it leaves the screen (docs/ios.md), so going to
+    /// the background says goodbye on every active space at once and stops the
+    /// heartbeats from calling us online again; coming back beats online everywhere.
+    SetForeground {
+        foreground: bool,
+        reply: oneshot::Sender<()>,
+    },
     /// Set (and broadcast) our own MANUAL presence status: the chosen
     /// [`PresenceState`] (Active/Away/Dnd) + an optional custom message. The runner
     /// stores it (so the periodic sweep re-advertises it) and broadcasts a
@@ -1952,6 +1960,15 @@ impl RunnerHandle {
     /// `identity` sounds to US, never their capture, the wire, or anyone else's mix.
     /// Global across spaces (keyed by identity); absent/default is unity. Negative
     /// values are clamped to `0.0`.
+    /// Tell the runner the app left the screen (`false`) or came back (`true`). Leaving
+    /// sends the offline goodbye on every active space and holds the heartbeats back
+    /// until we come back, which beats online everywhere at once. The iPhone app calls
+    /// this; a desktop app never needs to (it stays online while it runs).
+    pub async fn set_foreground(&self, foreground: bool) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetForeground { foreground, reply })
+            .await
+    }
+
     pub async fn set_volume(&self, identity: IdentityId, gain: f32) -> Result<(), RunnerError> {
         self.request(|reply| Command::SetVolume {
             identity,
@@ -2298,6 +2315,7 @@ impl Runner {
                 last_self_msg_ms: HashMap::new(),
                 last_typing_ms: HashMap::new(),
                 owed_beat_ms: HashMap::new(),
+                in_background: false,
             },
             call: crate::loop_state::call::CallState {
                 media_spaces: HashSet::new(),
