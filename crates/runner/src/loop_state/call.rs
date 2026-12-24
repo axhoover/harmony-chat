@@ -82,6 +82,10 @@ pub(crate) struct CallState {
     /// cadence). Gates [`LoopState::poll_media_rtt`] in [`LoopState::on_tick`] so the call-scoped
     /// ping refreshes roughly every [`RTT_POLL_INTERVAL_MS`] while a call is active.
     pub(crate) last_rtt_poll_ms: u64,
+    /// Per media peer, how many of our media frames to it are still queued in a
+    /// detached send task: a link that cannot keep up shows here first. Drives the
+    /// screen share's congestion handling ([`watch`](super::watch)).
+    pub(crate) send_backlog: HashMap<DeviceId, Arc<AtomicUsize>>,
 }
 
 /// Per-call audio I/O for ONE media-active space.
@@ -541,6 +545,8 @@ impl LoopState {
         engine: &mut Engine<S>,
         space: SpaceId,
     ) {
+        // Stop watching shares there (the sharers stop sending to us at once).
+        self.stop_watching(engine, &space).await;
         if self.call.media_spaces.remove(&space) {
             // Broadcast the Leave BEFORE tearing down (the space is still joined here,
             // and on `do_leave` the MLS leave happens after this returns).
@@ -991,10 +997,13 @@ impl LoopState {
         for recipient in recipients {
             let transport = Arc::clone(&self.transport);
             let frame = datagram.clone();
+            let queued = Arc::clone(self.call.send_backlog.entry(recipient).or_default());
+            queued.fetch_add(1, Ordering::Relaxed);
             self.tasks.spawn(async move {
                 if let Err(e) = transport.send_media_frame(recipient, frame).await {
                     tracing::trace!(error = %e, "media frame send dropped");
                 }
+                queued.fetch_sub(1, Ordering::Relaxed);
             });
         }
     }
@@ -1109,7 +1118,19 @@ impl LoopState {
                 continue;
             }
             let len = bytes.len() as u64;
-            match engine.send_media(&space, CALL_VOICE_TRACK, &bytes, false, now_ms()) {
+            // Only to our voice room: members of another room would drop it unheard.
+            let audience = self.voice_recipients(&space);
+            if audience.as_ref().is_some_and(BTreeSet::is_empty) {
+                continue;
+            }
+            match engine.send_media_to(
+                &space,
+                CALL_VOICE_TRACK,
+                &bytes,
+                false,
+                now_ms(),
+                audience.as_ref(),
+            ) {
                 Ok(step) => {
                     if let Some(stats) = self.call.call_stats.get_mut(&space) {
                         stats.frames_sent += 1;

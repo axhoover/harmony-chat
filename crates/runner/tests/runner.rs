@@ -3531,8 +3531,8 @@ async fn call_stats_track_sent_and_received() {
 }
 
 /// A call per channel: a member in ANOTHER channel's call of the same space is not
-/// heard. A transmits a tone in room X; B, in `#general`'s call, decodes none of it;
-/// once B moves to room X the tone arrives.
+/// heard, and is not even sent to. A captures a tone in room X; B, in another voice
+/// channel's call, gets none of it; once B moves to room X the tone arrives.
 #[tokio::test]
 async fn a_call_in_another_channel_is_not_heard() {
     use harmony_core_types::CallEvent;
@@ -3563,9 +3563,26 @@ async fn a_call_in_another_channel_is_not_heard() {
         .expect("b start")
         .expect("b start ok");
 
-    // A is transmitting, and B (in the other voice channel's call) decodes none of it.
-    wait_for_call_stats(&a.handle, &ch, |s| s.frames_sent > 25).await;
+    // A is capturing, but sends nothing to B (in the other voice channel's call): once
+    // A has seen B's join, A's sent count stands still, and B decodes none of it.
     tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let a_before = a
+        .handle
+        .call_stats(ch.clone())
+        .await
+        .expect("call_stats")
+        .expect("a is in a call");
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    let a_after = a
+        .handle
+        .call_stats(ch.clone())
+        .await
+        .expect("call_stats")
+        .expect("a is in a call");
+    assert_eq!(
+        a_after.frames_sent, a_before.frames_sent,
+        "no voice goes to a member of another room"
+    );
     let b_stats = b
         .handle
         .call_stats(ch.clone())
@@ -4779,6 +4796,164 @@ async fn space_icon_reaches_a_member_and_is_fetched() {
     b.handle.shutdown().await;
     timeout(T, a.join).await.expect("a ended").expect("a clean");
     timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+// =============================================================================
+// Screen share goes only to watchers: a synthetic screen backend shares over the REAL
+// capture -> encode -> SFrame -> attested QUIC -> ScreenFrame stack, and frames reach
+// a call member only while it watches (the watching signal, protocol v27).
+// =============================================================================
+
+/// A [`harmony_runner::ScreenBackend`] whose capture is a small synthetic moving pattern.
+struct SyntheticScreen;
+
+impl harmony_runner::ScreenBackend for SyntheticScreen {
+    fn capture(
+        &self,
+        _source: harmony_runner::ShareSourceId,
+        _max_height: u32,
+        _fps: u32,
+    ) -> Result<Box<dyn harmony_runner::ScreenCapture + Send>, String> {
+        harmony_screen::SyntheticScreenCapture::new(160, 120)
+            .map(|c| Box::new(c) as Box<dyn harmony_runner::ScreenCapture + Send>)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Spawn a peer with no audio backend and the synthetic screen backend.
+async fn spawn_peer_with_screen(name: &str) -> Peer {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let keystore_path = dir.path().join("keystore.json");
+    let store_path = dir.path().join("store.redb");
+    let keystore = Keystore::create(&keystore_path, name, PASSWORD).expect("create keystore");
+    let id = keystore.identity();
+    let device = keystore.device_id();
+    let store = RedbStore::open(&store_path).expect("open store");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine::new");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
+    )
+    .await
+    .expect("spawn transport");
+    let (handle, join) = Runner::spawn_with_screen(
+        engine,
+        transport,
+        runner_config(),
+        None,
+        Some(Arc::new(SyntheticScreen)),
+    );
+    Peer {
+        handle,
+        join,
+        id,
+        device,
+        keystore_path,
+        store_path,
+        _dir: dir,
+    }
+}
+
+/// Whether a screen frame from `sender` arrives on `rx` within `within`.
+async fn screen_frame_within(rx: &mut MediaEvents, sender: &IdentityId, within: Duration) -> bool {
+    timeout(within, async {
+        loop {
+            match rx.recv().await {
+                Some(EngineEvent::ScreenFrame { sender: s, .. }) if &s == sender => return,
+                Some(_) => continue,
+                None => std::future::pending::<()>().await,
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// A share reaches a call member only while it WATCHES: nothing before, frames within
+/// moments of the watching beat (a keyframe is forced for the new watcher), the sharer
+/// learns who watches, and nothing again once it stops watching.
+#[tokio::test]
+async fn screen_share_reaches_only_watchers() {
+    init_tracing();
+    let a = spawn_peer_with_screen("alice").await;
+    let b = spawn_peer_with_screen("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = space();
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&a.handle, &ch, room))
+        .await
+        .expect("a start")
+        .expect("a start ok");
+    timeout(T, start_voice(&b.handle, &ch, room))
+        .await
+        .expect("b start")
+        .expect("b start ok");
+    let mut b_media = b.handle.media_events().expect("b media");
+
+    timeout(
+        T,
+        a.handle
+            .start_screen_share(ch.clone(), harmony_runner::ShareSourceId::EntireScreen),
+    )
+    .await
+    .expect("share")
+    .expect("share ok");
+
+    // In the call but not watching: no frame comes.
+    assert!(
+        !screen_frame_within(&mut b_media, &a.id, Duration::from_secs(2)).await,
+        "a member who does not watch gets no screen frames"
+    );
+
+    // Watch: frames flow, and the sharer hears who watches.
+    b.handle
+        .set_watching(ch.clone(), vec![a.id.clone()])
+        .await
+        .expect("watch");
+    assert!(
+        screen_frame_within(&mut b_media, &a.id, T).await,
+        "a watcher gets the share"
+    );
+    let b_id = b.id.clone();
+    timeout(T, async {
+        loop {
+            match a_events.recv().await {
+                Some(EngineEvent::ShareWatchers { space, watchers })
+                    if space == ch && watchers == vec![b_id.clone()] =>
+                {
+                    return
+                }
+                Some(_) => continue,
+                None => panic!("a's events closed"),
+            }
+        }
+    })
+    .await
+    .expect("the sharer learns who watches");
+
+    // Stop watching: after the frames already in flight, nothing more comes.
+    b.handle
+        .set_watching(ch.clone(), vec![])
+        .await
+        .expect("stop");
+    // Drain whatever was already on its way for a second.
+    let _ = timeout(Duration::from_millis(1_000), async {
+        while b_media.recv().await.is_some() {}
+    })
+    .await;
+    assert!(
+        !screen_frame_within(&mut b_media, &a.id, Duration::from_secs(2)).await,
+        "no frames after stopping"
+    );
 }
 
 // =============================================================================

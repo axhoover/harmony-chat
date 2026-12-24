@@ -819,6 +819,8 @@ pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId, channel: ChannelId) 
         Ok(()) => {
             ui.calls.write().insert(space.clone());
             ui.call_rooms.write().insert(space.clone(), channel);
+            // Start watching the shares already running there (if auto-watch is on).
+            crate::watching::refresh(ui, space);
             // A fresh call begins unmuted (keep the flag and the UI mirror in step).
             session.muted.store(false, Ordering::Relaxed);
             ui.muted.set(false);
@@ -864,6 +866,10 @@ pub(crate) fn clear_call_ui(mut ui: Ui, space: &SpaceId) {
     ui.rtt.write().clear();
     // The runner stops any screen share on end_call; clear the local markers too.
     ui.sharing.write().remove(space);
+    ui.share_watchers.write().remove(space);
+    // Out of the call we watch nothing there (the runner already told the sharers).
+    crate::watching::refresh(ui, space);
+    ui.watch_choice.write().retain(|(s, _), _| s != space);
     ui.screen_sharers.write().remove(space);
     ui.screen_last_seen.write().remove(space);
     if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(space) {

@@ -377,6 +377,48 @@ fn mesh_fanout_identical_ciphertext() {
     assert!(out[0].datagram.len() > HEADER_LEN);
 }
 
+// 9b. Audience: `send_frame_to` fans a frame out only to the roster peers named
+//     (strangers ignored); an audience with nobody in the roster enqueues nothing
+//     but still spends the track's frame_seq, so a left-out peer sees a gap.
+#[test]
+fn audience_limits_recipients_and_keeps_seq_moving() {
+    use std::collections::BTreeSet;
+    let mut a = MediaEngine::new(pid(1), KID_A, cfg(1200, 0, 1000), FakeProtector::new());
+    for p in 2..=5u8 {
+        a.add_peer(pid(p), Kid(u64::from(p)));
+    }
+    a.add_local_track(SCREEN, TrackKind::Screen);
+
+    let audience: BTreeSet<PeerId> = [pid(3), pid(5), pid(9)].into_iter().collect();
+    a.send_frame_to(SCREEN, b"one", true, 0, Some(&audience))
+        .unwrap();
+    let out = drain_outbound(&mut a);
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out[0].recipients,
+        vec![pid(3), pid(5)],
+        "only the audience, in roster order"
+    );
+    let (h0, _) = FragmentHeader::decode(&out[0].datagram).unwrap();
+    assert_eq!(h0.frame_seq, 0);
+
+    // Nobody listening: nothing is protected or queued.
+    let nobody: BTreeSet<PeerId> = [pid(9)].into_iter().collect();
+    a.send_frame_to(SCREEN, b"two", false, 0, Some(&nobody))
+        .unwrap();
+    assert!(
+        drain_outbound(&mut a).is_empty(),
+        "no recipient, no datagram"
+    );
+
+    // The skipped frame still took seq 1, so the next one is seq 2 (a gap for viewers).
+    a.send_frame_to(SCREEN, b"three", false, 0, None).unwrap();
+    let out = drain_outbound(&mut a);
+    assert_eq!(out[0].recipients, vec![pid(2), pid(3), pid(4), pid(5)]);
+    let (h2, _) = FragmentHeader::decode(&out[0].datagram).unwrap();
+    assert_eq!(h2.frame_seq, 2);
+}
+
 // 10. Golden wire bytes: a crafted header encodes to the exact expected bytes and
 //     round-trips through decode.
 #[test]

@@ -80,6 +80,30 @@ impl<S: EngineStore> Engine<S> {
         )
     }
 
+    /// Broadcast whose screen shares we are watching on `space` (a [`WatchBeat`]):
+    /// each sharer named sends us its screen frames, and only them. The caller sends
+    /// it at once when the list changes (an empty list to stop) and repeats it while
+    /// the list is non-empty, since a sharer forgets a watcher whose beats stop. More
+    /// than [`MAX_WATCHED_SHARES`] sharers is [`EngineError::TooManyWatched`]. A
+    /// [`Signal`] (see [`Self::send_signal`]).
+    pub fn send_watching(
+        &mut self,
+        space: &SpaceId,
+        sharers: &[IdentityId],
+        now_ms: u64,
+    ) -> Result<EngineStep, EngineError> {
+        if sharers.len() > MAX_WATCHED_SHARES {
+            return Err(EngineError::TooManyWatched(sharers.len()));
+        }
+        self.send_signal(
+            space,
+            &Signal::Watching(WatchBeat {
+                sharers: sharers.to_vec(),
+                sent_ms: now_ms,
+            }),
+        )
+    }
+
     /// Record that we STARTED (`sharing = true`) or STOPPED (`sharing = false`)
     /// sharing our screen on `space` (DEFERRED.md #85a) and announce it at once with
     /// a [`MemberState`] beat (later heartbeats repeat it). The step also carries our
@@ -150,6 +174,24 @@ impl<S: EngineStore> Engine<S> {
                 identity: sender,
             }),
             Signal::State(state) => self.apply_member_state(space, &sender, state, now_ms, step),
+            Signal::Watching(beat) => {
+                // A beat naming more sharers than any honest client sends came from a
+                // broken sender: drop it whole.
+                if beat.sharers.len() > MAX_WATCHED_SHARES {
+                    step.events.push(EngineEvent::Warning(format!(
+                        "dropped a watching beat naming {} sharers from {sender:?}",
+                        beat.sharers.len()
+                    )));
+                    return Ok(());
+                }
+                step.events.push(EngineEvent::WatchBeat {
+                    space: space.clone(),
+                    watching_us: beat.sharers.contains(&self.me),
+                    identity: sender,
+                    device: harmony_account::device_id(&opened.device.device_key),
+                    sent_ms: beat.sent_ms,
+                });
+            }
         }
         Ok(())
     }

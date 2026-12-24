@@ -397,6 +397,26 @@ pub enum EngineEvent {
         identity: IdentityId,
         sharing: bool,
     },
+    /// A member's device told us whose screen shares it is watching on `space`
+    /// (a [`harmony_core_types::WatchBeat`], signed by that device): `watching_us` is
+    /// whether the beat names OUR account. Emitted per beat (not flip-only) with the
+    /// sender's `sent_ms`, so the runner can reorder-guard it and time out a watcher
+    /// whose beats stop. The runner consumes it to decide whom to send our screen
+    /// frames to; it never reaches the app. Ephemeral, never logged or relayed.
+    WatchBeat {
+        space: SpaceId,
+        identity: IdentityId,
+        device: DeviceId,
+        watching_us: bool,
+        sent_ms: u64,
+    },
+    /// The members currently watching OUR screen share on `space` changed (sorted
+    /// accounts; empty once nobody watches). RUNNER-emitted and LOCAL, like
+    /// [`Self::SpeakingChanged`]: the sharer's own tile shows how many watch.
+    ShareWatchers {
+        space: SpaceId,
+        watchers: Vec<IdentityId>,
+    },
     /// We founded or joined `space` (it is now active).
     SpaceJoined(SpaceId),
     /// We LEFT `space`: all local state for it (membership, history, relay
@@ -717,6 +737,10 @@ pub enum EngineError {
          epoch and could not be refreshed; refused to encrypt on a superseded epoch"
     )]
     MediaKeysStale(SpaceId),
+    /// A watching beat may name at most
+    /// [`MAX_WATCHED_SHARES`](harmony_core_types::MAX_WATCHED_SHARES) sharers.
+    #[error("cannot watch {0} screen shares at once")]
+    TooManyWatched(usize),
     #[error("store-and-forward error: {0}")]
     StoreForward(#[from] StoreForwardError),
     #[error("transport frame error: {0}")]

@@ -88,8 +88,18 @@ pub trait H264Encode: Send {
     /// caller sends nothing.
     fn encode(&mut self, frame: &RawFrame) -> Result<EncodedFrame, ScreenError>;
 
-    /// The configured tunables (fixed for the encoder's lifetime).
+    /// The current tunables ([`Self::set_bitrate`] changes the bitrate).
     fn config(&self) -> EncodeConfig;
+
+    /// Make the NEXT encoded frame an IDR keyframe, out of the periodic cadence: a new
+    /// viewer then starts decoding at once instead of waiting up to a GOP (~2 s).
+    fn force_keyframe(&mut self) -> Result<(), ScreenError>;
+
+    /// Change the target average bitrate (bits/s) from the next frame on, keeping the
+    /// share going (the adaptive-quality loop lowers it when upload is tight and raises
+    /// it again once the links are clear). A backend that cannot retune a live session
+    /// may restart its stream with an IDR.
+    fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), ScreenError>;
 }
 
 /// An inter-frame H.264 encoder over OpenH264 — the SOFTWARE backend (cross-platform, and
@@ -105,6 +115,14 @@ impl H264Encoder {
     /// Build the encoder. `cfg` sizes rate control; the frame dimensions are taken from
     /// each [`RawFrame`] at [`Self::encode`] time (OpenH264 re-inits on a size change).
     pub fn new(cfg: EncodeConfig) -> Result<Self, ScreenError> {
+        Ok(Self {
+            inner: Self::build(cfg)?,
+            cfg,
+        })
+    }
+
+    /// One OpenH264 encoder for `cfg`.
+    fn build(cfg: EncodeConfig) -> Result<Encoder, ScreenError> {
         let config = EncoderConfig::new()
             // Screen content (sharp text/UI) rather than camera video.
             .usage_type(UsageType::ScreenContentRealTime)
@@ -123,15 +141,35 @@ impl H264Encoder {
             // GOP = `2 * fps` frames: a periodic IDR ≈ every 2 s, P-frames between. This
             // is the inter-frame cadence (M2); the per-frame `force_intra_frame` is gone.
             .intra_frame_period(IntraFramePeriod::from_num_frames(cfg.idr_interval()));
-        let inner = Encoder::with_api_config(OpenH264API::from_source(), config)
-            .map_err(|e| ScreenError::Encode(e.to_string()))?;
-        Ok(Self { inner, cfg })
+        Encoder::with_api_config(OpenH264API::from_source(), config)
+            .map_err(|e| ScreenError::Encode(e.to_string()))
     }
 }
 
 impl H264Encode for H264Encoder {
     fn config(&self) -> EncodeConfig {
         self.cfg
+    }
+
+    fn force_keyframe(&mut self) -> Result<(), ScreenError> {
+        self.inner.force_intra_frame();
+        Ok(())
+    }
+
+    /// The safe OpenH264 binding has no live rate change, so this builds a fresh encoder
+    /// at the new rate; its first frame is an IDR carrying the same SPS/PPS (same size,
+    /// profile and level), so viewers decode straight through the switch.
+    fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), ScreenError> {
+        if bitrate_bps == self.cfg.bitrate_bps {
+            return Ok(());
+        }
+        let cfg = EncodeConfig {
+            bitrate_bps,
+            ..self.cfg
+        };
+        self.inner = Self::build(cfg)?;
+        self.cfg = cfg;
+        Ok(())
     }
 
     /// Encode one frame as part of the GOP — the encoder itself decides IDR vs P from the
@@ -244,5 +282,38 @@ mod tests {
             (period - 1..=period + 1).contains(&second),
             "IDR period ≈ 2*fps: {kf_idx:?}"
         );
+    }
+
+    /// A forced keyframe lands on the very next frame, mid-GOP; a bitrate change keeps
+    /// the stream going (the rebuilt encoder opens on an IDR) and reports the new rate.
+    #[test]
+    fn force_keyframe_and_set_bitrate_mid_stream() {
+        let cfg = EncodeConfig {
+            fps: 12,
+            bitrate_bps: 2_500_000,
+        };
+        let (w, h) = (160u32, 120u32);
+        let mut enc = H264Encoder::new(cfg).expect("encoder");
+        let mut t = 0u32;
+        let mut next = |enc: &mut H264Encoder| loop {
+            let e = enc.encode(&moving_frame(w, h, t)).expect("encode");
+            t += 1;
+            if !e.annexb.is_empty() {
+                return e.keyframe;
+            }
+        };
+        assert!(next(&mut enc), "opens on an IDR");
+        for _ in 0..4 {
+            assert!(!next(&mut enc), "P-frames inside the GOP");
+        }
+        enc.force_keyframe().expect("force");
+        assert!(next(&mut enc), "the forced frame is an IDR");
+        assert!(!next(&mut enc), "then deltas again");
+
+        enc.set_bitrate(800_000).expect("retune");
+        assert_eq!(enc.config().bitrate_bps, 800_000);
+        assert_eq!(enc.config().fps, 12);
+        assert!(next(&mut enc), "the retuned stream restarts on an IDR");
+        assert!(!next(&mut enc));
     }
 }

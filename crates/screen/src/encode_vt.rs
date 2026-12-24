@@ -34,7 +34,7 @@ use core::ptr::{self, NonNull};
 use std::slice;
 use std::sync::Mutex;
 
-use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFNumber, CFRetained, CFString, CFType};
 use objc2_core_media::{
     kCMVideoCodecType_H264, CMSampleBuffer, CMTime, CMTimeFlags,
     CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
@@ -44,8 +44,9 @@ use objc2_video_toolbox::{
     kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
     kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxKeyFrameInterval,
     kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, kVTCompressionPropertyKey_ProfileLevel,
-    kVTCompressionPropertyKey_RealTime, kVTProfileLevel_H264_Baseline_AutoLevel,
-    VTCompressionSession, VTEncodeInfoFlags, VTSessionSetProperty,
+    kVTCompressionPropertyKey_RealTime, kVTEncodeFrameOptionKey_ForceKeyFrame,
+    kVTProfileLevel_H264_Baseline_AutoLevel, VTCompressionSession, VTEncodeInfoFlags,
+    VTSessionSetProperty,
 };
 
 use crate::encode::{EncodeConfig, EncodedFrame, H264Encode};
@@ -125,6 +126,9 @@ pub struct VideoToolboxEncoder {
     /// Reusable scratch for the RGBA→BGRA swizzle (VideoToolbox takes BGRA). Empty/unused on
     /// the BGRA capture path (no copy); only the synthetic-RGBA test path fills it.
     bgra: Vec<u8>,
+    /// Set by [`H264Encode::force_keyframe`]: the next frame is encoded with
+    /// `kVTEncodeFrameOptionKey_ForceKeyFrame`, then this clears.
+    force_keyframe: bool,
 }
 
 // SAFETY: the only `!Send` field is `session` (a `VTCompressionSession`, marked `!Send` by the
@@ -194,6 +198,7 @@ impl VideoToolboxEncoder {
             height: h,
             frame_index: 0,
             bgra: Vec::new(),
+            force_keyframe: false,
         })
     }
 }
@@ -201,6 +206,26 @@ impl VideoToolboxEncoder {
 impl H264Encode for VideoToolboxEncoder {
     fn config(&self) -> EncodeConfig {
         self.cfg
+    }
+
+    fn force_keyframe(&mut self) -> Result<(), ScreenError> {
+        self.force_keyframe = true;
+        Ok(())
+    }
+
+    /// VideoToolbox retunes a live session: `AverageBitRate` takes effect on the next
+    /// frames, with no new IDR (DEFERRED.md #84).
+    fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), ScreenError> {
+        if bitrate_bps == self.cfg.bitrate_bps {
+            return Ok(());
+        }
+        set_i32(
+            &self.session,
+            unsafe { kVTCompressionPropertyKey_AverageBitRate },
+            i32::try_from(bitrate_bps).unwrap_or(i32::MAX),
+        )?;
+        self.cfg.bitrate_bps = bitrate_bps;
+        Ok(())
     }
 
     fn encode(&mut self, frame: &RawFrame) -> Result<EncodedFrame, ScreenError> {
@@ -265,14 +290,27 @@ impl H264Encode for VideoToolboxEncoder {
         };
         self.frame_index = self.frame_index.saturating_add(1);
 
-        // SAFETY: encode the just-built pixel buffer (deref to &CVImageBuffer). No frame
-        // properties / source refcon / info-flags out. Returns an OSStatus.
+        // A requested keyframe rides this frame's properties (`ForceKeyFrame = true`).
+        let frame_properties = if std::mem::take(&mut self.force_keyframe) {
+            // SAFETY: reading an interned, immutable CFString constant exported by
+            // VideoToolbox; it lives for the whole process.
+            let key: &CFString = unsafe { kVTEncodeFrameOptionKey_ForceKeyFrame };
+            Some(CFDictionary::<CFString, CFBoolean>::from_slices(
+                &[key],
+                &[CFBoolean::new(true)],
+            ))
+        } else {
+            None
+        };
+        // SAFETY: encode the just-built pixel buffer (deref to &CVImageBuffer), with the
+        // optional frame-properties dictionary (a live CFDictionary VideoToolbox retains
+        // as needed). No source refcon / info-flags out. Returns an OSStatus.
         let enc_status = unsafe {
             self.session.encode_frame(
                 &pixel_buffer,
                 pts,
                 duration,
-                None,
+                frame_properties.as_deref().map(|d| d.as_opaque()),
                 ptr::null_mut(),
                 ptr::null_mut(),
             )
@@ -719,5 +757,41 @@ mod tests {
             (period - 2..=period + 2).contains(&second),
             "IDR period ≈ 2*fps: {kf_idx:?}"
         );
+    }
+
+    /// A forced keyframe lands on the next frame mid-GOP, and a live bitrate change keeps
+    /// the session (no new IDR needed) and reports the new rate. Skips like the cadence
+    /// test where VideoToolbox cannot be created.
+    #[test]
+    fn videotoolbox_force_keyframe_and_live_bitrate() {
+        let cfg = EncodeConfig {
+            fps: 12,
+            bitrate_bps: 2_500_000,
+        };
+        let (w, h) = (160u32, 120u32);
+        let mut enc = match VideoToolboxEncoder::new(w, h, cfg) {
+            Ok(enc) => enc,
+            Err(e) => {
+                eprintln!("VideoToolbox unavailable in this environment, skipping: {e}");
+                return;
+            }
+        };
+        let mut t = 0u32;
+        let mut next = |enc: &mut VideoToolboxEncoder| loop {
+            let e = enc.encode(&moving_frame(w, h, t)).expect("encode");
+            t += 1;
+            if !e.annexb.is_empty() {
+                return e.keyframe;
+            }
+        };
+        assert!(next(&mut enc), "opens on an IDR");
+        for _ in 0..4 {
+            next(&mut enc);
+        }
+        enc.force_keyframe().expect("force");
+        assert!(next(&mut enc), "the forced frame is an IDR");
+        enc.set_bitrate(800_000).expect("retune");
+        assert_eq!(enc.config().bitrate_bps, 800_000);
+        next(&mut enc);
     }
 }
