@@ -34,6 +34,8 @@ mod feed;
 mod icons;
 mod inbox;
 mod invite;
+#[cfg(target_os = "ios")]
+mod ios_keyboard;
 mod keyboard;
 mod layout;
 mod nav;
@@ -57,7 +59,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use dioxus::desktop::{use_asset_handler, Config, LogicalSize, WindowBuilder};
+use dioxus::desktop::{use_asset_handler, Config, WindowBuilder};
 use dioxus::prelude::*;
 
 use harmony_core_types::{
@@ -163,9 +165,14 @@ fn main() {
 
     let window = WindowBuilder::new()
         .with_title("harmony")
-        .with_window_icon(window_icon())
-        .with_inner_size(LogicalSize::new(1280.0, 800.0))
-        .with_min_inner_size(LogicalSize::new(760.0, 480.0));
+        .with_window_icon(window_icon());
+    // On iOS tao gives the window (and so the webview) these sizes too, which put the
+    // page in a 1280x800 frame on a phone: the content sat off screen and the phone
+    // showed only the background. iOS keeps the screen's size.
+    #[cfg(not(target_os = "ios"))]
+    let window = window
+        .with_inner_size(dioxus::desktop::LogicalSize::new(1280.0, 800.0))
+        .with_min_inner_size(dioxus::desktop::LogicalSize::new(760.0, 480.0));
 
     let config = Config::new()
         .with_window(window)
@@ -179,6 +186,8 @@ fn main() {
     // iPhone (docs/ios.md): the page runs edge to edge and `ios.css` keeps it inside the
     // safe area and above the keyboard; `touch.rs` adds the swipes. The window sizes
     // above are ignored on iOS.
+    #[cfg(target_os = "ios")]
+    ios_keyboard::hide_form_accessory_bar();
     #[cfg(target_os = "ios")]
     let config = config.with_custom_head(format!("{IOS_HEAD}<script>{}</script>", touch::SWIPE_JS));
 
@@ -199,13 +208,54 @@ const IOS_HEAD: &str = r#"<meta name="viewport" content="width=device-width, ini
   root.dataset.platform = "ios";
   const vv = window.visualViewport;
   if (!vv) return;
+  // Measured on an iPhone (iOS 27): with the keyboard up `visualViewport.height` drops to
+  // what is left (475 of 844) while `innerHeight` stays at 844, but the resize event can
+  // come before the keyboard has finished sliding in, so one reading at the event saw no
+  // keyboard and the composer stayed under it. Re-measure for a second after every event
+  // and after focus moves, and keep the last value that differs.
+  let last = -1;
   const update = () => {
-    const covered = Math.max(0, window.innerHeight - vv.height - vv.offsetTop);
-    root.style.setProperty("--keyboard-inset", covered + "px");
+    const covered = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+    if (covered !== last) {
+      last = covered;
+      root.style.setProperty("--keyboard-inset", covered + "px");
+    }
     if (vv.offsetTop > 0) window.scrollTo(0, 0);
   };
-  vv.addEventListener("resize", update);
-  vv.addEventListener("scroll", update);
+  let settle = 0;
+  const soon = () => {
+    update();
+    clearInterval(settle);
+    let n = 0;
+    settle = setInterval(() => { update(); if (++n >= 10) clearInterval(settle); }, 100);
+  };
+  vv.addEventListener("resize", soon);
+  vv.addEventListener("scroll", soon);
+  window.addEventListener("resize", soon);
+  document.addEventListener("focusin", soon);
+  document.addEventListener("focusout", soon);
+  update();
+
+  // Put the keyboard away by tapping the messages or dragging them up or down, as in
+  // other chat apps (there is no Done bar: `ios_keyboard.rs`). A sideways move is left
+  // to the swipes (`touch.rs`), and buttons in the feed still work after the blur.
+  let t = null;
+  const typing = () => {
+    const a = document.activeElement;
+    return !!a && (a.tagName === "TEXTAREA" || a.tagName === "INPUT" || a.isContentEditable);
+  };
+  const dismiss = () => { if (typing()) document.activeElement.blur(); t = null; };
+  document.addEventListener("touchstart", (e) => {
+    t = e.target instanceof Element && e.target.closest(".feed") && e.touches.length === 1
+      ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null;
+  }, { passive: true });
+  document.addEventListener("touchmove", (e) => {
+    if (!t) return;
+    const dx = e.touches[0].clientX - t.x, dy = e.touches[0].clientY - t.y;
+    if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx)) dismiss();
+    else if (Math.abs(dx) > 10) t = null;
+  }, { passive: true });
+  document.addEventListener("touchend", () => { if (t) dismiss(); }, { passive: true });
 })();
 </script>"#;
 

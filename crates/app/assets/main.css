@@ -6480,6 +6480,10 @@ html[data-platform="ios"] .participant-screen.fullscreen-video {
   height: 100%;
 }
 html[data-platform="ios"] .participant-screen.fullscreen-video { width: 100%; }
+/* The message box: the caret and the keyboard already show where typing goes, and the
+   ring drew a blue box around the field every time it was tapped (Alex, 2026-12-24).
+   The ring stays for a hardware keyboard's Tab focus elsewhere. */
+html[data-platform="ios"] .composer-input:focus-visible { outline-color: transparent; }
 /* No rubber-band bounce of the whole page; lists inside still scroll. */
 html[data-platform="ios"],
 html[data-platform="ios"] body { overscroll-behavior: none; }

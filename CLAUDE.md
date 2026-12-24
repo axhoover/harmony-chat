@@ -210,7 +210,12 @@ All wire protocol and cores are OS-agnostic; only the impure shell (`app`, `runn
   call (`background_modes = ["audio"]` keeps it running; goodbye when the call ends). Swipes (left on a
   message = reply, right = back to the drawer) are `crates/app/src/touch.rs`, injected on iOS
   only; they only press existing buttons, and a test checks the classes they press still exist. CI's `ios` job runs
-  clippy for `aarch64-apple-ios`; keep new OS-specific code compiling there. iroh must stay
+  clippy for `aarch64-apple-ios`; keep new OS-specific code compiling there. Built and run on a
+  real iPhone 12 (iOS 27, 2026-12-24): the window is NOT given the desktop size on iOS (it put the
+  page in a 1280x800 frame), the keyboard inset is re-measured for a second after each viewport or
+  focus change, the keyboard's form bar is hidden (`ios_keyboard.rs`, the app's one `unsafe`: it
+  swaps `-[WKContentView inputAccessoryView]` for nil), and tapping or dragging the feed hides the
+  keyboard. An iOS 27 SDK build traps at launch (no UIScene in tao); docs/ios.md has the stopgap. iroh must stay
   at 1.6 or later: 1.0's `netwatch`/`netdev` do not build for iOS with `libc` >= 0.2.190.
 - **Linux — CI-built + unit-tested only; real-device audio is DEFERRED** (no test machine; see
   DEFERRED.md). cpal→ALSA compiles and unit tests pass in CI, but no one has driven a live call.

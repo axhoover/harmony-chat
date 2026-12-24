@@ -43,7 +43,20 @@ Program.
 
    ```sh
    rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+   rustup component add llvm-tools        # dx strips with rust-objcopy, which needs its libLLVM
+   brew install cmake                     # the vendored libopus (voice codec) builds with cmake
    cargo install dioxus-cli --version 0.7.10 --locked   # must match the dioxus version in crates/app
+   ```
+
+   Every build command below also needs these two in the environment. If `xcode-select -p`
+   prints `/Library/Developer/CommandLineTools`, the first is how the build finds the iPhone
+   SDK without switching your Mac's default with `sudo xcode-select`. dx 0.7.10 does not pass
+   `deployment_target` from `Dioxus.toml` to rustc, which then links for iOS 10 and fails on
+   `___chkstk_darwin`, so set it here to the same value:
+
+   ```sh
+   export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+   export IPHONEOS_DEPLOYMENT_TARGET=17.0
    ```
 
 4. **Make the signing profile once.** `dx` signs with a provisioning profile Xcode made for
@@ -52,7 +65,13 @@ Program.
    - Xcode → File → New → Project → iOS → App. Product Name `app`, Organization
      Identifier `chat.harmony` (so the bundle identifier reads `chat.harmony.app`), Team
      = your Personal Team. Save it anywhere (it is thrown away afterwards).
-   - Pick the iPhone as the run destination and press Run (⌘R).
+     Xcode 27 may skip those fields and make an "Untitled Project": then select the target
+     (under TARGETS, not the project), and in **Build Settings** search "bundle identifier"
+     and set **Product Bundle Identifier** to `chat.harmony.app`; under **Signing &
+     Capabilities** pick your Personal Team.
+   - Pick the iPhone as the run destination and press Run (⌘R). The test app itself does
+     not have to install: what `dx` needs is the profile, which Xcode writes to
+     `~/Library/Developer/Xcode/UserData/Provisioning Profiles/` and which lists the phone.
    - If Xcode says the identifier is not available, use another one that is yours, such
      as `computer.<yourname>.harmony`, in Xcode AND in `crates/app/Dioxus.toml` as
      `identifier = "…"` under `[ios]` (do not change `[bundle] identifier`: the desktop
@@ -72,6 +91,30 @@ Program.
 
    `--release` matters: the post-quantum crypto is slow in a debug build. The app's log
    prints in this terminal; keep it open while you test.
+
+   **iOS 27 SDK (Xcode 27): the app does not launch yet.** UIKit now refuses to start an app
+   built with the iOS 27 SDK that does not use the scene life cycle, and the windowing
+   library under Dioxus (tao 0.34) has none: the app stops at once with `SIGTRAP` in
+   `_UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption`. Until tao adopts scenes,
+   build with `dx build --platform ios --device --release`, then mark the binary as built
+   with the iOS 26 SDK, re-sign it with the same identity and entitlements, and install it
+   (the check applies only to apps built with the new SDK):
+
+   ```sh
+   APP=../../target/dx/harmony/release/ios/Harmony.app
+   codesign -d --entitlements - --xml "$APP" > /tmp/harmony-ent.plist
+   ID=$(codesign -dvv "$APP" 2>&1 | sed -n 's/^Authority=//p' | head -1)
+   vtool -set-build-version ios 17.0 26.0 -replace -output "$APP/harmony.new" "$APP/harmony"
+   mv "$APP/harmony.new" "$APP/harmony"
+   codesign --force --sign "$ID" --entitlements /tmp/harmony-ent.plist --generate-entitlement-der "$APP"
+   xcrun devicectl list devices                       # the phone's identifier
+   xcrun devicectl device install app --device <identifier> "$APP"
+   xcrun devicectl device process launch --device <identifier> --console chat.harmony.app
+   ```
+
+   The last command shows the app's log. This is a stopgap for the trial; App Store
+   uploads will need the iOS 27 SDK from April 2027, so scene support in tao (or a
+   scene delegate of our own) is the real fix.
 
 ## The trial checklist
 
