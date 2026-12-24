@@ -3352,7 +3352,6 @@ dependencies = [
 name = "harmony-app"
 version = "0.2.0"
 dependencies = [
- "apple-native-keyring-store",
  "arboard",
  "base64 0.22.1",
  "dioxus",

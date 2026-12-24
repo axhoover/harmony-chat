@@ -103,7 +103,7 @@ fn ProfileSection() -> Element {
 
     let choose_avatar = move |_| {
         spawn(async move {
-            let Some(file) = rfd::AsyncFileDialog::new()
+            let Some(file) = crate::file_dialog::AsyncFileDialog::new()
                 .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
                 .set_title("Choose a profile picture")
                 .pick_file()

@@ -23,3 +23,16 @@ icon       = [
   "assets/icon-1024.png",
   "assets/icon.svg",
 ]
+
+# iPhone build (docs/ios.md): `dx serve --platform ios --device` from this folder.
+# A free Apple account signs with a provisioning profile for exactly this bundle
+# identifier (`[bundle] identifier` above), which Xcode makes once (see the doc).
+[ios]
+deployment_target = "17.0"
+
+# Extra Info.plist keys. iOS asks the person before the first use of each and shows
+# these sentences.
+[ios.plist]
+NSLocalNetworkUsageDescription = "Harmony connects directly to people on the same network as you, so your messages and calls don't take a detour."
+NSMicrophoneUsageDescription = "Harmony uses the microphone when you join a voice channel."
+NSCameraUsageDescription = "Harmony uses the camera when you take a photo to send."
