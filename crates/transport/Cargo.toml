@@ -27,7 +27,7 @@ tracing.workspace = true
 # Verified against the vendored source of these exact versions (the public API
 # moved a lot pre-1.0 — e.g. `NodeId` -> `EndpointId`, `NodeAddr` -> `EndpointAddr`,
 # discovery -> "address lookup"). DO NOT bump without re-checking the API.
-iroh = "=1.0.0"
+iroh = "=1.7.0"
 iroh-gossip = "=0.101.0"
 
 # mDNS / LAN address lookup for INTERNET-mode discovery. In iroh 1.0 the mDNS
