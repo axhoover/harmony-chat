@@ -266,7 +266,8 @@ fn ChannelsSection(space: SpaceId) -> Element {
                             action: ChannelAction::Create,
                         }));
                     },
-                    "＋ Create text channel"
+                    Icon { name: IconName::Plus, size: 16 }
+                    "Create text channel"
                 }
                 button {
                     class: "btn-ghost",
@@ -277,7 +278,8 @@ fn ChannelsSection(space: SpaceId) -> Element {
                             action: ChannelAction::CreateVoice,
                         }));
                     },
-                    "＋ Create voice channel"
+                    Icon { name: IconName::Plus, size: 16 }
+                    "Create voice channel"
                 }
             }
         }
@@ -367,7 +369,8 @@ fn EmojiSection(space: SpaceId) -> Element {
                             crate::add_custom_emoji_from_dialog(ui, session.handle.clone(), space).await;
                         });
                     },
-                    "＋ Upload emoji"
+                    Icon { name: IconName::Plus, size: 16 }
+                    "Upload emoji"
                 }
             }
         }

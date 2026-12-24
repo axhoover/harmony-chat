@@ -3175,7 +3175,7 @@ fn sync_states(step: &EngineStep, ch: &SpaceId) -> Vec<bool> {
     step.events
         .iter()
         .filter_map(|e| match e {
-            EngineEvent::SyncStateChanged { space, syncing } if space == ch => Some(*syncing),
+            EngineEvent::SyncStateChanged { space, syncing, .. } if space == ch => Some(*syncing),
             _ => None,
         })
         .collect()
@@ -5365,8 +5365,9 @@ fn restart_mid_add_keeps_the_welcome_route() {
         .expect("add");
 
     let mut a = restart(a, config());
-    a.engine.tick(50_000).expect("re-arm");
-    let finalized = a.engine.tick(51_000).expect("finalize");
+    // Alice is alone in the space, so the first tick re-arms AND finalizes the
+    // revived add (nobody else could commit at this epoch).
+    let finalized = a.engine.tick(50_000).expect("re-arm and finalize");
     let (welcome, got_route) = finalized
         .key_exchange()
         .iter()

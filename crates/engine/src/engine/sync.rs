@@ -59,14 +59,29 @@ impl<S: EngineStore> Engine<S> {
     /// commit enters/leaves pending, an epoch advances, or we cross into/out of behind).
     pub(super) fn emit_sync_if_changed(&mut self, space: &SpaceId, step: &mut EngineStep) {
         let syncing = self.is_syncing(space);
-        let prev = self.sync_emitted.get(space).copied().unwrap_or(false);
-        if syncing != prev {
-            self.sync_emitted.insert(space.clone(), syncing);
+        let own_change = syncing && self.is_own_change_only(space);
+        let now = (syncing, own_change);
+        let prev = self
+            .sync_emitted
+            .get(space)
+            .copied()
+            .unwrap_or((false, false));
+        if now != prev {
+            self.sync_emitted.insert(space.clone(), now);
             step.events.push(EngineEvent::SyncStateChanged {
                 space: space.clone(),
                 syncing,
+                own_change,
             });
         }
+    }
+
+    /// Whether the ONLY reason `space` is in flux is our own pending commit (a
+    /// setting, role, invite or member change we made, waiting out the settle
+    /// window), not that we are behind or settling someone else's commit. The app
+    /// words the two differently: "Applying a change" versus "Catching up".
+    fn is_own_change_only(&self, space: &SpaceId) -> bool {
+        self.has_pending_commit(space) && !self.is_behind(space) && !self.settling_foreign(space)
     }
 
     /// Ask the space for everything we have not applied (e.g. on reconnect).

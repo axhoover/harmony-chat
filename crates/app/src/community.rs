@@ -458,6 +458,10 @@ pub(crate) fn ThreadPanel() -> Element {
                     "aria-label": "Reply in thread",
                     rows: "2",
                     value: "{draft}",
+                    // Opening a thread is to write in it: take the focus (Discord does).
+                    onmounted: move |e| async move {
+                        let _ = e.set_focus(true).await;
+                    },
                     oninput: move |e| draft.set(e.value()),
                     onkeydown: move |e| {
                         if e.key() == Key::Enter && !e.modifiers().shift() {
@@ -673,7 +677,8 @@ pub(crate) fn PollModal(space: SpaceId) -> Element {
                     button {
                         class: "btn-ghost",
                         onclick: move |_| options.write().push(String::new()),
-                        "＋ Add option"
+                        Icon { name: IconName::Plus, size: 16 }
+                        "Add option"
                     }
                 }
                 label { class: "poll-modal-multi",

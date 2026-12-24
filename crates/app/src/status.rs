@@ -29,6 +29,9 @@ pub(crate) enum SpaceStatus {
     Connecting,
     /// Receiving what was missed while away (an epoch change is settling).
     CatchingUp,
+    /// Our own change to the space (a setting, a role, a member) is being agreed
+    /// with the others: it waits out the commit settle window before it applies.
+    Applying,
     /// A member runs a newer Harmony, so some of their messages may not show.
     UpdateNeeded,
     /// Nobody else has joined the space yet.
@@ -42,6 +45,7 @@ impl SpaceStatus {
             SpaceStatus::Unreachable => "No one reachable",
             SpaceStatus::Connecting => "Connecting…",
             SpaceStatus::CatchingUp => "Catching up…",
+            SpaceStatus::Applying => "Applying your change…",
             SpaceStatus::UpdateNeeded => "Update available",
             SpaceStatus::Alone => "Only you are here",
         }
@@ -59,6 +63,9 @@ impl SpaceStatus {
             SpaceStatus::CatchingUp => {
                 "You were away and are receiving what you missed. Messages you write now are sent once that finishes."
             }
+            SpaceStatus::Applying => {
+                "Your change to this space (a setting, a role or a member) waits up to half a minute in case another member changed something at the same moment, then applies by itself. You can keep writing."
+            }
             SpaceStatus::UpdateNeeded => {
                 "Someone here uses a newer version of Harmony. Update to see all of their messages."
             }
@@ -70,7 +77,10 @@ impl SpaceStatus {
 
     pub(crate) fn tone(self) -> Tone {
         match self {
-            SpaceStatus::Connecting | SpaceStatus::CatchingUp | SpaceStatus::Alone => Tone::Neutral,
+            SpaceStatus::Connecting
+            | SpaceStatus::CatchingUp
+            | SpaceStatus::Applying
+            | SpaceStatus::Alone => Tone::Neutral,
             SpaceStatus::Unreachable | SpaceStatus::UpdateNeeded => Tone::Warn,
         }
     }
@@ -93,6 +103,8 @@ pub(crate) struct StatusInputs {
     pub(crate) connected: Option<bool>,
     /// The engine reported `SyncStateChanged { syncing: true }`.
     pub(crate) syncing: bool,
+    /// ...and the only reason is our own pending change (`own_change`).
+    pub(crate) own_change: bool,
     /// A peer advertised a newer protocol version, and it was not dismissed.
     pub(crate) version_ahead: bool,
     /// How many OTHER members the roster lists.
@@ -106,9 +118,16 @@ pub(crate) struct StatusInputs {
 /// A space nobody else has joined says so whatever the transport reports, since
 /// "no peer connected" is then expected rather than a problem.
 pub(crate) fn space_status(i: StatusInputs) -> Option<SpaceStatus> {
+    let in_flux = || {
+        if i.own_change {
+            SpaceStatus::Applying
+        } else {
+            SpaceStatus::CatchingUp
+        }
+    };
     if i.others == 0 {
         return Some(if i.syncing {
-            SpaceStatus::CatchingUp
+            in_flux()
         } else {
             SpaceStatus::Alone
         });
@@ -119,7 +138,7 @@ pub(crate) fn space_status(i: StatusInputs) -> Option<SpaceStatus> {
         Some(true) => {}
     }
     if i.syncing {
-        return Some(SpaceStatus::CatchingUp);
+        return Some(in_flux());
     }
     if i.version_ahead {
         return Some(SpaceStatus::UpdateNeeded);
@@ -167,6 +186,20 @@ mod tests {
     }
 
     #[test]
+    fn our_own_change_reads_as_applying_not_catching_up() {
+        let mut i = connected();
+        i.syncing = true;
+        i.own_change = true;
+        assert_eq!(space_status(i), Some(SpaceStatus::Applying));
+        i.own_change = false;
+        assert_eq!(space_status(i), Some(SpaceStatus::CatchingUp));
+        // Alone, an own change still reads as ours.
+        i.others = 0;
+        i.own_change = true;
+        assert_eq!(space_status(i), Some(SpaceStatus::Applying));
+    }
+
+    #[test]
     fn a_space_nobody_else_joined_is_alone_not_offline() {
         for connected in [None, Some(false), Some(true)] {
             let i = StatusInputs {
@@ -183,6 +216,7 @@ mod tests {
         assert!(SpaceStatus::Alone.holds_sends());
         assert!(SpaceStatus::Connecting.holds_sends());
         assert!(!SpaceStatus::CatchingUp.holds_sends());
+        assert!(!SpaceStatus::Applying.holds_sends());
         assert!(!SpaceStatus::UpdateNeeded.holds_sends());
     }
 }

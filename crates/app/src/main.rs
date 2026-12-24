@@ -41,6 +41,7 @@ mod onboarding;
 mod paths;
 mod private_channels;
 mod profile;
+mod quit;
 mod render;
 mod revisions;
 mod settings;
@@ -152,7 +153,17 @@ fn main() {
         .with_min_inner_size(LogicalSize::new(760.0, 480.0));
 
     dioxus::LaunchBuilder::desktop()
-        .with_cfg(Config::new().with_window(window))
+        .with_cfg(
+            Config::new()
+                .with_window(window)
+                // The loop's LAST event (window closed, Cmd+Q, SIGTERM): stop the
+                // runner so it says goodbye before the process exits.
+                .with_custom_event_handler(|event, _| {
+                    if matches!(event, dioxus::desktop::tao::event::Event::LoopDestroyed) {
+                        quit::stop_runner_blocking();
+                    }
+                }),
+        )
         .launch(App);
 }
 
@@ -212,6 +223,7 @@ fn App() -> Element {
         join_names: use_signal(HashMap::new),
         join_status: use_signal(HashMap::new),
         syncing: use_signal(HashSet::new),
+        applying: use_signal(HashSet::new),
         version_ahead: use_signal(HashSet::new),
         update: use_signal(updates::UpdateState::default),
         update_status: use_signal(String::new),
@@ -768,15 +780,16 @@ async fn build_session(
     } else {
         None
     };
-    // The JoinHandle is dropped (it detaches, does NOT abort); the runner stays
-    // alive because `handle` lives in the session.
-    let (handle, _join) = Runner::spawn_with_screen(
+    // The runner stays alive because `handle` lives in the session; the exit path
+    // (`quit`) keeps a second handle and the JoinHandle to stop it cleanly.
+    let (handle, join) = Runner::spawn_with_screen(
         engine,
         transport,
         runner_config,
         Some(backend),
         screen_backend,
     );
+    quit::register(handle.clone(), join);
     // A just-linked device joins its account's spaces through the normal
     // KeyPackage -> Welcome flow, bootstrapping from the device that linked it.
     if let Some((spaces, bootstrap)) = joins {
@@ -1259,6 +1272,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.offline_notices.write().remove(&space);
                 ui.connections.write().remove(&space);
                 ui.syncing.write().remove(&space);
+                ui.applying.write().remove(&space);
                 ui.version_ahead.write().remove(&space);
                 // The runner ends any active call on leave; clear the local marker too.
                 ui.calls.write().remove(&space);
@@ -1365,9 +1379,22 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // The space's epoch went in/out of flux (a membership commit propagating,
             // or we are catching up). Toggle the composer's non-blocking "Syncing…"
             // indicator. Flip-only from the engine, so this writes at most once per flip.
-            EngineEvent::SyncStateChanged { space, syncing } => {
+            EngineEvent::SyncStateChanged {
+                space,
+                syncing,
+                own_change,
+            } => {
+                if own_change {
+                    ui.applying.write().insert(space.clone());
+                } else {
+                    ui.applying.write().remove(&space);
+                }
                 if ui.selected.peek().as_ref() == Some(&space) {
-                    let text = if syncing { "Syncing" } else { "Up to date" };
+                    let text = match (syncing, own_change) {
+                        (true, true) => "Applying your change",
+                        (true, false) => "Syncing",
+                        (false, _) => "Up to date",
+                    };
                     a11y::announce(ui, a11y::Announcement::polite(text).grouped("sync changes"));
                 }
                 if syncing {
@@ -3169,6 +3196,7 @@ fn status_inputs(ui: Ui, space: &SpaceId) -> status::StatusInputs {
     status::StatusInputs {
         connected: ui.connections.read().get(space).copied(),
         syncing: ui.syncing.read().contains(space),
+        own_change: ui.applying.read().contains(space),
         version_ahead: ui.version_ahead.read().contains(space),
         others: others.len(),
         others_online: others.iter().filter(|id| verdict(id) == Some(true)).count(),
@@ -4094,7 +4122,8 @@ fn ReactPickerOverlay() -> Element {
                             add_custom_emoji_from_dialog(ui, session.handle.clone(), space).await;
                         });
                     },
-                    "＋ Add emoji"
+                    Icon { name: IconName::Plus, size: 16 }
+                    "Add emoji"
                 }
             }
         }
@@ -4753,11 +4782,14 @@ fn Feed() -> Element {
     let in_call = ui.calls.read().contains(&space);
 
     let feed_label = format!("Messages in #{}", channel_name_in_view(ui, &space));
-    let intro_icon = if is_voice_channel(ui, &space, &channel) {
+    let voice = is_voice_channel(ui, &space, &channel);
+    let intro_icon = if voice {
         IconName::Volume
     } else {
         IconName::Hash
     };
+    // A voice channel is named without the `#` its header icon replaces.
+    let shown_name = channel_label(&channel_name, voice);
     rsx! {
         main { class: "feed-wrap",
             if in_call {
@@ -4792,9 +4824,9 @@ fn Feed() -> Element {
                     // and, while it is empty, the action that fills it.
                     div { class: "feed-intro",
                         div { class: "feed-intro-hash", aria_hidden: "true", Icon { name: intro_icon, size: 32 } }
-                        h2 { class: "feed-intro-title", "Welcome to #{channel_name}" }
+                        h2 { class: "feed-intro-title", "Welcome to {shown_name}" }
                         p { class: "feed-intro-text",
-                            "This is the start of #{channel_name}. Messages here are end-to-end encrypted and kept on members' devices, not on a server."
+                            "This is the start of {shown_name}. Messages here are end-to-end encrypted and kept on members' devices, not on a server."
                         }
                         if items.is_empty() {
                             div { class: "feed-intro-actions",
@@ -5443,6 +5475,9 @@ fn MsgLine(
                                 author: author.clone(),
                                 snippet: reply_snippet.clone(),
                             }));
+                        // Type the reply straight away (mouse or the R key), as in
+                        // Discord: the focus moves to the message box.
+                        focus_composer();
                     },
                     Icon { name: IconName::Reply, size: 18 }
                 }
@@ -5512,7 +5547,9 @@ fn delete_for_everyone(ui: Ui, space: SpaceId, id: MessageId, author: IdentityId
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
-    spawn(async move {
+    // `spawn_forever`: closing the confirm (just above) unmounts the component
+    // this runs in, which would cancel a scoped `spawn` before the delete is sent.
+    dioxus::core::spawn_forever(async move {
         if let Err(e) = session
             .handle
             .send_op(
@@ -5568,7 +5605,10 @@ fn save_edit(
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
-    spawn(async move {
+    // `spawn_forever`: closing the edit box (just above) unmounts the component
+    // this runs in, and a scoped `spawn` would be cancelled with it before the
+    // edit is sent.
+    dioxus::core::spawn_forever(async move {
         if let Err(e) = session
             .handle
             .send_op(
@@ -6278,6 +6318,7 @@ fn Composer(space: SpaceId) -> Element {
         .get(&space)
         .and_then(|model| model.channels.get(&channel).map(|c| c.name.clone()))
         .unwrap_or_else(|| ChannelId::GENERAL_NAME.to_string());
+    let channel_name = channel_label(&channel_name, is_voice_channel(ui, &space, &channel));
 
     // Who is typing in this channel, by display name.
     let typing_line = {
@@ -6478,8 +6519,8 @@ fn Composer(space: SpaceId) -> Element {
                 textarea {
                     id: "{COMPOSER_INPUT_ID}",
                     class: "composer-input",
-                    placeholder: "Message #{channel_name}",
-                    "aria-label": "Message #{channel_name}",
+                    placeholder: "Message {channel_name}",
+                    "aria-label": "Message {channel_name}",
                     // The @ / : suggestion list, announced via the active option
                     // (WAI-ARIA autocomplete on a textbox).
                     "aria-autocomplete": "list",
@@ -7701,6 +7742,30 @@ async fn read_composer_caret() -> Option<usize> {
     eval.recv::<u32>().await.ok().map(|n| n as usize)
 }
 
+/// How a channel is named in running text: `#name` for a text channel, the bare
+/// name for a voice channel (its speaker icon stands where the `#` would).
+fn channel_label(name: &str, voice: bool) -> String {
+    if voice {
+        name.to_string()
+    } else {
+        format!("#{name}")
+    }
+}
+
+/// Focus the composer textarea, caret at the end, on the next animation frame (after
+/// Dioxus commits whatever the caller just changed, such as the reply banner).
+fn focus_composer() {
+    spawn(async move {
+        let js = format!(
+            "requestAnimationFrame(() => {{ \
+               const el = document.getElementById('{COMPOSER_INPUT_ID}'); \
+               if (el) {{ el.focus(); el.selectionStart = el.selectionEnd = el.value.length; }} \
+             }})"
+        );
+        let _ = document::eval(&js).await;
+    });
+}
+
 /// Move the composer textarea's caret to UTF-16 offset `utf16_pos` after a
 /// programmatic splice (a value change otherwise jumps the caret to the end). Runs on
 /// the next animation frame so it applies AFTER Dioxus commits the new value.
@@ -8353,6 +8418,12 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_voice_channel_is_named_without_a_hash() {
+        assert_eq!(channel_label("general", false), "#general");
+        assert_eq!(channel_label("General", true), "General");
+    }
     use harmony_core_types::{
         CallEvent, Content, EmojiRef, IdentityId, Reaction, ReactionOp, SendTime,
     };
