@@ -34,6 +34,7 @@ harmony-relay      = { path = "crates/relay" }
 harmony-store      = { path = "crates/store" }
 harmony-engine     = { path = "crates/engine" }
 harmony-model      = { path = "crates/model" }
+harmony-scrub      = { path = "crates/scrub" }
 harmony-media-core = { path = "crates/media-core" }
 harmony-media-sframe = { path = "crates/media-sframe" }
 harmony-media-keys = { path = "crates/media-keys" }

@@ -85,7 +85,7 @@ impl FileAssets {
     }
 
     /// Clone the current handle, or `None` if no session has unlocked yet.
-    fn handle(&self) -> Option<RunnerHandle> {
+    pub(crate) fn handle(&self) -> Option<RunnerHandle> {
         self.0
             .handle
             .lock()
@@ -116,6 +116,18 @@ pub(crate) fn file_src(hash: &[u8; 32], mime: &str, size: u64) -> String {
 /// endpoint of the explicit blob fetch; nothing here re-propagates them.
 pub(crate) fn avatar_src(image: &AvatarImage) -> String {
     file_src(&image.hash, image.mime.media_type(), u64::from(image.size))
+}
+
+/// The `src` a `<video>` preview of a held blob plays from. Linux streams it over the
+/// loopback stream ([`crate::video_stream`]) because WebKitGTK cannot play media from a
+/// custom scheme; macOS and Windows (and Linux if that stream failed to start) use the
+/// same asset path as images.
+pub(crate) fn video_src(hash: &[u8; 32], mime: &str, size: u64) -> String {
+    #[cfg(target_os = "linux")]
+    if let Some(src) = crate::video_stream::src(hash, mime, size) {
+        return src;
+    }
+    file_src(hash, mime, size)
 }
 
 /// Serve a `/harmony-file/<b64-mime>/<size>/<hex>` request from the blob store — the
@@ -189,9 +201,9 @@ pub(crate) fn serve(assets: &FileAssets, request: &AssetRequest, responder: Requ
 
 /// A byte range to serve, inclusive of both ends and clamped to the body.
 #[derive(Debug, PartialEq, Eq)]
-struct ByteRange {
-    start: u64,
-    end: u64,
+pub(crate) struct ByteRange {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
 }
 
 /// Parse a single HTTP `Range` header value against a body of `total` bytes. Returns
@@ -199,7 +211,7 @@ struct ByteRange {
 /// `bytes=-suffix`, clamped to the body; `None` to serve the FULL body (no header,
 /// multiple ranges, a non-`bytes` unit, or anything malformed/unsatisfiable). Pure and
 /// panic-free — the dispatch's "ignore/clamp malformed ranges to the full body".
-fn parse_range(header: Option<&str>, total: u64) -> Option<ByteRange> {
+pub(crate) fn parse_range(header: Option<&str>, total: u64) -> Option<ByteRange> {
     let spec = header?.trim().strip_prefix("bytes=")?;
     // Single range only; a comma means a multipart range we do not serve → full body.
     if spec.contains(',') {
@@ -294,14 +306,14 @@ fn segments(path: &str) -> Vec<&str> {
 /// Parse the 32-byte blob hash from a `harmony-file` request path: the LAST non-empty
 /// path segment, decoded as exactly 64 hex chars. `None` for anything else (→ a 400,
 /// never a panic).
-fn hash_from_path(path: &str) -> Option<[u8; 32]> {
+pub(crate) fn hash_from_path(path: &str) -> Option<[u8; 32]> {
     hash_from_hex(segments(path).last()?)
 }
 
 /// Parse the declared blob byte length carried in the path: the SECOND-to-last non-empty
 /// segment (before the hash). `None` if missing/garbled — the handler then serves a full
 /// read rather than a ranged one.
-fn size_from_path(path: &str) -> Option<u64> {
+pub(crate) fn size_from_path(path: &str) -> Option<u64> {
     let segs = segments(path);
     let n = segs.len();
     if n < 2 {
@@ -313,7 +325,7 @@ fn size_from_path(path: &str) -> Option<u64> {
 /// Decode the file mime carried in the path: the THIRD-to-last non-empty segment (before
 /// `<size>/<hash>`), base64url(no-pad)-encoded so it is always path-safe. Falls back to
 /// [`DEFAULT_MIME`] on a missing/garbled segment (Content-Type is best-effort).
-fn mime_from_path(path: &str) -> String {
+pub(crate) fn mime_from_path(path: &str) -> String {
     let segs = segments(path);
     let n = segs.len();
     if n < 3 {

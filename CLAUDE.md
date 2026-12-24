@@ -128,6 +128,17 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
 
 Shell / tooling:
 - `app`         — Dioxus (`dioxus-desktop`) GUI. Thin: it drives `runner`, holds no protocol logic.
+- `scrub`       — `harmony-scrub`: PURE, lossless removal of identifying METADATA from a photo or
+                  video before it is sent (no I/O, no decoder, `thiserror` only). JPEG / PNG / WebP /
+                  GIF are rebuilt without Exif, XMP, IPTC, comments and thumbnails, keeping pixels,
+                  the colour profile and a one-tag Exif ORIENTATION (so photos stay upright); MP4 /
+                  MOV and HEIC / AVIF are cleaned IN PLACE (same size, no re-encode: metadata boxes
+                  become `free`, creation dates zeroed, Exif/XMP items emptied). A format it cannot
+                  clean (TIFF, camera RAW, JPEG XL, a malformed file) is an ERROR, never a silent
+                  pass-through; a camera telemetry track (GPS in GoPro/drone video) is a RESIDUAL.
+                  The app's `media_prep` runs it on every attached photo/video and asks the sender
+                  before sending anything it could not clean; on macOS a HEIC is first converted to
+                  JPEG by the OS (`sips`), elsewhere it is cleaned and sent as HEIC (DEFERRED.md #122).
 - `updater`     — `harmony-updater`: the UPDATE MANIFEST (unsigned by Alex's choice; trusted via HTTPS to
                   GitHub, docs/releasing.md), the verified staged download (size + SHA-256) and the per-OS in-place install. NO
                   networking (the app fetches and feeds it bytes) and NO protocol crate: it depends on
@@ -1019,7 +1030,10 @@ MUST preserve:
   = BLAKE3 hash + size + mime) travel on the wire; bytes move solely via explicit on-demand
   iroh-blobs fetch. Inline image/video render in the GUI via the `harmony-file` custom asset
   protocol (`crates/app/src/file_asset.rs`) — bytes streamed by hash from the local blob store,
-  HTTP `Range`-capable, alongside `harmony-screen`; a `Range` request reads ONLY that span off
+  HTTP `Range`-capable, alongside `harmony-screen`; on LINUX a `<video>` instead loads from a loopback
+  HTTP server (`crates/app/src/video_stream.rs`: 127.0.0.1, random port, a 256-bit secret path prefix,
+  GET/HEAD only, streamed in 1 MiB steps) because WebKitGTK cannot play media from a custom URI scheme
+  (WebKit bug 146351); an image or video the webview cannot decode falls back to the Save card; a `Range` request reads ONLY that span off
   disk (transport `read_blob_range` → iroh-blobs `export_ranges`, runner `Command::ReadBlobRange`),
   capped per `206` to a 4 MiB window, so a large `<video>` seeks without buffering the whole file
   (#24); avatars render from the SAME `harmony-file` path keyed by their hash (the runner's

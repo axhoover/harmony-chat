@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Maximum file size we will serve or fetch, in bytes (150 MiB). A guard against
+/// Maximum file size we will serve or fetch, in bytes (300 MiB). A guard against
 /// oversize abuse; the propagation cost is unaffected because only the [`FileRef`]
 /// metadata is ever broadcast. 300 MiB still fits a `u32`, so transport length checks
 /// stay exact. Image/video now PREVIEW at any size by streaming over the `harmony-file`
