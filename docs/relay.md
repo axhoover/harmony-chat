@@ -326,7 +326,8 @@ still comes from the sender (or any member's direct copy) when they are online.
 
 **Trust.** Anyone with the share link can delete or fill the buffer (availability, §7), and
 a former member still holds the seal key, so nothing read from the buffer is trusted: a
-client downloads only a hash a live message references, reads at most the largest file
+client downloads only a hash a live message (or the space's agreed context, for its icon)
+references, reads at most the largest file
 anyone may send, and keeps the bytes only if their BLAKE3 hash is that reference. A file that
 fails the check is deleted from the buffer and left alone for an hour; the post is not
 affected. Residuals are in DEFERRED.md #120.

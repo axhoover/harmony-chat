@@ -46,6 +46,7 @@
 // which carries a module-scoped `#[allow(unsafe_code)]` with each `unsafe` block audited.
 #![deny(unsafe_code)]
 
+mod access;
 mod capture;
 mod encode;
 mod error;
@@ -75,6 +76,7 @@ mod capture_win;
 #[allow(unsafe_code)]
 mod encode_vt;
 
+pub use access::{capture_access, request_capture_access, AccessRequest, CaptureAccess};
 pub use capture::{ScreenCapture, SyntheticScreenCapture};
 pub use encode::{EncodeConfig, EncodedFrame, H264Encode, H264Encoder};
 pub use error::ScreenError;

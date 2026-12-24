@@ -4694,3 +4694,89 @@ async fn a_welcome_failing_the_invites_topic_check_is_refused() {
     .expect("join ok");
     wait_for(&mut c_events, "C joined", |e| is_joined(e, &ch)).await;
 }
+
+/// A space's icon: A sets one from an ordinary PNG; B sees the new context and
+/// fetches the picture on its own (no click), which is a 256 px square PNG whose
+/// bytes hash to the reference. Something that is not an image is refused before
+/// anything is committed, and clearing the icon reaches B too.
+#[tokio::test]
+async fn space_icon_reaches_a_member_and_is_fetched() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = space();
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+
+    let err = timeout(
+        T,
+        a.handle
+            .set_space_icon(ch.clone(), Some(b"not an image".to_vec())),
+    )
+    .await
+    .expect("bad icon timeout")
+    .expect_err("not an image");
+    assert!(matches!(err, RunnerError::Image(_)), "{err:?}");
+
+    timeout(
+        T,
+        a.handle
+            .set_space_icon(ch.clone(), Some(make_test_png(640, 400, 7))),
+    )
+    .await
+    .expect("set icon timeout")
+    .expect("set icon ok");
+    let icon = match wait_for(&mut b_events, "B sees the icon in the context", |e| {
+        matches!(e, EngineEvent::SpaceContextChanged { space, context }
+            if space == &ch && context.meta.icon.is_some())
+    })
+    .await
+    {
+        EngineEvent::SpaceContextChanged { context, .. } => {
+            context.meta.icon.expect("icon present")
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(icon.mime, "image/png");
+    wait_for(
+        &mut b_events,
+        "B fetches the icon",
+        |e| matches!(e, EngineEvent::FileAvailable { hash } if *hash == icon.hash),
+    )
+    .await;
+    let bytes = timeout(T, b.handle.file_bytes(icon.hash))
+        .await
+        .expect("bytes timeout")
+        .expect("bytes ok")
+        .expect("B holds the icon");
+    assert_eq!(blake3::hash(&bytes).as_bytes(), &icon.hash);
+    assert_eq!(bytes.len() as u64, icon.size);
+    let decoded = image::load_from_memory(&bytes).expect("a PNG");
+    assert_eq!((decoded.width(), decoded.height()), (256, 256));
+
+    // B has no Manage space: refused before anything is served or committed.
+    let err = timeout(
+        T,
+        b.handle
+            .set_space_icon(ch.clone(), Some(make_test_png(64, 64, 9))),
+    )
+    .await
+    .expect("b icon timeout")
+    .expect_err("B may not change the icon");
+    assert!(matches!(err, RunnerError::Engine(_)), "{err:?}");
+
+    timeout(T, a.handle.set_space_icon(ch.clone(), None))
+        .await
+        .expect("clear timeout")
+        .expect("clear ok");
+    wait_for(&mut b_events, "B sees the icon cleared", |e| {
+        matches!(e, EngineEvent::SpaceContextChanged { space, context }
+            if space == &ch && context.meta.icon.is_none())
+    })
+    .await;
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
