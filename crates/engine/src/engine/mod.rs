@@ -175,7 +175,10 @@ pub const MAX_LOGICAL: u64 = 1 << 48;
 /// 25: files through the relay (`docs/relay.md` §9): `DepotConfig::{media_mb,
 /// media_file_mb}` in the space context, the sealed file buffer
 /// (`harmony_depot::media`) and the held-files list in every ack file.
-pub const PROTOCOL_VERSION: u32 = 25;
+/// 26: direct messages (`docs/direct-messages.md`): `TAG_DIRECT` envelopes carried
+/// through shared spaces, the `direct` flag on a buffered catch-up frame,
+/// `SpaceContext::direct` and the `SEND_DIRECT_MESSAGES` permission.
+pub const PROTOCOL_VERSION: u32 = 26;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -634,7 +637,7 @@ pub struct Engine<S> {
     /// sync-state event is FLIP-ONLY (like `SpeakingChanged`): we push it only when
     /// [`Self::is_syncing`] differs from this map (see [`Self::emit_sync_if_changed`]).
     /// In-memory only.
-    sync_emitted: HashMap<SpaceId, bool>,
+    sync_emitted: HashMap<SpaceId, (bool, bool)>,
     /// File content hashes whose BYTES we hold locally (a file we sent + any we have
     /// fetched + verified this session). Avoids re-fetching a file we already have.
     /// In-memory only: a restart starts empty and re-fetches on demand (the durable
@@ -660,6 +663,13 @@ pub struct Engine<S> {
     /// ([`harmony_store::MembershipSlot::Departures`]) so a restart of the designated member still
     /// removes them: the `Leave` op that marked them is never re-processed.
     departing: HashMap<SpaceId, BTreeSet<SignatureKey>>,
+    /// Direct conversations and requests (docs/direct-messages.md), durable in
+    /// [`harmony_store::MembershipSlot::Direct`].
+    direct: BTreeMap<SpaceId, direct::DirectRecord>,
+    /// Who may reach us directly, as the host decides.
+    direct_policy: direct::DirectPolicy,
+    /// In-memory routing state for direct envelopes.
+    direct_rt: direct::DirectRuntime,
     config: EngineConfig,
 }
 
@@ -716,6 +726,7 @@ impl<S: EngineStore> Engine<S> {
         let mut clock = LamportClock::new();
         let mut spaces = HashMap::new();
         let departing = departures::load_all(&store)?;
+        let direct = direct::load_records(&store)?;
         // Joins still waiting for a Welcome (DEFERRED.md #8). A space that also
         // has group state is a join that completed; group state wins.
         for (space, joining) in lifecycle::load_pending_joins(&store)? {
@@ -825,6 +836,9 @@ impl<S: EngineStore> Engine<S> {
             dirty_groups: BTreeSet::new(),
             batch_saved: BTreeSet::new(),
             departing,
+            direct,
+            direct_policy: direct::DirectPolicy::default(),
+            direct_rt: direct::DirectRuntime::default(),
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified
@@ -1340,7 +1354,13 @@ mod codec;
 mod commit;
 mod departures;
 mod depot;
+mod direct;
 pub use depot::{depot_frame_is_commit, DepotApplied, DepotFrame, DEPOT_COMMIT_WINDOW_MS};
+pub use direct::{
+    DirectPolicy, DirectStatus, DirectSummary, JOIN_ASK_RESEND_MS, MAX_DIRECT_OUTBOX,
+    MAX_DIRECT_ROUTES, MAX_REQUEST_ITEMS, MAX_REQUEST_ITEM_BYTES, REQUEST_EXPIRY_MS,
+    REQUEST_RESEND_MS, SIBLING_NOTICE_INTERVAL_MS,
+};
 mod inbound;
 mod lifecycle;
 mod ops;

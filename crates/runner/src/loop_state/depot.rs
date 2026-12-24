@@ -73,8 +73,6 @@ impl std::fmt::Debug for DepotBackends {
 #[derive(Default)]
 pub(crate) struct DepotState {
     pub(crate) backends: DepotBackends,
-    /// This run's writer id (one per runner start).
-    pub(crate) run: Option<RunId>,
     pub(crate) links: HashMap<SpaceId, DepotLink>,
     /// Spaces whose context changed: re-read their depot config on the next pump.
     pub(crate) dirty: HashSet<SpaceId>,
@@ -84,6 +82,39 @@ pub(crate) struct DepotState {
     pub(crate) joins: HashMap<SpaceId, super::depot_join::JoinerLink>,
     /// Per space: the scan of its invites' join folders (`depot_join`).
     pub(crate) scans: HashMap<SpaceId, super::depot_join::MemberScan>,
+}
+
+/// A second writer of a link that names no device: envelopes go up under it.
+struct AnonWriter {
+    run: RunId,
+    writer: Tag,
+    next_seq: u64,
+    outbox: VecDeque<(Vec<u8>, Option<Sent>)>,
+    /// The file being uploaded (retried as is until it lands).
+    upload: Option<AnonUpload>,
+}
+
+/// A message whose send outcome an envelope reports: the conversation it
+/// belongs to (not the route space carrying it) and its id.
+type Sent = (SpaceId, MessageId);
+
+struct AnonUpload {
+    seq: u64,
+    file: FrameFile,
+    origins: Vec<Sent>,
+    reported_failed: bool,
+}
+
+impl AnonWriter {
+    fn new() -> Result<Self, DepotError> {
+        Ok(Self {
+            run: RunId::random()?,
+            writer: Tag(RunId::random()?.0),
+            next_seq: 1,
+            outbox: VecDeque::new(),
+            upload: None,
+        })
+    }
 }
 
 /// One outbox entry: a live MLS frame (no tag), and the message it carries.
@@ -102,6 +133,13 @@ struct Upload {
 }
 
 pub(crate) struct DepotLink {
+    /// This link's own writer run, fresh per link (never shared between
+    /// folders, so a lister cannot tie one folder's writers to another's).
+    run: RunId,
+    /// The ANONYMOUS writer for direct-message envelopes (docs/direct-messages.md
+    /// §5): its own random run and writer tag, so the folder does not say which
+    /// member's device uploaded an envelope.
+    anon: AnonWriter,
     pub(crate) config: DepotConfig,
     pub(crate) client: DepotClient,
     device: Tag,
@@ -157,6 +195,17 @@ impl DepotLink {
         self.generation
     }
 
+    /// The upload slot held file `seq` and it landed: free the slot and return
+    /// the messages it carried. Empty if the slot holds anything else (already
+    /// confirmed, or replaced).
+    fn take_upload(&mut self, seq: u64) -> Vec<MessageId> {
+        if self.upload.as_ref().is_some_and(|u| u.seq == seq) {
+            self.upload.take().map(|u| u.origins).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub(crate) fn healthy(&self, now: Instant) -> bool {
         self.last_ok
             .is_some_and(|at| now.saturating_duration_since(at) <= DEPOT_HEALTHY_FOR)
@@ -175,6 +224,16 @@ impl DepotLink {
     }
 }
 
+/// `MessageSent` for each of our messages a relay upload carried.
+fn sent_events(space: &SpaceId, sent: Vec<MessageId>) -> Vec<EngineEvent> {
+    sent.into_iter()
+        .map(|message| EngineEvent::MessageSent {
+            space: space.clone(),
+            message,
+        })
+        .collect()
+}
+
 /// What our ack file says: our read cursors and the buffered files we hold.
 type AckContents = (Vec<(RunId, u64)>, Vec<Tag>);
 
@@ -185,6 +244,7 @@ pub(crate) struct DepotJobResult {
     prepared: bool,
     restored: Option<Vec<(RunId, u64)>>,
     uploaded: Option<u64>,
+    anon_uploaded: Option<u64>,
     listing: Option<(Listing, Option<u64>)>,
     fetched: Vec<(RunId, u64, Fetched)>,
     acked: Option<AckContents>,
@@ -206,11 +266,17 @@ struct DepotJob {
     prepare: bool,
     restore: bool,
     upload: Option<(u64, FrameFile)>,
+    /// The anonymous writer's upload (run, seq, file).
+    anon_upload: Option<(RunId, u64, FrameFile)>,
     previous: Listing,
     reuse_listing: bool,
     reader: Reader,
     ack: Option<AckContents>,
     max_bytes: u64,
+    /// Where to report an upload the moment it lands (as
+    /// [`Internal::DepotUploaded`]), so a send is confirmed without waiting for
+    /// the rest of the job (listing, fetching, the ack, pruning).
+    report: mpsc::Sender<Internal>,
     /// Who must read a file before it goes, the space's limits, and what
     /// earlier prunes learned. Used when a prune is due, or at once when the
     /// folder is full.
@@ -219,6 +285,19 @@ struct DepotJob {
 }
 
 impl DepotJob {
+    /// Tell the loop that file `seq` landed. The job's own result follows on the
+    /// same channel, so the loop always sees this first.
+    async fn report_upload(&self, seq: u64) {
+        let _ = self
+            .report
+            .send(Internal::DepotUploaded {
+                space: self.space.clone(),
+                generation: self.generation,
+                seq,
+            })
+            .await;
+    }
+
     async fn run(self) -> DepotJobResult {
         let mut out = DepotJobResult {
             space: self.space.clone(),
@@ -226,6 +305,7 @@ impl DepotJob {
             prepared: false,
             restored: None,
             uploaded: None,
+            anon_uploaded: None,
             listing: None,
             fetched: Vec::new(),
             acked: None,
@@ -259,7 +339,25 @@ impl DepotJob {
                 .upload(&self.run, *seq, file, used, self.max_bytes)
                 .await
             {
-                Ok(()) => out.uploaded = Some(*seq),
+                Ok(()) => {
+                    out.uploaded = Some(*seq);
+                    self.report_upload(*seq).await;
+                }
+                Err(e @ DepotError::FolderFull { .. }) => {
+                    out.full = true;
+                    full = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if let (None, Some((run, seq, file))) = (&full, &self.anon_upload) {
+            let used = self.previous.total_bytes();
+            match self
+                .client
+                .upload(run, *seq, file, used, self.max_bytes)
+                .await
+            {
+                Ok(()) => out.anon_uploaded = Some(*seq),
                 Err(e @ DepotError::FolderFull { .. }) => {
                     out.full = true;
                     full = Some(e);
@@ -320,6 +418,7 @@ impl DepotJob {
                         out.uploaded = Some(*seq);
                         out.full = false;
                         full = None;
+                        self.report_upload(*seq).await;
                     }
                     Err(e @ DepotError::FolderFull { .. }) => full = Some(e),
                     Err(e) => return Err(e),
@@ -338,7 +437,13 @@ impl LoopState {
     /// Bring `space`'s depot link in line with its context: start, replace or drop
     /// it. Frames still queued for a replaced link carry over to the new one.
     pub(crate) fn sync_depot<S: RunnerStore>(&mut self, engine: &Engine<S>, space: &SpaceId) {
-        let wanted = engine.space_context(space).and_then(|c| c.depot);
+        // A direct conversation borrows the relay of a space the two people
+        // share, under its own key (docs/direct-messages.md §5).
+        let wanted = if engine.is_direct(space) {
+            engine.direct_relay(space)
+        } else {
+            engine.space_context(space).and_then(|c| c.depot)
+        };
         let current = self.depot.links.get(space).map(|l| l.config.clone());
         if wanted == current {
             return;
@@ -347,6 +452,13 @@ impl LoopState {
         let Some(config) = wanted else {
             if let Some(old) = old {
                 self.fail_queued(space, old.outbox.into_iter().map(|q| q.origin), old.upload);
+                let anon = old
+                    .anon
+                    .outbox
+                    .into_iter()
+                    .filter_map(|(_, sent)| sent)
+                    .chain(old.anon.upload.into_iter().flat_map(|u| u.origins));
+                self.fail_envelopes(anon.collect());
             }
             self.set_depot_status(space, DepotStatus::Off);
             return;
@@ -355,18 +467,12 @@ impl LoopState {
             tracing::warn!(space = ?space, "relay: no topic key for this space; not starting");
             return;
         };
-        let run = match self.depot.run {
-            Some(run) => run,
-            None => match RunId::random() {
-                Ok(run) => {
-                    self.depot.run = Some(run);
-                    run
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "relay: could not mint a run id");
-                    return;
-                }
-            },
+        let (run, anon) = match (RunId::random(), AnonWriter::new()) {
+            (Ok(run), Ok(anon)) => (run, anon),
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!(error = %e, "relay: could not mint a run id");
+                return;
+            }
         };
         let backend = match (self.depot.backends.0)(&config) {
             Ok(backend) => backend,
@@ -385,6 +491,8 @@ impl LoopState {
         self.depot.generation += 1;
         let now = Instant::now();
         let mut link = DepotLink {
+            run,
+            anon,
             config,
             client: DepotClient::new(backend, keys),
             device,
@@ -412,8 +520,26 @@ impl LoopState {
         };
         if let Some(old) = old {
             link.media.carry_over(old.media);
-            // Same run, new folder or login: keep numbering and what is queued.
+            // New folder or login: keep what is queued (under a fresh run).
             link.outbox = old.outbox;
+            link.anon.outbox = old.anon.outbox;
+            if let Some(upload) = old.anon.upload {
+                // The first frame of the file reports what the file reported.
+                let mut origins = upload.origins.into_iter();
+                let mut frames: Vec<(Vec<u8>, Option<Sent>)> = upload
+                    .file
+                    .frames
+                    .into_iter()
+                    .map(|frame| (frame, None))
+                    .collect();
+                if let Some(first) = frames.first_mut() {
+                    first.1 = origins.next();
+                }
+                self.fail_envelopes(origins.collect());
+                for frame in frames.into_iter().rev() {
+                    link.anon.outbox.push_front(frame);
+                }
+            }
             if let Some(upload) = old.upload {
                 for (mls, origin) in upload.file.frames.into_iter().zip(
                     upload
@@ -505,6 +631,24 @@ impl LoopState {
         }
     }
 
+    /// Queue a direct-message envelope (`TAG_DIRECT ‖ envelope`) for `space`'s
+    /// depot, under the link's anonymous writer. Returns `false` when the space
+    /// has no depot.
+    /// `sent` names the message whose outcome the upload reports.
+    pub(crate) fn depot_enqueue_envelope(
+        &mut self,
+        space: &SpaceId,
+        frame: &[u8],
+        sent: Option<Sent>,
+    ) -> bool {
+        let Some(link) = self.depot.links.get_mut(space) else {
+            return false;
+        };
+        link.anon.outbox.push_back((frame.to_vec(), sent));
+        link.next_at = Instant::now();
+        true
+    }
+
     /// Queue one of our live frames (`TAG_LIVE ‖ mls`) for `space`'s depot.
     /// Returns `false` when the space has no depot.
     pub(crate) fn depot_enqueue(
@@ -522,6 +666,18 @@ impl LoopState {
         });
         link.next_at = Instant::now();
         true
+    }
+
+    fn fail_envelopes(&mut self, sent: Vec<Sent>) {
+        let events = sent
+            .into_iter()
+            .map(|(space, message)| EngineEvent::MessageSendFailed {
+                space,
+                message,
+                reason: "the space's relay was removed before this was delivered".into(),
+            })
+            .collect();
+        self.drain_events(events);
     }
 
     fn fail_queued(
@@ -581,9 +737,6 @@ impl LoopState {
         for space in std::mem::take(&mut self.depot.dirty) {
             self.sync_depot(engine, &space);
         }
-        let Some(run) = self.depot.run else {
-            return;
-        };
         let now = Instant::now();
         let spaces: Vec<SpaceId> = self
             .depot
@@ -624,6 +777,33 @@ impl LoopState {
                 });
                 link.next_seq += 1;
             }
+            if link.anon.upload.is_none() && !link.anon.outbox.is_empty() {
+                let mut frames = Vec::new();
+                let mut origins = Vec::new();
+                let mut bytes = 0usize;
+                while let Some((next, _)) = link.anon.outbox.front() {
+                    if !frames.is_empty() && bytes + next.len() > MAX_UPLOAD_BYTES {
+                        break;
+                    }
+                    let Some((frame, sent)) = link.anon.outbox.pop_front() else {
+                        break;
+                    };
+                    bytes += frame.len();
+                    frames.push(frame);
+                    origins.extend(sent);
+                }
+                link.anon.upload = Some(AnonUpload {
+                    seq: link.anon.next_seq,
+                    file: FrameFile {
+                        writer: link.anon.writer,
+                        frames,
+                    },
+                    origins,
+                    reported_failed: false,
+                });
+                link.anon.next_seq += 1;
+            }
+            let run = link.run;
             let ack_cursors = link.ack_cursors(run);
             let ack_due = (ack_cursors != link.acked || link.media.held != link.acked_media)
                 && link
@@ -653,11 +833,17 @@ impl LoopState {
                 prepare: !link.prepared,
                 restore: !link.restored,
                 upload: link.upload.as_ref().map(|u| (u.seq, u.file.clone())),
+                anon_upload: link
+                    .anon
+                    .upload
+                    .as_ref()
+                    .map(|u| (link.anon.run, u.seq, u.file.clone())),
                 previous: link.listing.clone(),
                 reuse_listing: link.polls % DEPOT_FULL_LIST_EVERY != 0,
                 reader: link.reader.clone(),
                 ack: ack_due.then(|| (ack_cursors, link.media.held.clone())),
                 max_bytes: link.config.max_bytes(),
+                report: self.internal_tx.clone(),
                 prune,
                 prune_due,
             };
@@ -667,6 +853,18 @@ impl LoopState {
                 let _ = internal.send(Internal::DepotDone(Box::new(result))).await;
             });
         }
+    }
+
+    /// A running job's upload landed: confirm its sends now, before the job
+    /// goes on to list, fetch, ack and prune (which can take a while on a slow
+    /// server, and is not needed for the message to be delivered).
+    pub(crate) fn on_depot_uploaded(&mut self, space: SpaceId, generation: u64, seq: u64) {
+        let sent = match self.depot.links.get_mut(&space) {
+            Some(link) if link.generation == generation => link.take_upload(seq),
+            _ => return,
+        };
+        let events = sent_events(&space, sent);
+        self.drain_events(events);
     }
 
     /// A job finished: apply what it fetched, move the cursors, report sends.
@@ -679,6 +877,8 @@ impl LoopState {
         let now = Instant::now();
         let mut sent = Vec::new();
         let mut failed = Vec::new();
+        let mut envelopes_sent: Vec<Sent> = Vec::new();
+        let mut envelopes_failed: Vec<Sent> = Vec::new();
         {
             let Some(link) = self.depot.links.get_mut(&space) else {
                 return;
@@ -693,12 +893,23 @@ impl LoopState {
                 link.restored = true;
                 link.acked = link.reader.cursors();
             }
-            if let Some(seq) = result.uploaded {
-                if link.upload.as_ref().is_some_and(|u| u.seq == seq) {
-                    if let Some(upload) = link.upload.take() {
-                        sent = upload.origins;
+            if let Some(seq) = result.anon_uploaded {
+                if link.anon.upload.as_ref().is_some_and(|u| u.seq == seq) {
+                    if let Some(upload) = link.anon.upload.take() {
+                        envelopes_sent = upload.origins;
                     }
                 }
+            } else if result.error.is_some() {
+                if let Some(upload) = link.anon.upload.as_mut() {
+                    if !upload.reported_failed {
+                        upload.reported_failed = true;
+                        envelopes_failed = upload.origins.clone();
+                    }
+                }
+            }
+            if let Some(seq) = result.uploaded {
+                // Normally already confirmed by `on_depot_uploaded`.
+                sent = link.take_upload(seq);
             } else if result.error.is_some() {
                 if let Some(upload) = link.upload.as_mut() {
                     if !upload.reported_failed {
@@ -721,13 +932,7 @@ impl LoopState {
             link.full = result.full;
         }
         // Sends: with a depot, the upload is the delivery confirmation.
-        let mut events: Vec<EngineEvent> = sent
-            .into_iter()
-            .map(|message| EngineEvent::MessageSent {
-                space: space.clone(),
-                message,
-            })
-            .collect();
+        let mut events = sent_events(&space, sent);
         let reason = if result.full {
             "the relay folder is full; it keeps trying as space frees up"
         } else {
@@ -742,6 +947,19 @@ impl LoopState {
                     reason: reason.into(),
                 }),
         );
+        // A conversation's envelope: its outcome belongs to the conversation.
+        events.extend(
+            envelopes_sent
+                .into_iter()
+                .map(|(space, message)| EngineEvent::MessageSent { space, message }),
+        );
+        events.extend(envelopes_failed.into_iter().map(|(space, message)| {
+            EngineEvent::MessageSendFailed {
+                space,
+                message,
+                reason: reason.into(),
+            }
+        }));
         self.drain_events(events);
 
         if let Some((listing, server_now)) = result.listing {

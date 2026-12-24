@@ -174,6 +174,10 @@ pub struct Outbound {
     /// commit, profile-announce, and catch-up frames — they carry no single
     /// message whose "sending…" state the user is watching.
     pub origin: Option<MessageId>,
+    /// The DIRECT CONVERSATION this frame carries, when `space` is only the
+    /// shared space carrying a direct-message envelope (docs/direct-messages.md).
+    /// A send outcome for `origin` belongs to this conversation, not to `space`.
+    pub conversation: Option<SpaceId>,
 }
 
 impl Outbound {
@@ -184,6 +188,7 @@ impl Outbound {
             space,
             frame,
             origin: None,
+            conversation: None,
         }
     }
 }
@@ -476,10 +481,29 @@ pub enum EngineEvent {
     /// composer's non-blocking "Syncing…" indicator (the user keeps typing; sends ride
     /// the existing "sending…" path and deliver once converged). A LOCAL, derived
     /// signal — never propagated.
-    SyncStateChanged { space: SpaceId, syncing: bool },
+    /// `own_change` is true when the ONLY reason is our own pending commit (we
+    /// changed a setting, a role or the membership and it waits out the settle
+    /// window), so the app can say so instead of "catching up". Emitted again when
+    /// that flag alone flips.
+    SyncStateChanged {
+        space: SpaceId,
+        syncing: bool,
+        own_change: bool,
+    },
     /// A frame was authenticated by MLS but its self-declared author did not match
     /// the authenticated sender; it was dropped (not stored, not buffered).
     Dropped { space: SpaceId, reason: String },
+    /// A direct conversation or request appeared or changed (docs/direct-messages.md).
+    DirectChanged(crate::DirectSummary),
+    /// A direct conversation or request is gone from this device (deleted,
+    /// blocked, expired, or superseded by the other side's request).
+    DirectRemoved { conversation: SpaceId },
+    /// One of our messages in `conversation` waits because no shared space can
+    /// carry it now ("Waiting for a shared space"); it goes when one can.
+    DirectWaiting {
+        conversation: SpaceId,
+        message: MessageId,
+    },
     /// A verified, newer [`ProfileRecord`] for `identity` was accepted into the
     /// profile cache (last-writer-wins). Carries the display fields so the UI can
     /// update its name/colour map without re-reading the store. Emitted for our
@@ -813,6 +837,21 @@ pub enum EngineError {
     /// [`Engine::apply_catch_up`] a batch).
     #[error("expected a {0} frame")]
     UnexpectedFrame(&'static str),
+    /// Not a direct conversation (or not in the state the call needs).
+    #[error("{0:?} is not a direct conversation in that state")]
+    NotDirect(SpaceId),
+    /// There is already a conversation with that person.
+    #[error("there is already a conversation: {0:?}")]
+    DirectExists(SpaceId),
+    /// No space we share with that person lets us message them.
+    #[error("no shared space lets you message {0:?}")]
+    NoSharedSpace(IdentityId),
+    /// The request already carries as many messages as it may.
+    #[error("wait until they accept: a request carries at most a few short messages")]
+    DirectRequestFull,
+    /// That kind of content has no place in a direct conversation.
+    #[error("that cannot be sent in a direct conversation")]
+    NotInDirect,
 }
 
 /// One page of a channel's feed ([`Engine::history_page`]).

@@ -38,6 +38,9 @@ impl<S: EngineStore> Engine<S> {
             InboundFrame::Signal(frame) => {
                 self.process_signal(space, &frame, now_ms, &mut step)?;
             }
+            InboundFrame::Direct(envelope) => {
+                self.process_direct_envelope(space, &envelope, now_ms, &mut step)?;
+            }
             InboundFrame::Relay(msg) => match msg {
                 RelayMsg::CatchUpRequest { .. } => {
                     // Answer with the oldest window the requester is missing, sized
@@ -96,7 +99,13 @@ impl<S: EngineStore> Engine<S> {
             .iter()
             .filter_map(|(space, entry)| match entry {
                 SpaceEntry::Active(a) => a.pending.as_ref().and_then(|p| {
-                    (now_ms.saturating_sub(p.issued_at_ms) >= settle).then(|| space.clone())
+                    // A group whose only leaf is ours (a space nobody else has
+                    // joined yet) has no one who could commit at this epoch, so
+                    // there is no competitor to wait for: finalize at the next
+                    // tick instead of making the founder wait out the window.
+                    let alone = a.group.group_size() == 1;
+                    (alone || now_ms.saturating_sub(p.issued_at_ms) >= settle)
+                        .then(|| space.clone())
                 }),
                 SpaceEntry::Joining(_) => None,
             })
@@ -211,6 +220,8 @@ impl<S: EngineStore> Engine<S> {
         for space in self.active_spaces() {
             self.remove_revoked_leaves(&space, now_ms, &mut step)?;
         }
+        // Direct conversations: requests, joins, linked devices, outboxes.
+        self.tick_direct(now_ms, &mut step)?;
         Ok(step)
     }
 

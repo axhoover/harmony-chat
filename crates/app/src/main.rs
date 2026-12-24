@@ -27,6 +27,7 @@ mod account;
 mod community;
 mod connstr;
 mod custom_emoji;
+mod direct;
 mod discover;
 mod endpoint_key;
 mod feed;
@@ -41,6 +42,7 @@ mod onboarding;
 mod paths;
 mod private_channels;
 mod profile;
+mod quit;
 mod render;
 mod revisions;
 mod settings;
@@ -164,7 +166,15 @@ fn main() {
         .with_inner_size(LogicalSize::new(1280.0, 800.0))
         .with_min_inner_size(LogicalSize::new(760.0, 480.0));
 
-    let config = Config::new().with_window(window);
+    let config = Config::new()
+        .with_window(window)
+        // The loop's LAST event (window closed, Cmd+Q, SIGTERM): stop the
+        // runner so it says goodbye before the process exits.
+        .with_custom_event_handler(|event, _| {
+            if matches!(event, dioxus::desktop::tao::event::Event::LoopDestroyed) {
+                quit::stop_runner_blocking();
+            }
+        });
     // iPhone (docs/ios.md): the page runs edge to edge and `ios.css` keeps it inside the
     // safe area and above the keyboard. The window sizes above are ignored on iOS.
     #[cfg(target_os = "ios")]
@@ -250,10 +260,12 @@ fn App() -> Element {
         connections: use_signal(HashMap::new),
         joining: use_signal(Vec::new),
         contexts: use_signal(HashMap::new),
+        directs: use_signal(HashMap::new),
         depot_status: use_signal(HashMap::new),
         join_names: use_signal(HashMap::new),
         join_status: use_signal(HashMap::new),
         syncing: use_signal(HashSet::new),
+        applying: use_signal(HashSet::new),
         version_ahead: use_signal(HashSet::new),
         update: use_signal(updates::UpdateState::default),
         update_status: use_signal(String::new),
@@ -829,15 +841,16 @@ async fn build_session(
     } else {
         None
     };
-    // The JoinHandle is dropped (it detaches, does NOT abort); the runner stays
-    // alive because `handle` lives in the session.
-    let (handle, _join) = Runner::spawn_with_screen(
+    // The runner stays alive because `handle` lives in the session; the exit path
+    // (`quit`) keeps a second handle and the JoinHandle to stop it cleanly.
+    let (handle, join) = Runner::spawn_with_screen(
         engine,
         transport,
         runner_config,
         Some(backend),
         screen_backend,
     );
+    quit::register(handle.clone(), join);
     // A just-linked device joins its account's spaces through the normal
     // KeyPackage -> Welcome flow, bootstrapping from the device that linked it.
     if let Some((spaces, bootstrap)) = joins {
@@ -925,7 +938,14 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
     // re-dials them itself — this is what lets even a FOUNDER (no inviter) reconnect.
     // Joins still waiting for a Welcome (DEFERRED.md #8): the runner resumed them;
     // list them so the user sees they are still pending.
+    // Direct conversations first: a request we sent waits like a join, but it is
+    // not a space and must not show in the rail as one.
+    direct::load_all(ui, &session).await;
     if let Ok(joining) = session.handle.joining_spaces().await {
+        let joining: Vec<SpaceId> = joining
+            .into_iter()
+            .filter(|s| !direct::is_direct(ui, s))
+            .collect();
         ui.joining.set(joining);
     }
     if let Ok(spaces) = session.handle.spaces().await {
@@ -963,7 +983,6 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
         }
         ui.spaces.set(spaces);
     }
-
     // Seed the profile map from the durable cache (names/colours — and any held
     // avatar bytes — learned in prior runs render immediately, before anyone
     // re-announces). The display-only `ProfileView` is the GUI's whole window onto
@@ -1163,7 +1182,13 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                         }
                     }
                 }
-                if is_own && tracks_send && !already_present {
+                // A note to self has nobody to deliver to, so it never shows a mark.
+                let note_to_self = ui
+                    .directs
+                    .peek()
+                    .get(&space)
+                    .is_some_and(|d| d.peer == session.me);
+                if is_own && tracks_send && !already_present && !note_to_self {
                     // Greyed "sending…" until the runner confirms it reached a live
                     // overlay (MessageSent) or could not (MessageSendFailed).
                     ui.send_status.write().insert(id, SendStatus::Sending);
@@ -1215,6 +1240,14 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 for hash in file_hashes {
                     let handle = session.handle.clone();
                     spawn(async move { refresh_file_held(ui, &handle, hash).await });
+                }
+                // A space we have not listed yet may be a conversation whose
+                // `DirectChanged` is still to come (a linked device joining one):
+                // read its context first so it never flashes into the rail.
+                if !ui.spaces.peek().contains(&space) && !ui.contexts.peek().contains_key(&space) {
+                    if let Ok(Some(context)) = session.handle.space_context(space.clone()).await {
+                        ui.contexts.write().insert(space.clone(), context);
+                    }
                 }
                 ensure_space_listed(ui, &space);
             }
@@ -1288,6 +1321,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     harmony_core_types::InviteRefusal::BadProof => "invite refused",
                     harmony_core_types::InviteRefusal::SpaceDeleted => "this space was deleted",
                     harmony_core_types::InviteRefusal::Banned => "you are banned from this space",
+                    harmony_core_types::InviteRefusal::DirectConversation => {
+                        "this is a direct conversation, not a space"
+                    }
                 };
                 ui.join_status.write().insert(space, text.to_string());
             }
@@ -1303,6 +1339,14 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 if let Ok(Some(context)) = session.handle.space_context(space.clone()).await {
                     ui.contexts.write().insert(space.clone(), context);
                 }
+                // A direct conversation (accepted, or a linked device of ours added):
+                // its list entry and history come with its `DirectChanged`.
+                if direct::is_direct(ui, &space) {
+                    load_space_window(ui, &session.handle, &space, &session.me).await;
+                    continue;
+                }
+                // A space shared again can carry a paused conversation.
+                direct::refresh_routes(ui, &session).await;
                 ensure_space_listed(ui, &space);
                 // Same window + badge backfill as the startup repopulation above.
                 load_space_window(ui, &session.handle, &space, &session.me).await;
@@ -1316,6 +1360,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // Drop every trace of the left space from the UI; if it was the
                 // selected one, fall back to the first remaining space (or none).
                 ui.spaces.write().retain(|c| c != &space);
+                ui.directs.write().remove(&space);
                 ui.joining.write().retain(|c| c != &space);
                 ui.contexts.write().remove(&space);
                 ui.depot_status.write().remove(&space);
@@ -1329,6 +1374,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.offline_notices.write().remove(&space);
                 ui.connections.write().remove(&space);
                 ui.syncing.write().remove(&space);
+                ui.applying.write().remove(&space);
                 ui.version_ahead.write().remove(&space);
                 // The runner ends any active call on leave; clear the local marker too.
                 ui.calls.write().remove(&space);
@@ -1349,6 +1395,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&space) {
                     ui.focused_share.set(None);
                 }
+                direct::refresh_routes(ui, &session).await;
                 if ui.selected.peek().as_ref() == Some(&space) {
                     let next = ui.spaces.peek().first().cloned();
                     if let Some(next) = next {
@@ -1363,6 +1410,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 refresh_epoch(ui, &session.handle, &space).await;
                 refresh_members(ui, &session.handle, &space).await;
                 note_relay_link_holders(ui, &space, &before);
+                // Who shares a space with whom may have changed (direct.rs).
+                direct::refresh_routes(ui, &session).await;
             }
             EngineEvent::CommitRejected { space, .. } => {
                 // Rollback != intent: the engine never auto-retries. We just
@@ -1435,9 +1484,22 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // The space's epoch went in/out of flux (a membership commit propagating,
             // or we are catching up). Toggle the composer's non-blocking "Syncing…"
             // indicator. Flip-only from the engine, so this writes at most once per flip.
-            EngineEvent::SyncStateChanged { space, syncing } => {
+            EngineEvent::SyncStateChanged {
+                space,
+                syncing,
+                own_change,
+            } => {
+                if own_change {
+                    ui.applying.write().insert(space.clone());
+                } else {
+                    ui.applying.write().remove(&space);
+                }
                 if ui.selected.peek().as_ref() == Some(&space) {
-                    let text = if syncing { "Syncing" } else { "Up to date" };
+                    let text = match (syncing, own_change) {
+                        (true, true) => "Applying your change",
+                        (true, false) => "Syncing",
+                        (false, _) => "Up to date",
+                    };
                     a11y::announce(ui, a11y::Announcement::polite(text).grouped("sync changes"));
                 }
                 if syncing {
@@ -1806,6 +1868,18 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // Another of our devices left a space: the runner leaves it here too and
             // the resulting `SpaceLeft` clears the UI.
             EngineEvent::AccountLeftSpace(_) | EngineEvent::RemovedFromSpace { .. } => {}
+            // Direct conversations (docs/direct-messages.md): not shown yet; the
+            // interface comes in its own change.
+            EngineEvent::DirectChanged(summary) => {
+                direct::on_changed(ui, &session, summary).await;
+            }
+            EngineEvent::DirectRemoved { conversation } => {
+                direct::on_removed(ui, &conversation);
+            }
+            EngineEvent::DirectWaiting { message, .. } => {
+                // No shared space right now: the message waits on this device.
+                ui.send_status.write().insert(message, SendStatus::Waiting);
+            }
         }
     }
 }
@@ -2362,6 +2436,11 @@ fn Shell() -> Element {
     // members sidebar stay mounted behind it. The members column shows whenever a
     // space is selected; the grid collapses it to zero otherwise (see `.shell`).
     let with_members = ui.selected.read().is_some();
+    let dm_open = ui
+        .selected
+        .read()
+        .clone()
+        .filter(|s| ui.directs.read().contains_key(s));
     // Narrow windows (R13): drawers close once a channel is picked. Switching space
     // keeps the drawer open, so the person can pick a channel there next.
     use_effect(move || {
@@ -2436,6 +2515,8 @@ fn Shell() -> Element {
                 // An open thread of the selected space takes the members column.
                 if thread_here {
                     community::ThreadPanel {}
+                } else if let Some(space) = dm_open.clone() {
+                    direct::DirectProfile { space }
                 } else {
                     Members {}
                 }
@@ -2484,6 +2565,9 @@ fn Shell() -> Element {
         }
         if *ui.modal.read() == Modal::Discover {
             discover::DiscoverModal {}
+        }
+        if *ui.modal.read() == Modal::NewMessage {
+            direct::NewMessageModal {}
         }
         if let Some(prompt) = ui.channel_prompt.read().clone() {
             ChannelModal { prompt }
@@ -3063,6 +3147,11 @@ fn TopBar() -> Element {
     let has_space = selected.is_some();
     let pane_compact = ui.settings.read().channel_pane_compact;
     let members_compact = ui.settings.read().members_pane_compact;
+    // A direct conversation shows the person instead of a channel and its calls.
+    let dm_open = selected
+        .as_ref()
+        .filter(|s| ui.directs.read().contains_key(*s))
+        .cloned();
 
     rsx! {
         header { class: "topbar",
@@ -3087,7 +3176,9 @@ fn TopBar() -> Element {
                 onclick: move |_| layout::toggle_compact(ui, layout::PaneSide::Channels),
                 Icon { name: IconName::PanelLeft, size: 20 }
             }
-            if let Some(space) = selected {
+            if let Some(space) = dm_open {
+                direct::DirectTitle { space }
+            } else if let Some(space) = selected {
                 {
                     // R1: the channel and space in words, and at most ONE status chip,
                     // shown only when something is not normal. Protocol detail (the
@@ -3098,7 +3189,8 @@ fn TopBar() -> Element {
                     } else {
                         IconName::Hash
                     };
-                    let state = status::space_status(status_inputs(ui, &space));
+                    let inputs = status_inputs(ui, &space);
+                    let state = status::space_status(inputs);
                     let space_name = space_label(ui, &space);
                     let topic = {
                         let in_view = channel_in_view_now(ui, &space);
@@ -3125,7 +3217,7 @@ fn TopBar() -> Element {
                         if let Some(state) = state {
                             button {
                                 class: "status-chip {tone_class(state.tone())}",
-                                title: "{state.detail()}",
+                                title: "{state.detail(inputs.relay)}",
                                 aria_expanded: "{popover_open}",
                                 onclick: move |_| ui.status_popover.clone().set(!popover_open),
                                 span { class: "status-chip-dot", aria_hidden: "true" }
@@ -3239,9 +3331,17 @@ fn status_inputs(ui: Ui, space: &SpaceId) -> status::StatusInputs {
     status::StatusInputs {
         connected: ui.connections.read().get(space).copied(),
         syncing: ui.syncing.read().contains(space),
+        own_change: ui.applying.read().contains(space),
         version_ahead: ui.version_ahead.read().contains(space),
         others: others.len(),
         others_online: others.iter().filter(|id| verdict(id) == Some(true)).count(),
+        relay: match ui.depot_status.read().get(space) {
+            None | Some(harmony_engine::DepotStatus::Off) => status::RelayState::None,
+            Some(harmony_engine::DepotStatus::Connecting | harmony_engine::DepotStatus::Ok) => {
+                status::RelayState::Working
+            }
+            Some(harmony_engine::DepotStatus::Failing { .. }) => status::RelayState::Failing,
+        },
     }
 }
 
@@ -3284,7 +3384,7 @@ fn StatusPopover() -> Element {
                     Some(state) => rsx! {
                         div { class: "status-popover-state {tone_class(state.tone())}",
                             strong { "{state.label()}" }
-                            p { "{state.detail()}" }
+                            p { "{state.detail(inputs.relay)}" }
                             if state == status::SpaceStatus::Alone {
                                 button {
                                     class: "btn-accent",
@@ -3875,6 +3975,16 @@ fn UserMenuOverlay() -> Element {
                     },
                     "View profile"
                 }
+                if !is_self && !direct::is_blocked(ui, &identity) && direct::can_message(ui, &identity) {
+                    button {
+                        class: "context-menu-item",
+                        onclick: {
+                            let who = identity.clone();
+                            move |_| direct::open_with(ui, who.clone())
+                        },
+                        "Message"
+                    }
+                }
                 if is_sharing {
                     button {
                         class: "context-menu-item",
@@ -4164,7 +4274,8 @@ fn ReactPickerOverlay() -> Element {
                             add_custom_emoji_from_dialog(ui, session.handle.clone(), space).await;
                         });
                     },
-                    "＋ Add emoji"
+                    Icon { name: IconName::Plus, size: 16 }
+                    "Add emoji"
                 }
             }
         }
@@ -4718,6 +4829,8 @@ fn Feed() -> Element {
     let messages = ui.messages;
     let selected = ui.selected;
     let last_seen = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
+    // Groups by people we blocked that the reader chose to show (by group key).
+    let mut revealed = use_signal(HashSet::<String>::new);
     use_effect(move || {
         let space = selected.read().clone();
         let channel = space
@@ -4815,19 +4928,41 @@ fn Feed() -> Element {
     );
     drop((messages, models, notices, settings, quoted_map));
     let invite_space = space.clone();
-    // R8: whether an unsent message of ours is waiting for a peer to appear, rather
-    // than on its way to the members who are online.
-    let held = status::space_status(status_inputs(ui, &space)).is_some_and(|s| s.holds_sends());
+    // R8: where an unsent message of ours is: on its way to the members who are
+    // online or to the space's relay, or waiting on this device for a peer. A
+    // conversation holds its sends while the two people share no space.
+    let dm = direct::summary(ui, &space);
+    let path = if dm
+        .as_ref()
+        .is_some_and(|d| direct::is_paused(d, &session.me))
+    {
+        status::SendPath::Held
+    } else {
+        status::send_path(status_inputs(ui, &space))
+    };
+    let dm_title = dm.as_ref().map(|d| direct::title(ui, d));
+    let dm_note = dm.as_ref().is_some_and(|d| d.peer == session.me);
+    let dm_request = dm.as_ref().is_some_and(|d| {
+        matches!(
+            d.status,
+            harmony_runner::DirectStatus::RequestReceived { .. }
+        )
+    });
+    // Posts by people we blocked fold into one line per group, until shown.
+    let blocked = direct::blocked_now(ui);
     // The call participant view sits above the feed while we are in this space's call
     // (per-user volume + active-speaker indicators); it renders nothing otherwise.
     let in_call = ui.calls.read().contains(&space);
 
     let feed_label = format!("Messages in #{}", channel_name_in_view(ui, &space));
-    let intro_icon = if is_voice_channel(ui, &space, &channel) {
+    let voice = is_voice_channel(ui, &space, &channel);
+    let intro_icon = if voice {
         IconName::Volume
     } else {
         IconName::Hash
     };
+    // A voice channel is named without the `#` its header icon replaces.
+    let shown_name = channel_label(&channel_name, voice);
     rsx! {
         main { class: "feed-wrap",
             if in_call {
@@ -4860,11 +4995,28 @@ fn Feed() -> Element {
                 } else {
                     // The start of the channel's history (R3, R4): what this place is,
                     // and, while it is empty, the action that fills it.
+                    if let Some(name) = dm_title.clone() {
+                        div { class: "feed-intro",
+                            div { class: "feed-intro-hash", aria_hidden: "true",
+                                Icon { name: if dm_note { IconName::Pencil } else { IconName::MessageSquare }, size: 32 }
+                            }
+                            h2 { class: "feed-intro-title", "{name}" }
+                            p { class: "feed-intro-text",
+                                if dm_note {
+                                    "Keep notes, links and files here. Every device linked to your account sees them, and nobody else can."
+                                } else if dm_request {
+                                    "Accept to read their messages and reply. Until then they can't tell you've seen this."
+                                } else {
+                                    "This is the start of your conversation with {name}. It is end-to-end encrypted and carried by the spaces you share; no server keeps it."
+                                }
+                            }
+                        }
+                    } else {
                     div { class: "feed-intro",
                         div { class: "feed-intro-hash", aria_hidden: "true", Icon { name: intro_icon, size: 32 } }
-                        h2 { class: "feed-intro-title", "Welcome to #{channel_name}" }
+                        h2 { class: "feed-intro-title", "Welcome to {shown_name}" }
                         p { class: "feed-intro-text",
-                            "This is the start of #{channel_name}. Messages here are end-to-end encrypted and kept on members' devices, not on a server."
+                            "This is the start of {shown_name}. Messages here are end-to-end encrypted and kept on members' devices, not on a server."
                         }
                         if items.is_empty() {
                             div { class: "feed-intro-actions",
@@ -4876,6 +5028,7 @@ fn Feed() -> Element {
                                 span { class: "feed-intro-hint", "or say hello below." }
                             }
                         }
+                    }
                     }
                 }
                 for item in items.iter() {
@@ -4899,6 +5052,22 @@ fn Feed() -> Element {
                                 span { class: "msg-time mono", "{line.time}" }
                             }
                         },
+                        FeedItem::Group(group) if blocked.contains(&group.identity)
+                            && !revealed.read().contains(&item.key()) =>
+                        {
+                            let key = item.key();
+                            let show = key.clone();
+                            rsx! {
+                                div { key: "{key}",
+                                    direct::BlockedGroup {
+                                        count: group.lines.len(),
+                                        reveal: move |_| {
+                                            revealed.write().insert(show.clone());
+                                        },
+                                    }
+                                }
+                            }
+                        }
                         FeedItem::Group(group) => {
                             let on_avatar = group.identity.clone();
                             let on_name = group.identity.clone();
@@ -4940,7 +5109,7 @@ fn Feed() -> Element {
                                                 key: "{line.id.0:?}",
                                                 time: line.time.clone(),
                                                 continued: n > 0,
-                                                held,
+                                                path,
                                                 space: space.clone(),
                                                 id: line.id.clone(),
                                                 author: group.name.clone(),
@@ -4971,7 +5140,14 @@ fn Feed() -> Element {
                 },
                 "Jump to present ↓"
             }
-            Composer { space }
+            if dm_request {
+                direct::RequestBar { space }
+            } else {
+                if dm.is_some() {
+                    direct::RequestNote { space: space.clone() }
+                }
+                Composer { space }
+            }
         }
     }
 }
@@ -5156,9 +5332,9 @@ fn Members() -> Element {
 fn MsgLine(
     space: SpaceId,
     id: MessageId,
-    /// No other member is reachable, so an unsent line of ours is waiting on this
-    /// device for a peer rather than on its way (R8).
-    held: bool,
+    /// Where an unsent line of ours is: on its way to peers or the relay, or
+    /// waiting on this device (R8).
+    path: status::SendPath,
     author: String,
     body: LineBody,
     send: Option<SendStatus>,
@@ -5209,8 +5385,8 @@ fn MsgLine(
             .collect()
     };
     let line_class = match send {
-        Some(SendStatus::Sending) => "msg-line sending",
-        Some(SendStatus::Failed) if held => "msg-line sending",
+        Some(SendStatus::Sending | SendStatus::Waiting) => "msg-line sending",
+        Some(SendStatus::Failed) if path.failure_is_a_wait() => "msg-line sending",
         Some(SendStatus::Failed) => "msg-line failed",
         None if mentions_me => "msg-line mentioned-me",
         None => "msg-line",
@@ -5314,7 +5490,28 @@ fn MsgLine(
             match send {
                 // R8: say where the message is, in peer-to-peer terms. With no server,
                 // "sending…" can last hours, which reads as broken.
-                Some(SendStatus::Sending) if held => rsx! {
+                Some(SendStatus::Waiting) => rsx! {
+                    span {
+                        class: "msg-tag waiting",
+                        title: "Saved on this device. It goes out once you and this person share a space again.",
+                        "Waiting for a shared space"
+                    }
+                },
+                Some(SendStatus::Sending) if path == status::SendPath::Relay => rsx! {
+                    span {
+                        class: "msg-tag",
+                        title: "Uploading it to this space's relay. Members get it from there, even if they are offline now.",
+                        "Sending to the relay…"
+                    }
+                },
+                Some(SendStatus::Sending) if path == status::SendPath::RelayDown => rsx! {
+                    span {
+                        class: "msg-tag waiting",
+                        title: "The space's relay can't be reached right now. Members who are online get it directly; Harmony keeps trying the relay for everyone else.",
+                        "Waiting for the relay"
+                    }
+                },
+                Some(SendStatus::Sending) if path == status::SendPath::Held => rsx! {
                     span {
                         class: "msg-tag waiting",
                         title: "Saved on this device. It goes out when someone in this space is online.",
@@ -5337,7 +5534,16 @@ fn MsgLine(
                     let delete_id = revise.send_id.clone();
                     // Alone or unreachable is the expected state for a new space, not an
                     // error: say "not sent yet" calmly instead of in red (R8).
-                    let (tag_class, tag_title, tag_text) = if held {
+                    let (tag_class, tag_title, tag_text) = if matches!(
+                        path,
+                        status::SendPath::Relay | status::SendPath::RelayDown
+                    ) {
+                        (
+                            "msg-tag waiting",
+                            "The space's relay couldn't be reached yet. Harmony keeps trying; Retry sends it again now.",
+                            "Not sent yet",
+                        )
+                    } else if path == status::SendPath::Held {
                         (
                             "msg-tag waiting",
                             "No one else in this space is online, so nobody could take it. Press Retry once someone is.",
@@ -5513,6 +5719,9 @@ fn MsgLine(
                                 author: author.clone(),
                                 snippet: reply_snippet.clone(),
                             }));
+                        // Type the reply straight away (mouse or the R key), as in
+                        // Discord: the focus moves to the message box.
+                        focus_composer();
                     },
                     Icon { name: IconName::Reply, size: 18 }
                 }
@@ -5582,7 +5791,9 @@ fn delete_for_everyone(ui: Ui, space: SpaceId, id: MessageId, author: IdentityId
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
-    spawn(async move {
+    // `spawn_forever`: closing the confirm (just above) unmounts the component
+    // this runs in, which would cancel a scoped `spawn` before the delete is sent.
+    dioxus::core::spawn_forever(async move {
         if let Err(e) = session
             .handle
             .send_op(
@@ -5638,7 +5849,10 @@ fn save_edit(
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
-    spawn(async move {
+    // `spawn_forever`: closing the edit box (just above) unmounts the component
+    // this runs in, and a scoped `spawn` would be cancelled with it before the
+    // edit is sent.
+    dioxus::core::spawn_forever(async move {
         if let Err(e) = session
             .handle
             .send_op(
@@ -6348,6 +6562,17 @@ fn Composer(space: SpaceId) -> Element {
         .get(&space)
         .and_then(|model| model.channels.get(&channel).map(|c| c.name.clone()))
         .unwrap_or_else(|| ChannelId::GENERAL_NAME.to_string());
+    let channel_name = channel_label(&channel_name, is_voice_channel(ui, &space, &channel));
+    // A direct conversation is addressed to the person; its "+" menu offers files
+    // only (polls are for spaces).
+    let dm = ui.directs.read().get(&space).cloned();
+    let me_now = ui.session.read().as_ref().map(|s| s.me.clone());
+    let composer_label = match &dm {
+        Some(d) if Some(&d.peer) == me_now.as_ref() => "Write a note to self".to_string(),
+        Some(d) => format!("Message {}", direct::title(ui, d)),
+        None => format!("Message {channel_name}"),
+    };
+    let in_dm = dm.is_some();
 
     // Who is typing in this channel, by display name.
     let typing_line = {
@@ -6495,8 +6720,8 @@ fn Composer(space: SpaceId) -> Element {
                 // a message (a file, a poll), instead of a row of buttons.
                 button {
                     class: "composer-plus",
-                    title: "Add a file or a poll",
-                    "aria-label": "Add a file or a poll",
+                    title: if in_dm { "Add a file" } else { "Add a file or a poll" },
+                    "aria-label": if in_dm { "Add a file" } else { "Add a file or a poll" },
                     "aria-haspopup": "menu",
                     "aria-expanded": if plus_open() { "true" } else { "false" },
                     onclick: move |_| plus_open.set(!plus_open()),
@@ -6529,6 +6754,7 @@ fn Composer(space: SpaceId) -> Element {
                             Icon { name: IconName::Upload, size: 18 }
                             "Upload a file"
                         }
+                        if !in_dm {
                         button {
                             class: "context-menu-item",
                             role: "menuitem",
@@ -6543,13 +6769,14 @@ fn Composer(space: SpaceId) -> Element {
                             Icon { name: IconName::BarChart, size: 18 }
                             "Create a poll"
                         }
+                        }
                     }
                 }
                 textarea {
                     id: "{COMPOSER_INPUT_ID}",
                     class: "composer-input",
-                    placeholder: "Message #{channel_name}",
-                    "aria-label": "Message #{channel_name}",
+                    placeholder: "{composer_label}",
+                    "aria-label": "{composer_label}",
                     // The @ / : suggestion list, announced via the active option
                     // (WAI-ARIA autocomplete on a textbox).
                     "aria-autocomplete": "list",
@@ -7036,6 +7263,12 @@ fn ProfileCardPanel() -> Element {
     let initial = profile::avatar_initial(&name, &identity);
     let id_label = profile::short_label(&identity);
     let close = move |_| ui.profile_card.clone().set(None);
+    // Message them (or open the note to self): offered to people we share a space
+    // with, or already talk to, and never to someone we blocked.
+    let is_self = ui.session.read().as_ref().is_some_and(|s| s.me == identity);
+    let can_message =
+        is_self || (!direct::is_blocked(ui, &identity) && direct::can_message(ui, &identity));
+    let message_id = identity.clone();
 
     rsx! {
         div { class: "modal-scrim", onclick: close,
@@ -7080,6 +7313,14 @@ fn ProfileCardPanel() -> Element {
                 }
                 verify::VerifySection { identity: identity.clone(), name: name.clone() }
                 div { class: "modal-actions",
+                    if can_message {
+                        button {
+                            class: "btn-accent",
+                            onclick: move |_| direct::open_with(ui, message_id.clone()),
+                            Icon { name: IconName::MessageSquare, size: 16 }
+                            if is_self { "Note to self" } else { "Message" }
+                        }
+                    }
                     button { class: "btn-ghost", onclick: close, "Close" }
                 }
             }
@@ -7771,6 +8012,30 @@ async fn read_composer_caret() -> Option<usize> {
     eval.recv::<u32>().await.ok().map(|n| n as usize)
 }
 
+/// How a channel is named in running text: `#name` for a text channel, the bare
+/// name for a voice channel (its speaker icon stands where the `#` would).
+fn channel_label(name: &str, voice: bool) -> String {
+    if voice {
+        name.to_string()
+    } else {
+        format!("#{name}")
+    }
+}
+
+/// Focus the composer textarea, caret at the end, on the next animation frame (after
+/// Dioxus commits whatever the caller just changed, such as the reply banner).
+fn focus_composer() {
+    spawn(async move {
+        let js = format!(
+            "requestAnimationFrame(() => {{ \
+               const el = document.getElementById('{COMPOSER_INPUT_ID}'); \
+               if (el) {{ el.focus(); el.selectionStart = el.selectionEnd = el.value.length; }} \
+             }})"
+        );
+        let _ = document::eval(&js).await;
+    });
+}
+
 /// Move the composer textarea's caret to UTF-16 offset `utf16_pos` after a
 /// programmatic splice (a value change otherwise jumps the caret to the end). Runs on
 /// the next animation frame so it applies AFTER Dioxus commits the new value.
@@ -8423,6 +8688,12 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_voice_channel_is_named_without_a_hash() {
+        assert_eq!(channel_label("general", false), "#general");
+        assert_eq!(channel_label("General", true), "General");
+    }
     use harmony_core_types::{
         CallEvent, Content, EmojiRef, IdentityId, Reaction, ReactionOp, SendTime,
     };

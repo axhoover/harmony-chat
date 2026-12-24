@@ -131,20 +131,37 @@ pub(crate) fn SpaceRail() -> Element {
     let call_style = settings.call_indicator;
     let models = ui.models.read();
     let chosen = ui.selected_channel.read();
-    let home_class = if selected.is_none() {
-        "space-icon home selected"
+    // The top of the rail is Direct messages (the Home slot): selected on Home and
+    // in any conversation; its badge counts unread messages and open requests.
+    let directs = ui.directs.read();
+    let in_dm = selected.is_none() || selected.as_ref().is_some_and(|s| directs.contains_key(s));
+    let dm_badge = crate::direct::rail_badge(&directs, &unread);
+    drop(directs);
+    let home_class = match (in_dm, dm_badge > 0) {
+        (true, _) => "space-icon home selected",
+        (false, true) => "space-icon home unread",
+        (false, false) => "space-icon home",
+    };
+    let home_label = if dm_badge > 0 {
+        format!("Direct messages, {dm_badge} unread")
     } else {
-        "space-icon home"
+        "Direct messages".to_string()
     };
 
     rsx! {
         nav { class: "space-rail", aria_label: "Spaces",
             button {
                 class: "{home_class}",
-                title: "Home",
-                aria_label: "Home",
+                title: "Direct messages",
+                aria_label: "{home_label}",
+                aria_current: if in_dm { "page" } else { "false" },
                 onclick: move |_| ui.selected.clone().set(None),
-                Icon { name: IconName::Home, size: 22 }
+                Icon { name: IconName::MessageSquare, size: 22 }
+                if dm_badge > 0 && !in_dm {
+                    span { class: "space-icon-badge", aria_hidden: "true",
+                        if dm_badge > 99 { "99+" } else { "{dm_badge}" }
+                    }
+                }
             }
             div { class: "space-rail-sep" }
             div { class: "space-rail-list",
@@ -363,10 +380,12 @@ pub(crate) fn SidePane() -> Element {
     let ui = use_context::<Ui>();
     // An open private channel shows its parent's pane (it is a row in it).
     let family = crate::private_channels::family_now(ui);
+    // A direct conversation shows the conversation list, like Home.
     let selected = ui
         .selected
         .read()
         .as_ref()
+        .filter(|s| !ui.directs.read().contains_key(*s))
         .map(|s| family.get(s).unwrap_or(s).clone());
     rsx! {
         div { class: "side-pane",
@@ -382,12 +401,9 @@ pub(crate) fn SidePane() -> Element {
                         span { class: "space-header-name", "Home" }
                     }
                     div { class: "side-pane-scroll",
-                        p { class: "side-pane-hint",
-                            if ui.spaces.read().is_empty() {
-                                "Your spaces will appear on the left."
-                            } else {
-                                "Choose a space on the left."
-                            }
+                        crate::direct::DirectList {}
+                        if ui.spaces.read().is_empty() {
+                            p { class: "side-pane-hint", "Your spaces will appear on the left." }
                         }
                     }
                 },

@@ -255,6 +255,14 @@ impl<S: EngineStore> Engine<S> {
             );
             return Ok(step);
         }
+        // Direct conversations: who may vouch for what (`direct_bundle_rule`).
+        let Some(skip_own) = self.direct_bundle_rule(space, &from) else {
+            drop(
+                &mut step,
+                "history bundle for our linked device from the other party".into(),
+            );
+            return Ok(step);
+        };
         let bundle: StateBundle = match opened.body.split_first() {
             Some((&BUNDLE_VERSION, rest)) => match postcard::from_bytes(rest) {
                 Ok(bundle) => bundle,
@@ -272,9 +280,11 @@ impl<S: EngineStore> Engine<S> {
             drop(&mut step, "history bundle holds too many entries".into());
             return Ok(step);
         }
+        let me = self.me.clone();
         let mut messages: Vec<Message> = bundle
             .entries
             .into_iter()
+            .filter(|entry| !(skip_own && entry.author == me))
             .map(|entry| {
                 let wire = entry.wire;
                 let id = message_id_raw(

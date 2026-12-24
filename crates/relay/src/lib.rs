@@ -50,10 +50,12 @@ mod wire;
 pub use resolver::{resolve_epoch, CommitBytes, Outcome, RelayError};
 pub use store_forward::{
     AppliedBatch, FrameKind, Relay, StoreForwardError, DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE,
-    DEFAULT_TTL_MS, MAX_CATCH_UP_BATCH_FRAMES, MAX_CATCH_UP_CURSORS,
+    DEFAULT_TTL_MS, DIRECT_TTL_MS, MAX_BUFFERED_DIRECT_BYTES_PER_SPACE, MAX_CATCH_UP_BATCH_FRAMES,
+    MAX_CATCH_UP_CURSORS,
 };
 pub use winner::{winner, CommitId};
 pub use wire::{
-    decode_frame, frame_live, frame_relay, frame_signal, BufferedFrame, CatchUpCursor,
-    InboundFrame, RelayInstance, RelayMsg, WireError, TAG_LIVE, TAG_RELAY, TAG_SIGNAL,
+    decode_frame, frame_direct, frame_live, frame_relay, frame_signal, BufferedFrame,
+    CatchUpCursor, InboundFrame, RelayInstance, RelayMsg, WireError, TAG_DIRECT, TAG_LIVE,
+    TAG_RELAY, TAG_SIGNAL,
 };

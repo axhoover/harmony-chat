@@ -371,7 +371,7 @@ pub(crate) fn PrivateRows(parent: SpaceId) -> Element {
                                             channel: Some(invite.clone()),
                                         }));
                                     },
-                                    "＋"
+                                    Icon { name: IconName::Plus, size: 16 }
                                 }
                             }
                             if can_manage {

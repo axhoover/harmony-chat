@@ -328,6 +328,128 @@ async fn members_never_online_together_exchange_messages_through_the_relay() {
     timeout(T, a2.join).await.expect("a2 ended").expect("clean");
 }
 
+/// A relay whose listings stall once a message file has been uploaded (a slow
+/// server): the upload itself has landed, so the send must be confirmed anyway.
+struct StallsAfterUpload {
+    inner: Arc<MemoryBackend>,
+    armed: std::sync::atomic::AtomicBool,
+    stalled: std::sync::atomic::AtomicBool,
+}
+
+impl DepotBackend for StallsAfterUpload {
+    fn list<'a>(
+        &'a self,
+        dir: &'a str,
+    ) -> harmony_depot::backend::BoxFuture<
+        'a,
+        Result<harmony_depot::DirListing, harmony_depot::BackendError>,
+    > {
+        Box::pin(async move {
+            if self.stalled.load(std::sync::atomic::Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.inner.list(dir).await
+        })
+    }
+    fn get<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> harmony_depot::backend::BoxFuture<'a, Result<Option<Vec<u8>>, harmony_depot::BackendError>>
+    {
+        self.inner.get(path)
+    }
+    fn put<'a>(
+        &'a self,
+        path: &'a str,
+        bytes: Vec<u8>,
+    ) -> harmony_depot::backend::BoxFuture<'a, Result<(), harmony_depot::BackendError>> {
+        Box::pin(async move {
+            let result = self.inner.put(path, bytes).await;
+            if self.armed.load(std::sync::atomic::Ordering::SeqCst) && path.contains("/w/") {
+                self.stalled
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            result
+        })
+    }
+    fn mkcol<'a>(
+        &'a self,
+        dir: &'a str,
+    ) -> harmony_depot::backend::BoxFuture<'a, Result<(), harmony_depot::BackendError>> {
+        self.inner.mkcol(dir)
+    }
+    fn delete<'a>(
+        &'a self,
+        path: &'a str,
+    ) -> harmony_depot::backend::BoxFuture<'a, Result<(), harmony_depot::BackendError>> {
+        self.inner.delete(path)
+    }
+}
+
+/// Alone in a space with a relay, a post is confirmed the moment its file lands
+/// on the relay, not when the rest of that exchange (listing, fetching, the ack)
+/// finishes: on a slow server that rest took long enough that the post read
+/// "Waiting for a peer" well after it had been delivered.
+#[tokio::test]
+async fn a_lone_members_post_is_sent_once_its_upload_lands() {
+    let memory = Arc::new(MemoryBackend::new());
+    let relay = Arc::new(StallsAfterUpload {
+        inner: Arc::clone(&memory),
+        armed: false.into(),
+        stalled: false.into(),
+    });
+    let backends = {
+        let relay = Arc::clone(&relay);
+        DepotBackends(Arc::new(move |_config: &DepotConfig| {
+            Ok(Arc::clone(&relay) as Arc<dyn DepotBackend>)
+        }))
+    };
+    let ch = SpaceId::from_label("alone");
+    let a = spawn_peer_with("alice", backends).await;
+    let mut events = a.handle.events().expect("events");
+    a.handle
+        .create_space_as(ch.clone(), "solo")
+        .await
+        .expect("create");
+    let config = relay_config(DepotMode::DepotAndPeers);
+    timeout(T, a.handle.test_depot(ch.clone(), config.clone()))
+        .await
+        .expect("test timeout")
+        .expect("relay usable");
+    a.handle
+        .edit_space_context(ch.clone(), ContextEdit::SetDepot(Some(config)))
+        .await
+        .expect("set relay");
+    wait_for(&mut events, "the relay works", |e| {
+        matches!(
+            e,
+            EngineEvent::DepotStatusChanged {
+                status: DepotStatus::Ok,
+                ..
+            }
+        )
+    })
+    .await;
+
+    // From the next message file on, every listing hangs.
+    relay.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    a.handle
+        .send_op(ch.clone(), post("a note to self"), None)
+        .await
+        .expect("send");
+    wait_for(
+        &mut events,
+        "the post is confirmed by its upload",
+        |e| matches!(e, EngineEvent::MessageSent { space, .. } if space == &ch),
+    )
+    .await;
+    assert!(
+        relay.stalled.load(std::sync::atomic::Ordering::SeqCst),
+        "the post went to the relay"
+    );
+    a.handle.shutdown().await;
+}
+
 /// A relay folder that holds someone else's files is never written to: the test
 /// refuses it, and so does a link started from a context that names it anyway.
 #[tokio::test]
@@ -1161,4 +1283,190 @@ async fn a_damaged_buffered_file_is_refused_and_deleted() {
     assert!(!b2.handle.has_file(hash).await.expect("has_file"));
     b2.handle.shutdown().await;
     timeout(T, b2.join).await.expect("b2 ended").expect("clean");
+}
+
+/// Direct messages through a shared space's relay (docs/direct-messages.md):
+/// A and B talk in a conversation, then are never online together. B still
+/// gets A's message AND file, from the relay alone; the conversation's files
+/// sit under its own key, so other members holding the link cannot read them.
+#[tokio::test]
+async fn a_direct_conversation_uses_the_shared_relay_while_nobody_is_online() {
+    use harmony_runner::DirectStatus;
+    let relay = Arc::new(MemoryBackend::new());
+    let (_ch, a, mut a_events, b, mut b_events) =
+        space_with_relay(&relay, DepotMode::DepotOnly).await;
+    let dm = a.handle.start_direct(b.id.clone()).await.expect("start");
+    wait_for(&mut b_events, "B got the request", |e| {
+        matches!(e, EngineEvent::DirectChanged(s)
+            if s.conversation == dm && matches!(s.status, DirectStatus::RequestReceived { .. }))
+    })
+    .await;
+    b.handle.accept_direct(dm.clone()).await.expect("accept");
+    wait_for(&mut a_events, "A's conversation is active", |e| {
+        matches!(e, EngineEvent::DirectChanged(s)
+            if s.conversation == dm && s.status == DirectStatus::Active)
+    })
+    .await;
+    drop(b_events);
+    let mut a = Some(a);
+    let mut b = Some(b);
+    let b_off = stop(&mut b).await;
+
+    let handle = &a.as_ref().expect("a").handle;
+    handle
+        .send_op(dm.clone(), post("for your eyes only"), None)
+        .await
+        .expect("send");
+    let bytes = test_file(9);
+    let hash = *blake3::hash(&bytes).as_bytes();
+    handle
+        .send_file(
+            dm.clone(),
+            harmony_core_types::ChannelId::GENERAL,
+            harmony_runner::RawFile {
+                bytes: bytes.clone(),
+                name: "photo.png".into(),
+            },
+            None,
+        )
+        .await
+        .expect("send file");
+    // The conversation's own folder (not the space's) gets the file.
+    wait_until("the file is in the relay", || {
+        media_files(&relay).len() == 3
+    })
+    .await;
+    let space_dirs: std::collections::BTreeSet<String> = relay
+        .file_paths()
+        .into_iter()
+        .filter_map(|p| p.split('/').next().map(str::to_owned))
+        .filter(|d| d != NOTE_FILE)
+        .collect();
+    assert_eq!(
+        space_dirs.len(),
+        2,
+        "the space's folder and the conversation's"
+    );
+    // No writer run appears in both folders, so a lister cannot tie the
+    // conversation's folder to a member of the space (security review of PR 64).
+    let runs_in = |dir: &String| -> std::collections::BTreeSet<String> {
+        relay
+            .file_paths()
+            .into_iter()
+            .filter_map(|p| {
+                let parts: Vec<&str> = p.split('/').collect();
+                (parts.first() == Some(&dir.as_str()) && parts.get(1) == Some(&"w"))
+                    .then(|| parts.get(2).map(|r| (*r).to_owned()))
+                    .flatten()
+            })
+            .collect()
+    };
+    let dirs: Vec<&String> = space_dirs.iter().collect();
+    let (first, second) = (runs_in(dirs[0]), runs_in(dirs[1]));
+    assert!(
+        !first.is_empty() && !second.is_empty(),
+        "both folders have writers"
+    );
+    assert!(
+        first.is_disjoint(&second),
+        "a writer run shared between folders"
+    );
+    for path in relay.file_paths() {
+        let stored = relay.get(&path).await.expect("get").expect("present");
+        assert!(
+            !stored
+                .windows(b"for your eyes only".len())
+                .any(|w| w == b"for your eyes only"),
+            "plaintext in {path}"
+        );
+        assert!(
+            !stored.windows(64).any(|w| w == &bytes[..64]),
+            "plaintext in {path}"
+        );
+    }
+    // Let the post's upload land before A leaves.
+    wait_for(
+        &mut a_events,
+        "A's file post reached the relay",
+        |e| matches!(e, EngineEvent::MessageSent { space, .. } if space == &dm),
+    )
+    .await;
+
+    let _a_off = stop(&mut a).await;
+    let b2 = restart(b_off, &relay).await;
+    let mut b_events = b2.handle.events().expect("b2 events");
+    wait_for(&mut b_events, "B got the message from the relay", |e| {
+        is_text(e, "for your eyes only")
+    })
+    .await;
+    wait_for(
+        &mut b_events,
+        "B got the file from the relay",
+        |e| matches!(e, EngineEvent::FileAvailable { hash: h } if h == &hash),
+    )
+    .await;
+    let back = b2
+        .handle
+        .read_blob_range(hash, 0, bytes.len() as u64)
+        .await
+        .expect("read")
+        .expect("held");
+    assert_eq!(back, bytes);
+    b2.handle.shutdown().await;
+    timeout(T, b2.join).await.expect("b2 ended").expect("clean");
+}
+
+/// A request sent while nobody else is online counts as sent once it is in the
+/// shared space's relay folder, and the request's first message stays "sent"
+/// after the conversation starts (GUI run of PR 65).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_through_the_relay_is_reported_sent() {
+    use harmony_runner::DirectStatus;
+    let relay = Arc::new(MemoryBackend::new());
+    let (_ch, a, mut a_events, b, _b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
+    let mut b = Some(b);
+    let b_off = stop(&mut b).await;
+
+    let dm = a
+        .handle
+        .start_direct(b_off.id.clone())
+        .await
+        .expect("start");
+    a.handle
+        .send_op(dm.clone(), post("are you there?"), None)
+        .await
+        .expect("send");
+    wait_for(
+        &mut a_events,
+        "the request's message is sent",
+        |e| match e {
+            EngineEvent::MessageSent { space, .. } => space == &dm,
+            EngineEvent::MessageSendFailed { space, reason, .. } if space == &dm => {
+                panic!("reported failed: {reason}")
+            }
+            _ => false,
+        },
+    )
+    .await;
+
+    let b2 = restart(b_off, &relay).await;
+    let mut b_events = b2.handle.events().expect("b2 events");
+    wait_for(&mut b_events, "B got the request", |e| {
+        matches!(e, EngineEvent::DirectChanged(s)
+            if s.conversation == dm && matches!(s.status, DirectStatus::RequestReceived { .. }))
+    })
+    .await;
+    b2.handle.accept_direct(dm.clone()).await.expect("accept");
+    wait_for(&mut a_events, "A's conversation is active", |e| {
+        matches!(e, EngineEvent::DirectChanged(s)
+            if s.conversation == dm && s.status == DirectStatus::Active)
+    })
+    .await;
+    // Nothing reports the first message failed afterwards.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while let Ok(Some(e)) = tokio::time::timeout_at(deadline, a_events.recv()).await {
+        if let EngineEvent::MessageSendFailed { space, reason, .. } = &e {
+            assert_ne!(space, &dm, "a message of the conversation failed: {reason}");
+        }
+    }
 }

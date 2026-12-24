@@ -477,6 +477,11 @@ impl SpaceGroup {
         self.group.group_id().as_slice()
     }
 
+    /// The underlying OpenMLS group, for this crate's other modules only.
+    pub(crate) fn mls(&self) -> &MlsGroup {
+        &self.group
+    }
+
     /// TEST-ONLY (`#[doc(hidden)]`): produce a Commit that SEATS a leaf whose
     /// BasicCredential identity != its leaf signature key — an impersonating leaf the
     /// add-time #1 binding gate would normally refuse — WITHOUT advancing our own

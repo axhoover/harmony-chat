@@ -390,3 +390,78 @@ fn only_the_owner_may_delete_a_space() {
         Err(ContextRefusal::Deleted)
     );
 }
+
+/// A founder alone in a space has nobody who could commit at the same epoch, so a
+/// settings change finalizes at the next tick instead of waiting out the settle
+/// window (it used to show "Catching up…" for 30 s). Once someone else holds a
+/// leaf, the window applies again: they could be committing at the same time.
+#[test]
+fn a_change_made_alone_finalizes_at_once_but_waits_with_company() {
+    let ch = space();
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    alice.engine.create_space(&ch, "general").unwrap();
+    let rename = |dev: &mut Dev, name: &str, now: u64| {
+        let mut meta = dev.engine.space_context(&space()).unwrap().meta;
+        meta.name = name.into();
+        dev.engine
+            .edit_space_context(&space(), &ContextEdit::SetMeta(meta), now)
+            .unwrap()
+    };
+
+    rename(&mut alice, "solo", 1_000);
+    assert!(alice.engine.has_pending_commit(&ch));
+    let epoch = alice.engine.epoch(&ch).unwrap();
+    // Well inside the 1 s test settle window.
+    let step = alice.engine.tick(1_010).unwrap();
+    assert!(!alice.engine.has_pending_commit(&ch), "alone: no wait");
+    assert_eq!(alice.engine.epoch(&ch), Some(epoch + 1));
+    assert!(step
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::CommitFinalized { .. })));
+    assert_eq!(alice.engine.space_context(&ch).unwrap().meta.name, "solo");
+
+    add_device(&mut alice, &mut [], &mut bob, 10_000);
+    rename(&mut alice, "pair", 20_000);
+    alice.engine.tick(20_010).unwrap();
+    assert!(
+        alice.engine.has_pending_commit(&ch),
+        "with another member the settle window still applies"
+    );
+    alice.engine.tick(21_000).unwrap();
+    assert!(!alice.engine.has_pending_commit(&ch));
+}
+
+/// Our own pending change says so (`own_change`), so the app can word it as
+/// "Applying a change" rather than "Catching up"; finalizing clears both flags.
+#[test]
+fn our_own_pending_change_is_flagged_as_ours() {
+    let ch = space();
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    alice.engine.create_space(&ch, "general").unwrap();
+    add_device(&mut alice, &mut [], &mut bob, 1_000);
+    let mut meta = alice.engine.space_context(&ch).unwrap().meta;
+    meta.name = "renamed".into();
+    let staged = alice
+        .engine
+        .edit_space_context(&ch, &ContextEdit::SetMeta(meta), 10_000)
+        .unwrap();
+    let sync = |step: &EngineStep| {
+        step.events
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::SyncStateChanged {
+                    syncing,
+                    own_change,
+                    ..
+                } => Some((*syncing, *own_change)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sync(&staged), vec![(true, true)]);
+    let done = alice.engine.tick(11_000).unwrap();
+    assert_eq!(sync(&done), vec![(false, false)]);
+}

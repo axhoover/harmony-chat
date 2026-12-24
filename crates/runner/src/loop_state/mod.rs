@@ -50,6 +50,7 @@ pub(crate) mod call;
 pub(crate) mod depot;
 pub(crate) mod depot_join;
 pub(crate) mod depot_media;
+pub(crate) mod direct;
 mod files;
 pub(crate) mod invites;
 pub(crate) mod membership;
@@ -106,6 +107,9 @@ pub(crate) struct LoopState {
     pub(crate) depot: depot::DepotState,
     /// Space icons: our fetch tries for the pictures we do not hold yet.
     pub(crate) space_icons: space_icons::SpaceIconState,
+    /// Direct conversations: which spaces are conversations, and their effects
+    /// waiting to be routed through shared spaces (`docs/direct-messages.md`).
+    pub(crate) direct: direct::DirectState,
 }
 
 /// Real wall clock as milliseconds since the Unix epoch — the impure time source
@@ -203,6 +207,7 @@ pub(crate) async fn run_loop<S: RunnerStore>(
 
     // Offline invites (DEFERRED.md #8): resume joins still waiting for a Welcome
     // and Welcomes not delivered yet.
+    state.load_direct(&engine);
     state.resume_membership(&mut engine);
     // A space whose stored group no longer seats us (removed while we were
     // stopping): leave it quietly and tell the app, as if the removal were live.
@@ -247,6 +252,8 @@ pub(crate) async fn run_loop<S: RunnerStore>(
             Some(msg) = screen_rx.recv() => state.on_screen_segment(&mut engine, msg).await,
             _ = sleep_until_opt(media_deadline) => state.on_media_tick(&mut engine).await,
         }
+        // Frames of direct conversations the handler produced ride shared spaces.
+        state.route_parked_direct(&mut engine).await;
         // A Welcome issued by the handler above is made durable before the next
         // event (see `LoopState::flush_mailbox`).
         state.flush_mailbox(&mut engine);
@@ -574,8 +581,15 @@ impl LoopState {
             Command::Epoch { space, reply } => {
                 let _ = reply.send(engine.epoch(&space));
             }
+            Command::Direct(command) => self.on_direct_command(engine, command).await,
             Command::Spaces { reply } => {
-                let _ = reply.send(engine.active_spaces());
+                // Conversations are listed apart (`RunnerHandle::direct_conversations`).
+                let spaces = engine
+                    .active_spaces()
+                    .into_iter()
+                    .filter(|s| !engine.is_direct(s))
+                    .collect();
+                let _ = reply.send(spaces);
             }
             Command::JoiningSpaces { reply } => {
                 let _ = reply.send(engine.joining_spaces());
@@ -946,6 +960,11 @@ impl LoopState {
             },
             Internal::OverlayReady(space) => self.on_overlay_ready(space).await,
             Internal::DepotDone(result) => self.on_depot_done(engine, result).await,
+            Internal::DepotUploaded {
+                space,
+                generation,
+                seq,
+            } => self.on_depot_uploaded(space, generation, seq),
             Internal::DepotMediaDone(result) => self.on_depot_media_done(result),
             Internal::DepotJoinPolled(poll) => self.on_depot_join_polled(engine, *poll).await,
             Internal::DepotJoinScanned(result) => self.on_depot_join_scanned(engine, *result).await,
@@ -1164,20 +1183,31 @@ impl LoopState {
         // rate-limits BehindDetected, so this does not spam; `schedule_catch_up` is
         // idempotent (replays apply in seq order, the missed commit before the app
         // frames encrypted to it).
+        self.direct.note_events(&step.events);
         for event in &step.events {
             match event {
-                EngineEvent::BehindDetected { space, .. } => {
+                // A conversation has no overlay to catch up on: what it missed
+                // comes back through the shared spaces' own catch-up.
+                EngineEvent::BehindDetected { space, .. }
+                    if !self.direct.spaces.contains(space) =>
+                {
                     self.schedule_catch_up(space.clone());
                 }
                 // Someone else's commit changed the roster: owe the space a beat so
                 // a newcomer whose arrival beat we missed still learns we are here.
                 EngineEvent::MembershipChanged { space } => {
                     self.signals.owed_beat_ms.insert(space.clone(), now_ms());
+                    // Which shared space's relay a conversation borrows may change.
+                    self.depot.dirty.extend(self.direct.spaces.iter().cloned());
+                }
+                EngineEvent::DirectChanged(summary) => {
+                    self.depot.dirty.insert(summary.conversation.clone());
                 }
                 // A context change may add, change or remove the space's relay.
                 // It may also carry a new icon to fetch.
                 EngineEvent::SpaceContextChanged { space, .. } => {
                     self.depot.dirty.insert(space.clone());
+                    self.depot.dirty.extend(self.direct.spaces.iter().cloned());
                     self.space_icon_changed();
                 }
                 EngineEvent::SpaceLeft(space) => {
@@ -1233,6 +1263,10 @@ impl LoopState {
 
         // Every side effect, in the order the engine produced it.
         for effect in step.effects {
+            if self.direct.names_conversation(&effect) {
+                self.direct.parked.push(effect);
+                continue;
+            }
             match effect {
                 Effect::Broadcast(out) => self.broadcast(out).await,
                 Effect::KeyExchange(artifact) => self.deliver_key_exchange(artifact),
@@ -1265,6 +1299,21 @@ impl LoopState {
                     }
                 }
                 Some((&harmony_engine::TAG_RELAY, _)) if relay_only => return,
+                // A direct conversation's envelope (docs/direct-messages.md) is
+                // kept in the folder too, whole, so the other person gets it
+                // with nobody else online, under a writer that names no device.
+                // The upload confirms its send, like a space frame's.
+                Some((&harmony_engine::TAG_DIRECT, _)) => {
+                    let sent = match (&out.conversation, origin.as_ref()) {
+                        (Some(conversation), Some(message)) => {
+                            Some((conversation.clone(), message.clone()))
+                        }
+                        _ => None,
+                    };
+                    if self.depot_enqueue_envelope(&space, &out.frame, sent) {
+                        origin = None;
+                    }
+                }
                 _ => {}
             }
         }
@@ -1275,7 +1324,7 @@ impl LoopState {
         // Confirm the send asynchronously (did it reach a live overlay?) so the
         // UI can show sent vs. failed without blocking the loop.
         if let Some(message) = origin {
-            self.confirm_send(space, message, result.is_ok());
+            self.confirm_send(space, out.conversation, message, result.is_ok());
         }
     }
 
@@ -1285,7 +1334,15 @@ impl LoopState {
     /// failure = the broadcast errored, or no neighbor surfaced in time (the
     /// severed-after-reconnect case). This is NOT a per-message delivery ack —
     /// gossip is best-effort — only "did it reach a live overlay".
-    fn confirm_send(&mut self, space: SpaceId, message: MessageId, broadcast_ok: bool) {
+    /// A conversation's frame rides `space` (a shared space) but its outcome is
+    /// reported for `conversation`.
+    fn confirm_send(
+        &mut self,
+        space: SpaceId,
+        conversation: Option<SpaceId>,
+        message: MessageId,
+        broadcast_ok: bool,
+    ) {
         let transport = Arc::clone(&self.transport);
         let internal = self.internal_tx.clone();
         let timeout = self.send_ack_timeout;
@@ -1304,7 +1361,7 @@ impl LoopState {
             };
             let _ = internal
                 .send(Internal::SendOutcome {
-                    space,
+                    space: conversation.unwrap_or(space),
                     message,
                     ok,
                     reason,

@@ -39,7 +39,7 @@ impl<S: EngineStore> Engine<S> {
     /// Found a brand-new space (MLS group) with us as the sole member, named
     /// `name` (its first [`SpaceContext`](harmony_core_types::SpaceContext)).
     pub fn create_space(&mut self, space: &SpaceId, name: &str) -> Result<EngineStep, EngineError> {
-        if self.spaces.contains_key(space) {
+        if self.spaces.contains_key(space) || self.direct.contains_key(space) {
             return Err(EngineError::AlreadyJoined(space.clone()));
         }
         let name = SpaceId::validate_name(name).map_err(EngineError::InvalidSpaceContext)?;
@@ -91,6 +91,11 @@ impl<S: EngineStore> Engine<S> {
     /// restart) re-emits the SAME KeyPackage, so a member that already admitted
     /// us can resend its Welcome and any Welcome we are sent still decrypts.
     pub fn publish_key_package(&mut self, space: &SpaceId) -> Result<EngineStep, EngineError> {
+        // A conversation's id is never joined as a space (only the conversation
+        // itself, while it waits for its Welcome).
+        if !self.direct_expects_join(space) {
+            return Err(EngineError::AlreadyJoined(space.clone()));
+        }
         let kp = match self.spaces.get(space) {
             Some(SpaceEntry::Active(_)) => {
                 return Err(EngineError::AlreadyJoined(space.clone()));
@@ -173,6 +178,11 @@ impl<S: EngineStore> Engine<S> {
         sealed_topic_key: Option<(&[u8], TopicKeyCheck<'_>)>,
         now_ms: u64,
     ) -> Result<(EngineStep, Option<[u8; 32]>), EngineError> {
+        // Which kind of group this Welcome must seat us in: the conversation we
+        // hold a record for (exactly its two accounts), or else a space that is
+        // not a conversation. The other side of a conversation holds our
+        // KeyPackage and could welcome it into any group of its making.
+        let expected_direct = self.expected_direct(space);
         let joining = match self.spaces.remove(space) {
             Some(SpaceEntry::Joining(p)) => p,
             Some(other) => {
@@ -188,6 +198,13 @@ impl<S: EngineStore> Engine<S> {
             .map_err(EngineError::from)
             .and_then(|mut group| {
                 group.set_context_guard(super::space_context::context_guard);
+                let direct = group
+                    .space_context()
+                    .and_then(|bytes| super::space_context::decode_space_context(bytes).ok())
+                    .and_then(|c| c.direct);
+                if direct != expected_direct {
+                    return Err(EngineError::NotTheInvitedSpace(space.clone()));
+                }
                 let key = match sealed_topic_key {
                     Some((sealed, accept)) => {
                         let key = *group.open_newcomer_secret(sealed)?;
@@ -301,6 +318,7 @@ impl<S: EngineStore> Engine<S> {
             .delete_membership(MembershipSlot::JoinTicket, space)?;
         let mut step = EngineStep::default();
         step.events.push(EngineEvent::SpaceLeft(space.clone()));
+        self.forget_direct(space, &mut step)?;
         Ok(step)
     }
 

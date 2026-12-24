@@ -533,6 +533,14 @@ pub struct Settings {
     /// as identity hex. LOCAL: never on the wire. Cleared for an account whose
     /// history forks.
     pub verified: BTreeSet<String>,
+    /// Accounts this person blocked, as identity hex (`direct.rs`): their message
+    /// requests and conversations are dropped unseen, their posts in spaces fold
+    /// away, and they are silent in calls. LOCAL: never on the wire; the runner gets
+    /// it as part of the `DirectPolicy` at every start.
+    pub blocked: BTreeSet<String>,
+    /// Spaces (hex) whose members may NOT send us a message request. LOCAL, part of
+    /// the `DirectPolicy`.
+    pub dm_closed_spaces: BTreeSet<String>,
 
     // --- Accessibility (Settings → Accessibility); applied as root hooks, see
     // [`Settings::root_hooks`]. ---
@@ -693,6 +701,8 @@ impl Default for Settings {
             noise_suppression: NoiseLevel::Moderate,
             auto_gain: true,
             verified: BTreeSet::new(),
+            blocked: BTreeSet::new(),
+            dm_closed_spaces: BTreeSet::new(),
             text_scale: 1.0,
             motion: Motion::System,
             contrast: Contrast::System,
@@ -881,6 +891,8 @@ mod tests {
             noise_suppression: NoiseLevel::VeryHigh,
             auto_gain: false,
             verified: BTreeSet::from(["ab".repeat(32)]),
+            blocked: BTreeSet::from(["cd".repeat(32)]),
+            dm_closed_spaces: BTreeSet::from(["ef".repeat(32)]),
             text_scale: 1.25,
             motion: Motion::Reduced,
             contrast: Contrast::High,

@@ -19,6 +19,10 @@ use crate::{paths, profile, settings};
 
 /// Add `space` to the rail if it is not already there.
 pub(crate) fn ensure_space_listed(mut ui: Ui, space: &SpaceId) {
+    // A direct conversation is a space too, but never one in the rail.
+    if crate::direct::is_direct(ui, space) {
+        return;
+    }
     if !ui.spaces.peek().contains(space) {
         ui.spaces.write().push(space.clone());
     }
@@ -126,6 +130,10 @@ pub(crate) fn read_key(space: &SpaceId, channel: &ChannelId) -> String {
 /// What to call `space` in the interface: its context's name, else the name its
 /// invite suggested while we join, else a short form of its id.
 pub(crate) fn space_label(ui: Ui, space: &SpaceId) -> String {
+    // A direct conversation is named after the other person.
+    if let Some(summary) = ui.directs.read().get(space).cloned() {
+        return crate::direct::title(ui, &summary);
+    }
     if let Some(context) = ui.contexts.read().get(space) {
         return context.meta.name.clone();
     }
@@ -815,6 +823,13 @@ pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId, channel: ChannelId) 
             for (hex, gain) in volumes {
                 if let Some(identity) = profile::identity_from_hex(&hex) {
                     let _ = session.handle.set_volume(identity, gain).await;
+                }
+            }
+            // People we blocked stay silent (direct.rs); unblocking restores the above.
+            let blocked = ui.settings.peek().blocked.clone();
+            for hex in blocked {
+                if let Some(identity) = profile::identity_from_hex(&hex) {
+                    let _ = session.handle.set_volume(identity, 0.0).await;
                 }
             }
         }

@@ -76,6 +76,14 @@ pub enum CryptoError {
     /// `SpaceGroup::open_signal`).
     #[error("signal rejected: {0}")]
     SignalRejected(String),
+    /// A direct seal that is malformed, fails authentication, or breaks the sender
+    /// rules (see `SpaceGroup::open_direct`).
+    #[error("direct seal rejected: {0}")]
+    DirectRejected(String),
+    /// A direct seal none of whose wraps opens with our leaf key: sealed to other
+    /// devices, or to a key of ours a commit has since replaced. Benign.
+    #[error("direct seal is not for this device")]
+    DirectNotForUs,
 }
 
 impl CryptoError {
