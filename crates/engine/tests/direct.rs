@@ -158,6 +158,12 @@ fn key_package(step: &EngineStep) -> Vec<u8> {
 
 /// `nodes[0]` founds a space and admits every other node.
 fn shared_space(nodes: &mut [&mut Node], name: &str, now: u64) -> SpaceId {
+    shared_space_ticks(nodes, name, now).0
+}
+
+/// [`shared_space`], also returning the broadcasts of `nodes[0]`'s ticks.
+fn shared_space_ticks(nodes: &mut [&mut Node], name: &str, now: u64) -> (SpaceId, Vec<EngineStep>) {
+    let mut founder_ticks = Vec::new();
     let space = SpaceId([name.len() as u8 + 100; 32]);
     nodes[0].engine.create_space(&space, name).unwrap();
     for i in 1..nodes.len() {
@@ -168,6 +174,15 @@ fn shared_space(nodes: &mut [&mut Node], name: &str, now: u64) -> SpaceId {
             .unwrap();
         pump(nodes, 0, add, now);
         let finalized = nodes[0].engine.tick(now + 2_000).unwrap();
+        founder_ticks.push(EngineStep {
+            events: Vec::new(),
+            effects: finalized
+                .effects
+                .iter()
+                .filter(|e| matches!(e, Effect::Broadcast(_)))
+                .cloned()
+                .collect(),
+        });
         let welcome = finalized
             .key_exchange()
             .iter()
@@ -182,11 +197,14 @@ fn shared_space(nodes: &mut [&mut Node], name: &str, now: u64) -> SpaceId {
             .unwrap();
         pump(nodes, 0, finalized, now + 2_000);
         pump(nodes, i, joined, now + 2_000);
-        for n in nodes.iter_mut() {
-            n.engine.tick(now + 4_000).unwrap();
+        for (j, n) in nodes.iter_mut().enumerate() {
+            let step = n.engine.tick(now + 4_000).unwrap();
+            if j == 0 {
+                founder_ticks.push(step);
+            }
         }
     }
-    space
+    (space, founder_ticks)
 }
 
 fn post(text: &str) -> Content {
@@ -527,20 +545,33 @@ fn with_no_shared_space_messages_wait_and_go_when_there_is_one_again() {
         .send_op(&DM, post("are you there?"), None, t + 10_000)
         .unwrap();
     let events = pump(&mut [&mut a, &mut b], 0, sent, t + 10_000);
-    assert!(events[0]
+    let held = events[0]
         .iter()
-        .any(|e| matches!(e, EngineEvent::DirectWaiting { .. })));
+        .find_map(|e| match e {
+            EngineEvent::DirectWaiting { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .expect("the message waits");
     assert_eq!(a.engine.direct_summary(&DM).unwrap().waiting, 1);
     assert!(!texts(&b, &DM).contains(&"are you there?".to_string()));
 
     // They share a space again: the next tick sends what waited.
-    let other = shared_space(&mut [&mut a, &mut b], "second club", t + 20_000);
+    let (other, ticks) = shared_space_ticks(&mut [&mut a, &mut b], "second club", t + 20_000);
     assert!(a
         .engine
         .direct_summary(&DM)
         .unwrap()
         .routes
         .contains(&other));
+    // The held message goes out carrying its id, so its send outcome
+    // ("sent" / "failed") reaches the app.
+    assert!(
+        ticks
+            .iter()
+            .flat_map(|step| step.outbound())
+            .any(|o| o.origin.as_ref() == Some(&held) && o.conversation.as_ref() == Some(&DM)),
+        "the flushed frame reports the held message"
+    );
     tick_all(&mut [&mut a, &mut b], t + 30_000);
     assert!(texts(&b, &DM).contains(&"are you there?".to_string()));
     assert_eq!(a.engine.direct_summary(&DM).unwrap().waiting, 0);
