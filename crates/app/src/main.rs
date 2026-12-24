@@ -3192,6 +3192,9 @@ fn TopBar() -> Element {
     // Phones (≤ 559 px): the search field folds into a button and, opened, takes the
     // whole bar.
     let mut searching = use_signal(|| false);
+    // Phones (≤ 559 px): members, pins, the inbox and "about this space" fold into
+    // one "More" menu, so the bar keeps only search and that button on the right.
+    let mut more_open = use_signal(|| false);
     let popover_open = *ui.status_popover.read();
     let nav_open = *ui.nav_drawer.read();
     let members_open = *ui.members_drawer.read();
@@ -3282,7 +3285,10 @@ fn TopBar() -> Element {
                         }
                         if let Some(state) = state {
                             button {
-                                class: "status-chip {tone_class(state.tone())}",
+                                // "Only you are here" is not news on a phone's
+                                // narrow bar: CSS hides it there (it stays in
+                                // More → About this space, with its Invite button).
+                                class: if state == status::SpaceStatus::Alone { "status-chip alone {tone_class(state.tone())}" } else { "status-chip {tone_class(state.tone())}" },
                                 title: "{state.detail(inputs.relay)}",
                                 aria_expanded: "{popover_open}",
                                 onclick: move |_| ui.status_popover.clone().set(!popover_open),
@@ -3392,6 +3398,107 @@ fn TopBar() -> Element {
                     aria_pressed: "{members_compact}",
                     onclick: move |_| layout::toggle_compact(ui, layout::PaneSide::Members),
                     Icon { name: IconName::PanelRight, size: 20 }
+                }
+            }
+            // Phones only (CSS): one menu for what wider windows show as separate
+            // buttons. It sits BEFORE the bell, so CSS can hide the bell after it.
+            if has_space {
+                div { class: "topbar-more-wrap",
+                    button {
+                        class: "topbar-more",
+                        title: "More",
+                        aria_label: if total_mentions > 0 { format!("More, {total_mentions} unread mentions and direct messages") } else { "More".to_string() },
+                        aria_haspopup: "menu",
+                        aria_expanded: "{more_open()}",
+                        onclick: move |_| more_open.set(!more_open()),
+                        Icon { name: IconName::More, size: 20 }
+                        if total_mentions > 0 {
+                            span { class: "topbar-bell-badge", aria_hidden: "true", "{mention_label}" }
+                        }
+                    }
+                    if more_open() {
+                        div {
+                            class: "context-menu-scrim topbar-more-scrim",
+                            aria_hidden: "true",
+                            onclick: move |_| more_open.set(false),
+                        }
+                        div {
+                            class: "context-menu topbar-more-menu",
+                            id: "topbar-more-menu",
+                            role: "menu",
+                            aria_label: "More",
+                            onkeydown: move |e| {
+                                if a11y::is_escape(&e) {
+                                    more_open.set(false);
+                                }
+                            },
+                            a11y::FocusScope { id: "topbar-more-menu", kind: a11y::ScopeKind::Menu }
+                            button {
+                                class: "context-menu-item",
+                                role: "menuitem",
+                                onclick: move |_| {
+                                    more_open.set(false);
+                                    ui.nav_drawer.clone().set(false);
+                                    ui.members_drawer.clone().set(true);
+                                },
+                                if let Some(person) = dm_person.clone() {
+                                    Icon { name: IconName::User, size: 18 }
+                                    "About {person}"
+                                } else {
+                                    Icon { name: IconName::Users, size: 18 }
+                                    "Members"
+                                }
+                            }
+                            button {
+                                class: "context-menu-item",
+                                role: "menuitem",
+                                onclick: move |_| {
+                                    more_open.set(false);
+                                    let mut panels = ui.community;
+                                    panels.write().pins = true;
+                                },
+                                Icon { name: IconName::Pin, size: 18 }
+                                "Pinned messages"
+                            }
+                            button {
+                                class: "context-menu-item",
+                                role: "menuitem",
+                                onclick: move |_| {
+                                    more_open.set(false);
+                                    ui.mention_inbox.clone().set(true);
+                                },
+                                Icon { name: IconName::Inbox, size: 18 }
+                                "Inbox"
+                                if total_mentions > 0 {
+                                    span { class: "topbar-more-count", "{mention_label}" }
+                                }
+                            }
+                            if dm_person.is_none() {
+                                button {
+                                    class: "context-menu-item",
+                                    role: "menuitem",
+                                    onclick: move |_| {
+                                        more_open.set(false);
+                                        ui.status_popover.clone().set(true);
+                                    },
+                                    Icon { name: IconName::Info, size: 18 }
+                                    "About this space"
+                                }
+                            }
+                            // The floating bug button would sit over the feed on
+                            // a phone, so there it lives here instead (CSS).
+                            button {
+                                class: "context-menu-item",
+                                role: "menuitem",
+                                onclick: move |_| {
+                                    more_open.set(false);
+                                    open_bug_report();
+                                },
+                                Icon { name: IconName::Bug, size: 18 }
+                                "Report a bug"
+                            }
+                        }
+                    }
                 }
             }
             // The mentions-inbox bell (#89): toggles the aggregated "your mentions"
