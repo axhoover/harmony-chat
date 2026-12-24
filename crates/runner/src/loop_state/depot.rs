@@ -157,6 +157,17 @@ impl DepotLink {
         self.generation
     }
 
+    /// The upload slot held file `seq` and it landed: free the slot and return
+    /// the messages it carried. Empty if the slot holds anything else (already
+    /// confirmed, or replaced).
+    fn take_upload(&mut self, seq: u64) -> Vec<MessageId> {
+        if self.upload.as_ref().is_some_and(|u| u.seq == seq) {
+            self.upload.take().map(|u| u.origins).unwrap_or_default()
+        } else {
+            Vec::new()
+        }
+    }
+
     pub(crate) fn healthy(&self, now: Instant) -> bool {
         self.last_ok
             .is_some_and(|at| now.saturating_duration_since(at) <= DEPOT_HEALTHY_FOR)
@@ -173,6 +184,16 @@ impl DepotLink {
         }
         cursors
     }
+}
+
+/// `MessageSent` for each of our messages a relay upload carried.
+fn sent_events(space: &SpaceId, sent: Vec<MessageId>) -> Vec<EngineEvent> {
+    sent.into_iter()
+        .map(|message| EngineEvent::MessageSent {
+            space: space.clone(),
+            message,
+        })
+        .collect()
 }
 
 /// What our ack file says: our read cursors and the buffered files we hold.
@@ -211,6 +232,10 @@ struct DepotJob {
     reader: Reader,
     ack: Option<AckContents>,
     max_bytes: u64,
+    /// Where to report an upload the moment it lands (as
+    /// [`Internal::DepotUploaded`]), so a send is confirmed without waiting for
+    /// the rest of the job (listing, fetching, the ack, pruning).
+    report: mpsc::Sender<Internal>,
     /// Who must read a file before it goes, the space's limits, and what
     /// earlier prunes learned. Used when a prune is due, or at once when the
     /// folder is full.
@@ -219,6 +244,19 @@ struct DepotJob {
 }
 
 impl DepotJob {
+    /// Tell the loop that file `seq` landed. The job's own result follows on the
+    /// same channel, so the loop always sees this first.
+    async fn report_upload(&self, seq: u64) {
+        let _ = self
+            .report
+            .send(Internal::DepotUploaded {
+                space: self.space.clone(),
+                generation: self.generation,
+                seq,
+            })
+            .await;
+    }
+
     async fn run(self) -> DepotJobResult {
         let mut out = DepotJobResult {
             space: self.space.clone(),
@@ -259,7 +297,10 @@ impl DepotJob {
                 .upload(&self.run, *seq, file, used, self.max_bytes)
                 .await
             {
-                Ok(()) => out.uploaded = Some(*seq),
+                Ok(()) => {
+                    out.uploaded = Some(*seq);
+                    self.report_upload(*seq).await;
+                }
                 Err(e @ DepotError::FolderFull { .. }) => {
                     out.full = true;
                     full = Some(e);
@@ -320,6 +361,7 @@ impl DepotJob {
                         out.uploaded = Some(*seq);
                         out.full = false;
                         full = None;
+                        self.report_upload(*seq).await;
                     }
                     Err(e @ DepotError::FolderFull { .. }) => full = Some(e),
                     Err(e) => return Err(e),
@@ -658,6 +700,7 @@ impl LoopState {
                 reader: link.reader.clone(),
                 ack: ack_due.then(|| (ack_cursors, link.media.held.clone())),
                 max_bytes: link.config.max_bytes(),
+                report: self.internal_tx.clone(),
                 prune,
                 prune_due,
             };
@@ -667,6 +710,18 @@ impl LoopState {
                 let _ = internal.send(Internal::DepotDone(Box::new(result))).await;
             });
         }
+    }
+
+    /// A running job's upload landed: confirm its sends now, before the job
+    /// goes on to list, fetch, ack and prune (which can take a while on a slow
+    /// server, and is not needed for the message to be delivered).
+    pub(crate) fn on_depot_uploaded(&mut self, space: SpaceId, generation: u64, seq: u64) {
+        let sent = match self.depot.links.get_mut(&space) {
+            Some(link) if link.generation == generation => link.take_upload(seq),
+            _ => return,
+        };
+        let events = sent_events(&space, sent);
+        self.drain_events(events);
     }
 
     /// A job finished: apply what it fetched, move the cursors, report sends.
@@ -694,11 +749,8 @@ impl LoopState {
                 link.acked = link.reader.cursors();
             }
             if let Some(seq) = result.uploaded {
-                if link.upload.as_ref().is_some_and(|u| u.seq == seq) {
-                    if let Some(upload) = link.upload.take() {
-                        sent = upload.origins;
-                    }
-                }
+                // Normally already confirmed by `on_depot_uploaded`.
+                sent = link.take_upload(seq);
             } else if result.error.is_some() {
                 if let Some(upload) = link.upload.as_mut() {
                     if !upload.reported_failed {
@@ -721,13 +773,7 @@ impl LoopState {
             link.full = result.full;
         }
         // Sends: with a depot, the upload is the delivery confirmation.
-        let mut events: Vec<EngineEvent> = sent
-            .into_iter()
-            .map(|message| EngineEvent::MessageSent {
-                space: space.clone(),
-                message,
-            })
-            .collect();
+        let mut events = sent_events(&space, sent);
         let reason = if result.full {
             "the relay folder is full; it keeps trying as space frees up"
         } else {

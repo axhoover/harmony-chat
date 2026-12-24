@@ -3037,7 +3037,8 @@ fn TopBar() -> Element {
                     } else {
                         IconName::Hash
                     };
-                    let state = status::space_status(status_inputs(ui, &space));
+                    let inputs = status_inputs(ui, &space);
+                    let state = status::space_status(inputs);
                     let space_name = space_label(ui, &space);
                     let topic = {
                         let in_view = channel_in_view_now(ui, &space);
@@ -3064,7 +3065,7 @@ fn TopBar() -> Element {
                         if let Some(state) = state {
                             button {
                                 class: "status-chip {tone_class(state.tone())}",
-                                title: "{state.detail()}",
+                                title: "{state.detail(inputs.relay)}",
                                 aria_expanded: "{popover_open}",
                                 onclick: move |_| ui.status_popover.clone().set(!popover_open),
                                 span { class: "status-chip-dot", aria_hidden: "true" }
@@ -3181,6 +3182,13 @@ fn status_inputs(ui: Ui, space: &SpaceId) -> status::StatusInputs {
         version_ahead: ui.version_ahead.read().contains(space),
         others: others.len(),
         others_online: others.iter().filter(|id| verdict(id) == Some(true)).count(),
+        relay: match ui.depot_status.read().get(space) {
+            None | Some(harmony_engine::DepotStatus::Off) => status::RelayState::None,
+            Some(harmony_engine::DepotStatus::Connecting | harmony_engine::DepotStatus::Ok) => {
+                status::RelayState::Working
+            }
+            Some(harmony_engine::DepotStatus::Failing { .. }) => status::RelayState::Failing,
+        },
     }
 }
 
@@ -3223,7 +3231,7 @@ fn StatusPopover() -> Element {
                     Some(state) => rsx! {
                         div { class: "status-popover-state {tone_class(state.tone())}",
                             strong { "{state.label()}" }
-                            p { "{state.detail()}" }
+                            p { "{state.detail(inputs.relay)}" }
                             if state == status::SpaceStatus::Alone {
                                 button {
                                     class: "btn-accent",
@@ -4754,9 +4762,9 @@ fn Feed() -> Element {
     );
     drop((messages, models, notices, settings, quoted_map));
     let invite_space = space.clone();
-    // R8: whether an unsent message of ours is waiting for a peer to appear, rather
-    // than on its way to the members who are online.
-    let held = status::space_status(status_inputs(ui, &space)).is_some_and(|s| s.holds_sends());
+    // R8: where an unsent message of ours is: on its way to the members who are
+    // online or to the space's relay, or waiting on this device for a peer.
+    let path = status::send_path(status_inputs(ui, &space));
     // The call participant view sits above the feed while we are in this space's call
     // (per-user volume + active-speaker indicators); it renders nothing otherwise.
     let in_call = ui.calls.read().contains(&space);
@@ -4879,7 +4887,7 @@ fn Feed() -> Element {
                                                 key: "{line.id.0:?}",
                                                 time: line.time.clone(),
                                                 continued: n > 0,
-                                                held,
+                                                path,
                                                 space: space.clone(),
                                                 id: line.id.clone(),
                                                 author: group.name.clone(),
@@ -5095,9 +5103,9 @@ fn Members() -> Element {
 fn MsgLine(
     space: SpaceId,
     id: MessageId,
-    /// No other member is reachable, so an unsent line of ours is waiting on this
-    /// device for a peer rather than on its way (R8).
-    held: bool,
+    /// Where an unsent line of ours is: on its way to peers or the relay, or
+    /// waiting on this device (R8).
+    path: status::SendPath,
     author: String,
     body: LineBody,
     send: Option<SendStatus>,
@@ -5149,7 +5157,7 @@ fn MsgLine(
     };
     let line_class = match send {
         Some(SendStatus::Sending) => "msg-line sending",
-        Some(SendStatus::Failed) if held => "msg-line sending",
+        Some(SendStatus::Failed) if path.failure_is_a_wait() => "msg-line sending",
         Some(SendStatus::Failed) => "msg-line failed",
         None if mentions_me => "msg-line mentioned-me",
         None => "msg-line",
@@ -5253,7 +5261,21 @@ fn MsgLine(
             match send {
                 // R8: say where the message is, in peer-to-peer terms. With no server,
                 // "sending…" can last hours, which reads as broken.
-                Some(SendStatus::Sending) if held => rsx! {
+                Some(SendStatus::Sending) if path == status::SendPath::Relay => rsx! {
+                    span {
+                        class: "msg-tag",
+                        title: "Uploading it to this space's relay. Members get it from there, even if they are offline now.",
+                        "Sending to the relay…"
+                    }
+                },
+                Some(SendStatus::Sending) if path == status::SendPath::RelayDown => rsx! {
+                    span {
+                        class: "msg-tag waiting",
+                        title: "The space's relay can't be reached right now. Members who are online get it directly; Harmony keeps trying the relay for everyone else.",
+                        "Waiting for the relay"
+                    }
+                },
+                Some(SendStatus::Sending) if path == status::SendPath::Held => rsx! {
                     span {
                         class: "msg-tag waiting",
                         title: "Saved on this device. It goes out when someone in this space is online.",
@@ -5276,7 +5298,16 @@ fn MsgLine(
                     let delete_id = revise.send_id.clone();
                     // Alone or unreachable is the expected state for a new space, not an
                     // error: say "not sent yet" calmly instead of in red (R8).
-                    let (tag_class, tag_title, tag_text) = if held {
+                    let (tag_class, tag_title, tag_text) = if matches!(
+                        path,
+                        status::SendPath::Relay | status::SendPath::RelayDown
+                    ) {
+                        (
+                            "msg-tag waiting",
+                            "The space's relay couldn't be reached yet. Harmony keeps trying; Retry sends it again now.",
+                            "Not sent yet",
+                        )
+                    } else if path == status::SendPath::Held {
                         (
                             "msg-tag waiting",
                             "No one else in this space is online, so nobody could take it. Press Retry once someone is.",
