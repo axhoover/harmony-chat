@@ -433,6 +433,7 @@ pub(crate) const ENTRIES: &[Entry] = &[
     // --- Space: overview ---
     e("space-about", S::SpaceOverview, "About", "", "name members channels summary"),
     e("space-encryption", S::SpaceOverview, "Encryption", "", "e2ee mls post-quantum security epoch keys"),
+    e("space-icon", S::SpaceOverview, "Picture", "Shown in the space list instead of the initials. PNG, JPEG, WebP or GIF; centre-cropped to a square and scaled to 256 × 256.", "icon picture image logo avatar photo"),
     e("space-profile", S::SpaceOverview, "Profile", "Name, description, tags and an optional domain. Members see these, and so does anyone holding a live invite.", "name rename description tags topic domain dns verified"),
     // --- Space: roles ---
     e("space-owner", S::SpaceRoles, "Owner", "The owner can do everything, and is the only one who can hand the space over or delete it.", "owner ownership admin"),
