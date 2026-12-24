@@ -547,3 +547,37 @@ fn sibling_devices_do_not_overwrite_each_others_member_state() {
         EngineEvent::PresenceChanged { identity, online: false, .. } if identity == &laptop.id
     )));
 }
+
+/// Sync model F6 (docs/sync-model.md): two devices of one account that edit the
+/// profile before hearing of each other's edit write the SAME version. Every
+/// device must then keep the same record, whatever order the two arrived in;
+/// with "accept only a strictly greater version" each kept the one it saw first.
+#[test]
+fn concurrent_profile_edits_from_two_devices_converge() {
+    let ch = space();
+    let (mut laptop, mut phone, mut bob) = alice_two_devices_and_bob();
+    let from_laptop = laptop
+        .engine
+        .set_profile("Alice (laptop)", "#112233", "", None, 50_000)
+        .unwrap();
+    let from_phone = phone
+        .engine
+        .set_profile("Alice (phone)", "#445566", "", None, 50_001)
+        .unwrap();
+    // Each device hears the other's edit; Bob hears the phone's first.
+    deliver(&from_phone, &mut laptop, &phone.id, 50_100);
+    deliver(&from_laptop, &mut phone, &laptop.id, 50_100);
+    deliver(&from_phone, &mut bob, &phone.id, 50_100);
+    deliver(&from_laptop, &mut bob, &laptop.id, 50_100);
+
+    let name = |dev: &Dev| {
+        dev.engine
+            .profile(&laptop.id)
+            .map(|p| p.display_name)
+            .unwrap_or_default()
+    };
+    let (l, p, b) = (name(&laptop), name(&phone), name(&bob));
+    assert_eq!(l, p, "the laptop and the phone show different profiles");
+    assert_eq!(l, b, "Bob shows a different profile than Alice's devices");
+    let _ = ch;
+}
