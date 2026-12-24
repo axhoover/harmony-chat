@@ -12,7 +12,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: run reconnected_peer_can_still_send with logs
         env:
-          RUST_LOG: harmony_runner=debug,harmony_transport=debug,iroh_gossip=debug,harmony_engine=trace,openmls=debug
+          RUST_LOG: harmony_runner=debug,harmony_transport=debug,iroh_gossip=debug,harmony_engine=trace
         run: |
           python3 - <<'PY'
           p='crates/runner/tests/runner.rs'
@@ -20,9 +20,14 @@ jobs:
           s=s.replace("Some(_) => continue,", "Some(ev) => { eprintln!(\"[{label}] skipped {ev:?}\"); continue }", 1)
           s=s.replace('    wait_for(&mut a_events, "A got b-after (reconnected send)"', '    tokio::spawn(async move { let mut be = b_events; while let Some(ev) = be.recv().await { eprintln!("[B-after] {ev:?}"); } });\n    wait_for(&mut a_events, "A got b-after (reconnected send)"', 1)
           open(p,'w').write(s)
+          p='crates/runner/src/loop_state/mod.rs'
+          s=open(p).read()
+          s=s.replace("        let hint = IdentityId(frame.sender);\n", "        let hint = IdentityId(frame.sender);\n        tracing::debug!(len = frame.bytes.len(), first = ?frame.bytes.first(), \"DBG inbound frame\");\n", 1)
+          s=s.replace("            Ok(step) => {\n                // An in-space profile", "            Ok(step) => {\n                tracing::debug!(events = ?step.events, \"DBG inbound step\");\n                // An in-space profile", 1)
+          open(p,'w').write(s)
           PY
           cargo test -p harmony-runner --test runner --locked --no-run
           for i in 1 2 3; do
             cargo test -p harmony-runner --test runner --locked reconnected_peer_can_still_send -- --nocapture > run$i.log 2>&1 && echo "run $i ok" || echo "run $i FAILED"
           done
-          for i in 1 2 3; do echo "=== run $i"; grep -E "skipped|B-after|WARN|ERROR|panicked|openmls" run$i.log | cut -c1-600; done
+          for i in 1; do echo "=== run $i"; grep -vE "iroh_gossip|duplicate symbol|rlib|ld:" run$i.log | cut -c1-400 | tail -120; done
