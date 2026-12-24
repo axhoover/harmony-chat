@@ -831,6 +831,8 @@ pub enum Signal {
     State(MemberState),
     /// The sender is typing (see [`TypingBeat`]).
     Typing(TypingBeat),
+    /// Whose screen shares the sender is watching (see [`WatchBeat`]).
+    Watching(WatchBeat),
 }
 
 /// One member's whole ephemeral state on a space, in ONE beat: whether it is
@@ -886,6 +888,28 @@ pub struct TypingBeat {
     /// The channel of the space the sender is typing in.
     pub channel: crate::ChannelId,
 }
+
+/// An ephemeral "I am watching these members' screen shares on this space" beat.
+///
+/// A sharer sends its screen frames ONLY to the devices whose newest beat names
+/// its account, so a member in the call who is not watching (or is in another
+/// voice room) costs the sharer no upload. The watcher sends it at once when the
+/// list changes (an empty list when it stops watching), and repeats it every few
+/// seconds while it watches; a sharer forgets a watcher whose beats stop. A
+/// [`Signal`]: authenticated to its sending DEVICE, never logged, never relayed for
+/// catch-up. `sent_ms` is a reorder tiebreak only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchBeat {
+    /// The accounts whose screen share the sender is watching (at most
+    /// [`MAX_WATCHED_SHARES`]; empty = watching nothing).
+    pub sharers: Vec<crate::IdentityId>,
+    /// The sender's wall-clock millis when it emitted the beat (reorder tiebreak only).
+    pub sent_ms: u64,
+}
+
+/// The most screen shares one [`WatchBeat`] may name. A voice room rarely has more
+/// than a few sharers at once; the cap bounds the beat's size.
+pub const MAX_WATCHED_SHARES: usize = 16;
 
 /// Upper bound on a custom presence status, in Unicode scalar values. Short by
 /// design — it renders as a compact line under a member's name, distinct from (and
@@ -991,6 +1015,20 @@ mod tests {
         match postcard::from_bytes::<Signal>(&bytes).expect("decode") {
             Signal::State(back) => assert_eq!(back, state),
             other => panic!("expected State, got {other:?}"),
+        }
+    }
+
+    /// A [`Signal::Watching`] round-trips through postcard intact.
+    #[test]
+    fn watch_beat_round_trips() {
+        let beat = WatchBeat {
+            sharers: vec![crate::IdentityId([3; 32]), crate::IdentityId([4; 32])],
+            sent_ms: 7,
+        };
+        let bytes = postcard::to_allocvec(&Signal::Watching(beat.clone())).expect("encode");
+        match postcard::from_bytes::<Signal>(&bytes).expect("decode") {
+            Signal::Watching(back) => assert_eq!(back, beat),
+            other => panic!("expected Watching, got {other:?}"),
         }
     }
 

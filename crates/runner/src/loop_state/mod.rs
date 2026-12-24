@@ -22,7 +22,7 @@
 //! `on_tick`) route each input to these services; small commands are handled inline.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -59,6 +59,7 @@ pub(crate) mod screen;
 pub(crate) mod signals;
 pub(crate) mod space_icons;
 pub(crate) mod sync;
+pub(crate) mod watch;
 pub(crate) use screen::*;
 pub(crate) use signals::*;
 
@@ -103,6 +104,8 @@ pub(crate) struct LoopState {
     pub(crate) call: call::CallState,
     /// Screen share: the capture backend, per-share workers and the next share's quality.
     pub(crate) screen: screen::ScreenState,
+    /// Who watches whose screen share, and each share's adaptive bitrate.
+    pub(crate) watch: watch::WatchState,
     /// Each space's relay (depot): outbox, read state, jobs (`docs/relay.md`).
     pub(crate) depot: depot::DepotState,
     /// Space icons: our fetch tries for the pictures we do not hold yet.
@@ -609,6 +612,13 @@ impl LoopState {
             Command::SetTtl { ttl_ms, reply } => {
                 engine.set_ttl_ms(ttl_ms);
                 let _ = reply.send(());
+            }
+            Command::SetWatching {
+                space,
+                sharers,
+                reply,
+            } => {
+                let _ = reply.send(self.set_watching(engine, space, sharers).await);
             }
             Command::SetScreenQuality { quality, reply } => {
                 // Applies to the NEXT share (the encoder/capture are built at start). A
@@ -1120,6 +1130,10 @@ impl LoopState {
         // surfaces as an event but carries no identity, so we diff the roster here).
         let follow_ups = self.sync_all_media_connections(engine);
         self.follow_up_calls(engine, follow_ups).await;
+        // Screen-share audiences: repeat our watching beats, forget silent watchers,
+        // and retune each share's bitrate to its watchers' links.
+        self.pump_watching(engine).await;
+        self.pump_share_audiences();
         // Periodically refresh the blob GC keep-set so an expired file (just swept
         // above) drops out and its bytes are reclaimed on the store's next GC.
         let now = now_ms();
@@ -1211,6 +1225,7 @@ impl LoopState {
                     self.space_icon_changed();
                 }
                 EngineEvent::SpaceLeft(space) => {
+                    self.forget_watch(space);
                     self.forget_depot(space);
                     self.forget_depot_joins(space);
                 }
@@ -1251,6 +1266,8 @@ impl LoopState {
         // Voice rooms: learn who is in which channel's call from the logged call ops,
         // then drop media from members of ANOTHER room before anything plays or shows.
         let mut step = step;
+        // Watching beats steer our screen share's audience; they never reach the app.
+        self.note_watch_beats(&mut step.events);
         self.note_call_ops(&step.events);
         self.drop_other_rooms(&mut step.events);
         self.play_media_events(&step.events);
@@ -1736,8 +1753,8 @@ mod tests {
         // A large buffer so the worker never blocks here; the worker `fps` arg is PACING only
         // (set high to run the test fast) — the IDR cadence comes from the encoder's config.
         let (tx, mut rx) = mpsc::channel::<ScreenSegmentMsg>(512);
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
+        let control = Arc::new(watch::ShareControl::new(cfg.bitrate_bps));
+        let worker_control = Arc::clone(&control);
         let worker_space = space.clone();
         let handle = std::thread::spawn(move || {
             run_screen_worker(
@@ -1747,7 +1764,7 @@ mod tests {
                 encoder,
                 1000,
                 tx,
-                worker_stop,
+                worker_control,
             )
         });
 
@@ -1771,7 +1788,7 @@ mod tests {
 
         // Stop + join: drain so a worker parked on a full send could proceed (not needed with
         // the large buffer here), then the stop flag makes it exit promptly.
-        stop.store(true, Ordering::Relaxed);
+        control.stop.store(true, Ordering::Relaxed);
         while rx.try_recv().is_ok() {}
         handle.join().expect("worker thread joined cleanly");
 
@@ -1796,6 +1813,59 @@ mod tests {
             (period - 2..=period + 2).contains(&kf_idx[1]),
             "IDR period ≈ 2*fps: {kf_idx:?}"
         );
+    }
+
+    /// The worker follows its controls: a keyframe request lands on the next frame even
+    /// mid-GOP, and a new target bitrate is applied without breaking the stream.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn screen_worker_forces_keyframes_and_follows_the_bitrate() {
+        let (w, h) = (64u32, 48u32);
+        let cfg = EncodeConfig {
+            fps: 12,
+            bitrate_bps: 500_000,
+        };
+        let capture: Box<dyn ScreenCapture + Send> =
+            Box::new(harmony_screen::SyntheticScreenCapture::new(w, h).expect("capture"));
+        let encoder = ScreenEncoder::new(w, h, cfg).expect("encoder");
+        let (tx, mut rx) = mpsc::channel::<ScreenSegmentMsg>(1);
+        let control = Arc::new(watch::ShareControl::new(cfg.bitrate_bps));
+        let worker_control = Arc::clone(&control);
+        let handle = std::thread::spawn(move || {
+            run_screen_worker(
+                SpaceId::from_label("screen-controls"),
+                1,
+                capture,
+                encoder,
+                1000,
+                tx,
+                worker_control,
+            )
+        });
+        let mut next = || {
+            rx.blocking_recv()
+                .and_then(|msg| msg.segment)
+                .expect("a segment")
+                .keyframe
+        };
+        assert!(next(), "opens on a keyframe");
+        for _ in 0..3 {
+            next();
+        }
+        // The channel holds one segment, so at most two frames are already encoded.
+        control.keyframe.store(true, Ordering::Relaxed);
+        let forced = (0..4).any(|_| next());
+        assert!(
+            forced,
+            "a requested keyframe comes long before the 24-frame GOP ends"
+        );
+        control.bitrate_bps.store(200_000, Ordering::Relaxed);
+        for _ in 0..4 {
+            next();
+        }
+        control.stop.store(true, Ordering::Relaxed);
+        drop(rx);
+        handle.join().expect("worker exits");
     }
 
     /// A capture that yields `frames` synthetic frames and then reports it ENDED (the shared
@@ -1834,11 +1904,11 @@ mod tests {
         });
         let encoder = ScreenEncoder::new(w, h, cfg).expect("encoder");
         let (tx, mut rx) = mpsc::channel::<ScreenSegmentMsg>(16);
-        let stop = Arc::new(AtomicBool::new(false));
+        let control = Arc::new(watch::ShareControl::new(cfg.bitrate_bps));
         let space = SpaceId::from_label("screen-ends");
         let worker_space = space.clone();
         let handle = std::thread::spawn(move || {
-            run_screen_worker(worker_space, 9, capture, encoder, 1000, tx, stop)
+            run_screen_worker(worker_space, 9, capture, encoder, 1000, tx, control)
         });
         handle
             .join()

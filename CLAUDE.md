@@ -334,6 +334,13 @@ P-frames, so a human MUST run this):**
    explicit stop signal, #85a; it falls back to the ~2 s idle-timeout only if that signal is lost).
    A's own self-preview tile also clears at once.
 9. End-call / leave / A going offline also drops A's video tile.
+9b. **Watching (protocol v27):** with auto-watch OFF on B (Settings → Voice & video), B's tile for A
+    shows a Watch button and call stats show no screen bytes reaching B; Watch → video within ~1 s
+    (a forced keyframe), and A's own tile reads "1 watching"; hover → Stop watching → the tile goes
+    back to the Watch button and A reads no watchers. **Adaptive bitrate:** throttle A's upload
+    (e.g. macOS Network Link Conditioner at ~2 Mbps) while sharing a busy screen: within a few
+    seconds A's log shows "screen share bitrate retuned" downward and B's picture stays live
+    (softer, not frozen); lift the limit and it climbs back over the next ~10-60 s.
 10. **Cross-OS view:** a LINUX peer (no capture support) still SEES a macOS/Windows peer's share
     (render is the cross-platform `<video>`/MSE path); it just cannot originate one (the Share
     control is hidden where capture is unsupported).
@@ -438,9 +445,10 @@ that still binds new work:
 - **Ephemeral member state rides the SIGNAL LANE, not the MLS application ratchet (since protocol v11).**
   Since protocol v13 there are TWO signals: `Signal::State(MemberState { online, availability,
   custom, sharing_screen, protocol, sent_ms })`, a member's WHOLE ephemeral state in one beat
-  (presence, manual status, screen share and protocol version), and `Signal::Typing(TypingBeat)`.
+  (presence, manual status, screen share and protocol version), and `Signal::Typing(TypingBeat)`;
+  protocol v27 added `Signal::Watching(WatchBeat)` (see the watchers rule below).
   They are encoded as `[SIGNAL_VERSION=1] ‖ postcard(AppEnvelope { kind, body })` with their own
-  append-only registry (`codec::signal_kinds`: `TYPING`=4 / `STATE`=5; 0 to 3 were the separate
+  append-only registry (`codec::signal_kinds`: `TYPING`=4 / `STATE`=5 / `WATCHING`=6; 0 to 3 were the separate
   presence/version/status/screen-share beats, RETIRED, never reused; an unknown kind is skipped
   quietly). `MemberState` is FROZEN so every later build can still read `protocol`: new member-state
   information rides a NEW signal kind, never a new field. The beat is sent on every heartbeat
@@ -464,7 +472,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 26) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 27) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -761,8 +769,34 @@ that still binds new work:
   a CHANGE (a member never seen counts as not sharing), so a lost transition is corrected by the next
   heartbeat; our own send also carries our own event. The app drops the sender's `<video>` tile at
   once on `false` and ignores that sender's frames for `SCREEN_STOP_GRACE_MS` (a straggler frame can land
-  after the stop, since the video rides the media plane); a `true` lifts the grace. The tile still APPEARS
-  on the first frame, and the idle-timeout stays as the fallback.
+  after the stop, since the video rides the media plane); a `true` lifts the grace. The idle-timeout
+  stays as the fallback.
+- **A screen share goes ONLY to its WATCHERS, and its bitrate adapts (protocol v27, DEFERRED.md #84).**
+  A viewer says whose shares it watches with `Signal::Watching(WatchBeat { sharers, sent_ms })`
+  (`signal_kinds::WATCHING`=6, ≤ `MAX_WATCHED_SHARES`; `Engine::send_watching`,
+  `RunnerHandle::set_watching`): at once on a change (empty = stopped) and every
+  `WATCH_BEAT_INTERVAL_MS` while non-empty; ending the call or leaving sends the empty beat. The
+  engine surfaces each beat as `EngineEvent::WatchBeat { device, watching_us, sent_ms, .. }`, which
+  the runner consumes (`loop_state/watch.rs`, never forwarded): `ShareAudience` holds the watching
+  DEVICES (reorder-guarded by `sent_ms`, forgotten after `WATCHER_TIMEOUT_MS` or when no longer a
+  media peer), and `on_screen_segment` sends each frame with `Engine::send_media_to(.., Some(audience))`
+  (`media-core`'s `send_frame_to`; the frame still takes its `frame_seq`, so a left-out device sees a
+  gap and waits for a keyframe). Nobody watching: no frame leaves the device (only the self-preview).
+  A new watcher sets `ShareControl::keyframe`, and the worker forces an IDR (at most one per
+  `FORCED_KEYFRAME_MIN_GAP`). Voice likewise goes only to media peers NOT known to be in another room
+  (`voice_recipients`). Watching is a courtesy, not access control: every call member still holds
+  the keys. ADAPTIVE BITRATE: once a second `LinkMonitor` judges each watcher's link from the QUIC
+  connection's own counters (`IrohTransport::media_link_stats`: loss, round trip above its best) and
+  our queued sends to it (`CallState::send_backlog`); `RateController` steps the encoder down a
+  fixed ladder (`RATE_LADDER_PERMILLE`, floor `MIN_SHARE_BITRATE_BPS`; resolution and fps stay fixed
+  because the viewer's MSE player keeps ONE init segment) when at least half the watchers are
+  congested, and back up after a clear spell, doubling its wait after a step-up that failed. A
+  single watcher whose queue backs up past `PAUSE_BACKLOG` is PAUSED until it drains and a keyframe
+  comes round. The worker applies `ShareControl::bitrate_bps` through `H264Encode::set_bitrate`
+  (VideoToolbox retunes live; openh264 rebuilds with the same SPS/PPS and opens on an IDR). The app
+  derives what it watches (`app/src/watching.rs`: auto-watch setting `Settings.auto_watch_shares`,
+  default on, plus a per-share Watch / Stop watching pick), ignores frames from shares it does not
+  watch, and shows the sharer how many watch (`EngineEvent::ShareWatchers`, runner-emitted).
 - **A space holds CHANNELS, folded from `Content::Channel` ops (protocol v14).** A space is one
   MLS group (one topic, one catch-up stream, one key schedule); a channel inside it costs NO
   commit. `ChannelId([u8; 32])`: `ChannelId::GENERAL` (all zeros) is built in, listed first, and

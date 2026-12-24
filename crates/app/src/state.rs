@@ -488,6 +488,18 @@ pub(crate) struct Ui {
     /// and read only by the idle-prune task (via `peek`). NOTHING renders from this, so the
     /// per-frame write triggers no re-render (which would otherwise churn the `<video>`).
     pub(crate) screen_last_seen: Signal<HashMap<SpaceId, HashMap<IdentityId, u64>>>,
+    /// Per space, the members whose member-state beat says they share their screen
+    /// (from `EngineEvent::ScreenShareChanged`), whether or not we watch: a share we do
+    /// not watch shows a Watch button instead of video.
+    pub(crate) announced_sharers: Signal<HashMap<SpaceId, HashSet<IdentityId>>>,
+    /// Per space, whose shares we WATCH (derived by [`crate::watching::refresh`] and told
+    /// to the runner; a sharer sends its screen only to its watchers).
+    pub(crate) watching: Signal<HashMap<SpaceId, HashSet<IdentityId>>>,
+    /// The person's Watch (`true`) / Stop watching (`false`) pick per (space, sharer),
+    /// overriding `Settings::auto_watch_shares` for that share; forgotten when it ends.
+    pub(crate) watch_choice: Signal<HashMap<(SpaceId, IdentityId), bool>>,
+    /// Per space, who watches OUR share (from `EngineEvent::ShareWatchers`).
+    pub(crate) share_watchers: Signal<HashMap<SpaceId, Vec<IdentityId>>>,
     /// The (space, sharer) currently EXPANDED into the theater view (milestone
     /// screen-share): one share blown up large with the other participant tiles hidden
     /// (Discord-style — when watching a screen you don't need the other faces). `None` =

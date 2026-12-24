@@ -531,9 +531,13 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
 64. **Collapse to ONE bidirectional connection per pair.** Today A↔B media uses two connections (one per
     direction). Collapsing needs simultaneous-dial dedup (pick one deterministically) + re-attestation
     only once.
-65. **Congestion control beyond crude in-flight bounding.** The only backpressure is the per-peer
-    in-flight stream cap (reset oldest). A real call wants bandwidth estimation, adaptive bitrate, and
-    pacing (ties into items 44/69).
+65. **Congestion control beyond crude in-flight bounding. PARTLY DONE (protocol v27).** The screen
+    share now adapts its bitrate to its watchers' links (loss and queueing delay from the QUIC
+    connection's counters plus our queued sends; see #84) and pauses a backed-up watcher until a
+    keyframe. Still open: a real bandwidth ESTIMATE (the controller steps a fixed ladder on
+    congested/clear rather than tracking a rate), pacing, stream PRIORITY so voice is never queued
+    behind a screen frame on a busy link (quinn supports `SendStream::set_priority`), and adapting
+    voice (Opus bitrate/FEC).
 66. **Re-attestation on reconnect (the runner's job, pairs with item 60).** An `internet`-mode
     endpoint-key rotation needs `connect_media` re-run + `disconnect_media` of the dead one. The carrier
     supports it; the runner must drive it on reconnect.
@@ -713,7 +717,16 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
     tile (the grid already supports N tiles). A "focus the active share" / picture-in-picture / spotlight
     layout, and any compositing of multiple simultaneous shares, is deferred — as is a polished
     full-screen / pop-out viewer.
-84. **Adaptive bitrate + congestion control for video (ties into items 44/65).** The screen encoder is a
+84. **PARTLY DONE (protocol v27): watcher-only sending + adaptive bitrate.** A share is sent only to
+    the members who watch it (`Signal::Watching`, auto-watch by default, Watch / Stop watching per
+    share), voice only to members of our voice room, and the encoder's bitrate follows a 5-step
+    ladder (100/70/50/35/25 % of full, floor 400 kbps) driven by per-watcher congestion, with a
+    keyframe forced for each new watcher (CLAUDE.md "A screen share goes ONLY to its WATCHERS").
+    STILL OPEN: changing RESOLUTION or FPS with the rate (the viewer's MSE player appends one init
+    segment, so a size change needs the JS to re-init the SourceBuffer), SIMULCAST (one encode at a
+    time means the slowest majority sets everyone's quality), and relaying a share through other
+    viewers for large audiences (streamer-assigned tree, two hops at most; needs a per-stream
+    signature since SFrame keys are shared by the whole call, RFC 9605 §9.4). Original note: the screen encoder is a
     FIXED bitrate/fps/resolution cap (`EncodeConfig`, now 1080p @ 30 fps @ ~4.5 Mbps after milestone
     `screen-hwencode`) chosen to keep an inter-frame fragment under the ~1 MB/frame carrier cap; there is
     no bandwidth estimation, no adaptive bitrate, no pacing, and no backpressure beyond the carrier's

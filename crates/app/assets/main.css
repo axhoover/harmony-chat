@@ -1082,9 +1082,49 @@ select:focus {
   transition: opacity 120ms ease-in-out;
 }
 
-/* The fullscreen button sits left of expand. */
+/* The fullscreen button sits left of expand; stop watching left of that. */
 .screen-fullscreen-btn {
   right: 40px;
+}
+
+.screen-stop-watch-btn {
+  right: 76px;
+}
+
+/* A share we do not watch: an always-visible Watch button on the avatar's lower
+   edge (nothing of the share is sent to us until it is pressed). */
+.screen-watch-btn {
+  position: absolute;
+  bottom: -10px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font: inherit;
+  font-size: 0.8571rem;
+  line-height: 1;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--accent-text);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.screen-watch-btn:hover {
+  background: var(--surface-2);
+}
+
+.screen-watch-pending {
+  position: absolute;
+  bottom: -10px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-size: 0.7857rem;
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 /* A remote tile's options button (volume + mute): the keyboard path to the menu

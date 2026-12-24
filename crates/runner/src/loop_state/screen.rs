@@ -38,20 +38,22 @@ pub(crate) struct ScreenState {
 /// capture + [`ScreenEncoder`], paces itself at [`SCREEN_SHARE_FPS`], and sends each finished
 /// [`EncodedSegment`] back over a space; the loop's only screen work is the engine-touching
 /// gate+send ([`Self::on_screen_segment`]). Dropping this struct signals the worker to stop
-/// (its [`Drop`] sets `stop`); the worker then drops its capture (stopping the macOS
+/// (its [`Drop`] sets `control.stop`); the worker then drops its capture (stopping the macOS
 /// `SCStream`). Independent of [`MediaCallIo`] — screen share has no audio/decoders/mixer.
 pub(crate) struct ScreenShareIo {
-    /// Set to signal the worker thread to exit (on stop / end-call / leave / replace). The
-    /// worker checks it each pacing iteration and on a send.
-    pub(crate) stop: Arc<AtomicBool>,
     /// Monotonic per-share id. Stamped on every segment the worker emits and checked in
     /// [`Self::on_screen_segment`], so a few late segments from a DETACHED prior worker (after
     /// a stop, or a restart on the same space) are dropped instead of mixed into the new
     /// share's stream.
     pub(crate) generation: u64,
+    /// The worker's controls: its stop flag (set on stop / end-call / leave / replace,
+    /// checked each pacing iteration), keyframe requests and the target bitrate.
+    pub(crate) control: Arc<super::watch::ShareControl>,
+    /// The share's full bitrate (bits/s), the top of the adaptive ladder.
+    pub(crate) full_bitrate_bps: u32,
     /// The worker join handle. Held only so it is dropped (DETACHED) on stop — we never join
     /// on the async loop (the worker may be parked in a bounded-channel send, which would
-    /// deadlock a join). The `stop` flag + the receiver draining let it exit promptly.
+    /// deadlock a join). The stop flag + the receiver draining let it exit promptly.
     pub(crate) _handle: std::thread::JoinHandle<()>,
 }
 
@@ -59,7 +61,7 @@ impl Drop for ScreenShareIo {
     fn drop(&mut self) {
         // Signal the worker to stop; it exits on its next pacing check / send and drops its
         // capture. We detach (do not join) — see the field doc.
-        self.stop.store(true, Ordering::Relaxed);
+        self.control.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -84,7 +86,7 @@ pub(crate) const SCREEN_SEGMENT_BUFFER: usize = 4;
 /// LATEST captured frame each tick (backpressure is at the INPUT — a slow encode just skips
 /// stale raw frames, it never drops an ENCODED frame, which would break the GOP reference
 /// chain); and sends each finished segment over `tx` stamped with `generation`. Exits when
-/// `stop` is set or the receiver is gone, dropping the capture (stopping the stream).
+/// `control.stop` is set or the receiver is gone, dropping the capture (stopping the stream).
 pub(crate) fn run_screen_worker(
     space: SpaceId,
     generation: u64,
@@ -92,10 +94,11 @@ pub(crate) fn run_screen_worker(
     mut encoder: ScreenEncoder,
     fps: u32,
     tx: mpsc::Sender<ScreenSegmentMsg>,
-    stop: Arc<AtomicBool>,
+    control: Arc<super::watch::ShareControl>,
 ) {
     let frame_dur = Duration::from_millis(1000 / fps.max(1) as u64);
-    while !stop.load(Ordering::Relaxed) {
+    let mut last_forced: Option<Instant> = None;
+    while !control.stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         if capture.ended() {
             // The shared window closed (or its display went away): no frame will come again.
@@ -111,6 +114,23 @@ pub(crate) fn run_screen_worker(
         // Latest-or-None: the capture is latest-wins, so we always encode the freshest frame
         // and simply skip a tick when nothing new arrived (screen unchanged / not ready).
         if let Some(frame) = capture.next_frame() {
+            // Adaptive quality: follow the loop's target bitrate.
+            let want = control.bitrate_bps.load(Ordering::Relaxed);
+            if want != encoder.bitrate() {
+                if let Err(e) = encoder.set_bitrate(want) {
+                    tracing::warn!(error = %e, ?space, want, "screen bitrate change failed");
+                }
+            }
+            // A new watcher asked for a keyframe; several at once share one (at most
+            // one forced keyframe per `FORCED_KEYFRAME_MIN_GAP`, the request waits).
+            let gap_ok =
+                last_forced.is_none_or(|at| at.elapsed() >= super::watch::FORCED_KEYFRAME_MIN_GAP);
+            if gap_ok && control.keyframe.swap(false, Ordering::Relaxed) {
+                last_forced = Some(Instant::now());
+                if let Err(e) = encoder.force_keyframe() {
+                    tracing::warn!(error = %e, ?space, "forcing a screen keyframe failed");
+                }
+            }
             match encoder.encode_frame(&frame) {
                 Ok(Some(segment)) => {
                     let msg = ScreenSegmentMsg {
@@ -243,8 +263,10 @@ impl LoopState {
 
         let generation = self.screen.screen_generation.wrapping_add(1);
         self.screen.screen_generation = generation;
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = Arc::clone(&stop);
+        let control = Arc::new(super::watch::ShareControl::new(cfg.bitrate_bps));
+        let worker_control = Arc::clone(&control);
+        // A fresh share starts at full quality.
+        self.watch.rates.remove(&space);
         let tx = self.screen.screen_tx.clone();
         let worker_space = space.clone();
         let handle = std::thread::Builder::new()
@@ -257,7 +279,7 @@ impl LoopState {
                     encoder,
                     quality.fps,
                     tx,
-                    worker_stop,
+                    worker_control,
                 )
             })
             .map_err(|e| RunnerError::Screen(format!("could not spawn encode worker: {e}")))?;
@@ -267,8 +289,9 @@ impl LoopState {
         self.screen.screen_io.insert(
             space.clone(),
             ScreenShareIo {
-                stop,
                 generation,
+                control,
+                full_bitrate_bps: cfg.bitrate_bps,
                 _handle: handle,
             },
         );
@@ -343,6 +366,24 @@ impl LoopState {
             return;
         };
         let me = engine.identity().clone();
+        // Inter-frame coding: the wire keyframe bit VARIES — true on the periodic IDR (a
+        // self-contained init+media segment), false on a P-frame fragment. Receivers use it
+        // for in-order, drop-to-keyframe delivery + MSE init.
+        let EncodedSegment { keyframe, bytes } = segment;
+        // Only the members WATCHING this share get it (and not one whose link has backed
+        // up, until a keyframe comes round). Nobody watching: nothing leaves this device,
+        // and only our own preview shows the frame.
+        let audience = self.screen_recipients(&space, keyframe);
+        if audience.is_empty() {
+            self.drain_events(vec![EngineEvent::ScreenFrame {
+                space,
+                sender: me,
+                frame_seq: 0,
+                keyframe,
+                data: bytes,
+            }]);
+            return;
+        }
         // Same post-restart nonce-safety gate as voice: a closed gate drops this frame.
         if !self.ensure_media_ready(engine, &space).await {
             return;
@@ -352,10 +393,6 @@ impl LoopState {
         if !self.reserve_media_ahead(engine, &space) {
             return;
         }
-        // Inter-frame coding: the wire keyframe bit VARIES — true on the periodic IDR (a
-        // self-contained init+media segment), false on a P-frame fragment. Receivers use it
-        // for in-order, drop-to-keyframe delivery + MSE init.
-        let EncodedSegment { keyframe, bytes } = segment;
         // SCREEN-DIAG (temporary): per-frame size + keyframe, to see motion spikes vs the
         // ~1 MB carrier cap and the IDR cadence. Remove once the inter-frame reliability
         // is dialed in (DEFERRED.md #80).
@@ -364,7 +401,14 @@ impl LoopState {
             ?space, keyframe, bytes = bytes.len(),
             "screen frame -> send_media"
         );
-        match engine.send_media(&space, CALL_SCREEN_TRACK, &bytes, keyframe, now_ms()) {
+        match engine.send_media_to(
+            &space,
+            CALL_SCREEN_TRACK,
+            &bytes,
+            keyframe,
+            now_ms(),
+            Some(&audience),
+        ) {
             Ok(step) => {
                 self.drain(step).await;
                 // Local SELF-PREVIEW: render our own screen in our own tile so the sharer can

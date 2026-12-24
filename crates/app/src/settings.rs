@@ -513,6 +513,10 @@ pub struct Settings {
     /// Screen-share capture/encode frame rate (`30` or `60`). Pairs with
     /// [`Self::screen_max_height`] in the runner's [`harmony_runner::ScreenQuality`].
     pub screen_fps: u32,
+    /// Start watching a call member's screen share as soon as it begins. Off: a share
+    /// shows a Watch button, and nothing of it is sent to us until we press it (a
+    /// sharer uploads only to members who watch). A LOCAL preference.
+    pub auto_watch_shares: bool,
     /// Let space members see when we are typing (sends the ephemeral typing beat).
     /// A LOCAL preference; when off we send no beats but still see others typing.
     pub show_typing: bool,
@@ -695,6 +699,7 @@ impl Default for Settings {
             private_left: std::collections::BTreeSet::new(),
             screen_max_height: DEFAULT_SCREEN_HEIGHT,
             screen_fps: DEFAULT_SCREEN_FPS,
+            auto_watch_shares: true,
             show_typing: true,
             auto_update: true,
             echo_cancellation: true,
@@ -885,6 +890,7 @@ mod tests {
             last_read: BTreeMap::from([("general".to_string(), 42), ("random".to_string(), 7)]),
             screen_max_height: 720,
             screen_fps: 60,
+            auto_watch_shares: false,
             show_typing: false,
             auto_update: false,
             echo_cancellation: false,

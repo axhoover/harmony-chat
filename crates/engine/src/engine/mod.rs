@@ -8,7 +8,8 @@ use harmony_core_types::{
     validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, ChannelChange,
     ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId, MemberState, Message,
     MessageId, PinChange, PolicyChange, Post, PresenceState, ProfileRecord, Reaction, SendTime,
-    Signal, SignatureKey, SpaceId, TypingBeat, Vote, MAX_MESSAGE_CONTENT_BYTES,
+    Signal, SignatureKey, SpaceId, TypingBeat, Vote, WatchBeat, MAX_MESSAGE_CONTENT_BYTES,
+    MAX_WATCHED_SHARES,
 };
 use harmony_crypto::{
     device_in_key_package, frame_meta, signer_from_device, CryptoError, DeviceCredential,
@@ -178,7 +179,10 @@ pub const MAX_LOGICAL: u64 = 1 << 48;
 /// 26: direct messages (`docs/direct-messages.md`): `TAG_DIRECT` envelopes carried
 /// through shared spaces, the `direct` flag on a buffered catch-up frame,
 /// `SpaceContext::direct` and the `SEND_DIRECT_MESSAGES` permission.
-pub const PROTOCOL_VERSION: u32 = 26;
+/// 27: the watching signal (`signal_kinds::WATCHING`, [`WatchBeat`]): a sharer sends
+/// its screen frames only to the devices that say they watch it, so a peer that
+/// never sends the beat sees no share.
+pub const PROTOCOL_VERSION: u32 = 27;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)

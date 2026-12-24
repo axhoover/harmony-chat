@@ -175,6 +175,19 @@ pub(crate) const MAX_MEDIA_FRAME_BYTES: usize = 1024 * 1024;
 /// what bounds memory when frames are produced faster than the link drains).
 pub(crate) const MEDIA_MAX_INFLIGHT_STREAMS: usize = 64;
 
+/// A snapshot of one attested media connection's health, read for the sender's
+/// adaptive screen-share quality ([`IrohTransport::media_link_stats`]). Counters are
+/// cumulative for the connection's life; the caller diffs two snapshots.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaLinkStats {
+    /// The selected path's current round-trip estimate.
+    pub rtt: std::time::Duration,
+    /// QUIC packets sent on the connection so far.
+    pub sent_packets: u64,
+    /// QUIC packets declared lost on the connection so far.
+    pub lost_packets: u64,
+}
+
 /// Upper bound on one attestation-handshake control message (a 32-byte challenge
 /// or a postcard [`Attestation`], which carries the sender's whole device
 /// credential, so up to `harmony_attestation::MAX_ARTIFACT_BYTES`). Bounds the framed control-stream reads

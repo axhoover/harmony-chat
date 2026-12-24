@@ -454,6 +454,17 @@ pub(crate) fn VoiceSection() -> Element {
                     }
                 }
             }
+            Row { id: "video-auto-watch",
+                input {
+                    id: ctl("video-auto-watch"),
+                    r#type: "checkbox",
+                    checked: s.auto_watch_shares,
+                    onchange: move |e| {
+                        update_settings(ui, |s| s.auto_watch_shares = e.checked());
+                        crate::watching::refresh_all(ui);
+                    },
+                }
+            }
         }
     }
 }
