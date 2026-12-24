@@ -897,6 +897,13 @@ pub(crate) enum Command {
         edit: harmony_core_types::ContextEdit,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
+    /// Set (`Some` image bytes) or clear (`None`) `space`'s icon: normalize the
+    /// image, serve it, then queue the context edit (needs Manage space).
+    SetSpaceIcon {
+        space: SpaceId,
+        image: Option<Vec<u8>>,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
     /// Delete `space` for everyone (owner only, DEFERRED.md #119): a queued
     /// context edit naming us and now.
     DeleteSpace {
@@ -1454,6 +1461,29 @@ impl RunnerHandle {
     ) -> Result<(), RunnerError> {
         self.request(|reply| Command::EditSpaceContext { space, edit, reply })
             .await?
+    }
+
+    /// Set `space`'s icon (its picture in the space list) from `image` (PNG, JPEG,
+    /// WebP or GIF bytes, at most 8 MiB), or clear it with `None`. Needs Manage
+    /// space. The image is decoded, cropped to a centred square, scaled to
+    /// 256 px and re-encoded as PNG (so no metadata of the original travels),
+    /// then served from our blob store; only its
+    /// [`FileRef`](harmony_core_types::FileRef) goes into the space's context, by
+    /// a commit queued like [`Self::edit_space_context`]. Members fetch the bytes
+    /// from whoever holds them (and from the space's relay, if it has one), and
+    /// see [`EngineEvent::SpaceContextChanged`] then
+    /// [`EngineEvent::FileAvailable`].
+    pub async fn set_space_icon(
+        &self,
+        space: SpaceId,
+        image: Option<Vec<u8>>,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetSpaceIcon {
+            space,
+            image,
+            reply,
+        })
+        .await?
     }
 
     /// DELETE `space` for every member (owner only; final; DEFERRED.md #119). A
@@ -2334,6 +2364,7 @@ impl Runner {
                 backends: config.depot_backends,
                 ..Default::default()
             },
+            space_icons: crate::loop_state::space_icons::SpaceIconState::default(),
         };
 
         let peer: String = local_addr

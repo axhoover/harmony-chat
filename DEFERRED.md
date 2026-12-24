@@ -1165,7 +1165,17 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
        if it changes: the lookup then shows no mark). Not tested against live DNS (the build
        sandbox has none). Space names refuse check-mark glyphs so a name cannot imitate the
        badge.
-     - **Space icon.** `SpaceMeta.icon` exists but has no picker; the rail shows the name.
+     - **Space icon.** Built: Space settings → Overview → Picture (needs Manage space;
+       `RunnerHandle::set_space_icon`, runner `loop_state/space_icons.rs`). The runner crops,
+       scales to 256 px and re-encodes as PNG, so no metadata of the original travels; every
+       member refuses a context whose icon is not a PNG/WebP/JPEG of at most 256 KiB
+       (`validate_space_icon`). Members fetch it from learned peers of the space (one at a time,
+       backing off from 20 s to 10 min) or from the relay's file buffer, and keep it out of the
+       blob GC while the context names it. Not built: the icon in an invite PREVIEW (the
+       `SpaceCard` carries the reference, but a non-member has no provider to fetch it from),
+       animated icons, and a crop/zoom step before upload (it is a centre crop). Saving the icon
+       is a whole-`SetMeta` edit like the Overview form, so an icon change re-originated after
+       losing its epoch to a concurrent rename puts the old name back.
      - **Declines do not refuse.** A logged `Decline` hides the request; the joiner keeps
        asking (and a later ask logs a fresh request) until its invite expires or is revoked.
      - **A join waits for a retry after approval** (`JOIN_WELCOME_WAIT`, 90 s) unless the joiner
