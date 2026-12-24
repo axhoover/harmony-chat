@@ -808,6 +808,19 @@ pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId, channel: ChannelId) 
         Some(_) => end_call(ui, space).await,
         None => {}
     }
+    // One call at a time, as on Discord: joining here leaves a call in another space
+    // (both would want the one microphone and speaker).
+    let elsewhere: Vec<SpaceId> = ui
+        .calls
+        .peek()
+        .iter()
+        .filter(|other| *other != space)
+        .cloned()
+        .collect();
+    for other in elsewhere {
+        end_call(ui, &other).await;
+    }
+    ask_for_microphone(ui).await;
     // A call shares the one audio device with the self-test monitor; stop it first so it
     // cannot echo into the call (defends the case of starting a call without first closing
     // Settings — the normal close path is already covered by Shell's auto-stop effect).
@@ -843,6 +856,28 @@ pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId, channel: ChannelId) 
             }
         }
         Err(e) => show_notice(ui, format!("Couldn't start the call: {e}")),
+    }
+}
+
+/// iPhone: show the system's microphone prompt the first time someone joins a call,
+/// and wait for the answer, so the call opens a microphone it may use. If the person
+/// said no, join anyway (they can listen) and say how to allow it. Off iOS the
+/// microphone needs no permission here and this returns at once.
+async fn ask_for_microphone(ui: Ui) {
+    use harmony_media_cpal::{microphone_access, request_microphone_access, MicrophoneAccess};
+    if microphone_access() == MicrophoneAccess::Undetermined {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        request_microphone_access(move |granted| {
+            let _ = tx.send(granted);
+        });
+        let _ = rx.await;
+    }
+    if microphone_access() == MicrophoneAccess::Denied {
+        show_notice(
+            ui,
+            "Harmony may not use the microphone, so nobody will hear you. You can allow it in the iPhone's Settings, under Apps, Harmony."
+                .to_string(),
+        );
     }
 }
 

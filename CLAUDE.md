@@ -201,8 +201,13 @@ All wire protocol and cores are OS-agnostic; only the impure shell (`app`, `runn
   --platform ios --device` from a Mac with a free Apple account; no wire, engine or store
   difference. Off on iOS: `rfd` (a `file_dialog` stand-in picks nothing), `arboard` (webview
   clipboard), `keyring` ("stay signed in" is a file, as on macOS), `notify-rust`, the update
-  check, mDNS (raw multicast needs Apple's entitlement), calls and screen capture. The app
-  says goodbye when it leaves the screen (`RunnerHandle::set_foreground`). Swipes (left on a
+  check, mDNS (raw multicast needs Apple's entitlement) and screen capture/watching. Voice
+  calls work: `media-cpal`'s `ios_session.rs` (its one `unsafe` island, scoped
+  `#[allow(unsafe_code)]`) sets the `AVAudioSession` to PlayAndRecord/VoiceChat with
+  DefaultToSpeaker + AllowBluetoothHFP while a call's source/sink is open (the default
+  category has NO microphone), and the app asks for the microphone before joining. The app
+  says goodbye when it leaves the screen (`RunnerHandle::set_foreground`), except during a
+  call (`background_modes = ["audio"]` keeps it running; goodbye when the call ends). Swipes (left on a
   message = reply, right = back to the drawer) are `crates/app/src/touch.rs`, injected on iOS
   only; they only press existing buttons, and a test checks the classes they press still exist. CI's `ios` job runs
   clippy for `aarch64-apple-ios`; keep new OS-specific code compiling there. iroh must stay
@@ -646,7 +651,10 @@ that still binds new work:
   (that would depend on arrival order). `RunnerHandle::start_call(space, channel)` checks the kind
   first and joins a room (ending a call in another channel of that space first); there is no
   `#general` room. The app shows calls only in voice channels and gives every space it founds a
-  "General" voice channel (`helpers::add_default_voice_channel`). `harmony_model::fold_calls`
+  "General" voice channel (`helpers::add_default_voice_channel`). CLICKING a voice
+  channel's row joins its call (Discord-style; never on launch or keyboard navigation),
+  and the app is in ONE call at a time (joining leaves a call in another space); on a
+  phone or narrow window `nav::CallStrip` under the top bar carries Mute and Leave. `harmony_model::fold_calls`
   keeps `rooms` (who is in which channel's call) and opens/closes call lines PER ROOM; a line
   shows in the feed of the channel its event names (`store::feed_channel`). The MEDIA
   plane is unchanged and still per SPACE (one key schedule, one set of media connections): the

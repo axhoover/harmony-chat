@@ -16,12 +16,17 @@ Program.
   count on the ☰ button and on the Inbox says when a direct message or a request is
   waiting; the Inbox lists requests first. Tap a conversation's name for the person
   (spaces you share, Block, Delete).
+- Voice calls: tap a voice channel to join its call (the first time, iOS asks for the
+  microphone). The call plays on the loudspeaker, or on headphones or AirPods when they
+  are connected, never on the earpiece. A green strip under the top bar shows the call
+  with Mute and Leave, wherever you are in the app. The call keeps going when the screen
+  locks or you switch apps (the app stays online until you leave the call).
 - Swipes: swipe LEFT on a message to reply to it; swipe RIGHT to go back to the drawer
   (or to close the person panel); swipe left on the open drawer to close it.
 - Does not, yet:
   - attach or save files (the buttons do nothing: `rfd` has no iOS backend);
   - show alerts while the app is closed, or OS notifications at all;
-  - voice calls, watching or sharing a screen (planned, see the iPhone calls study);
+  - watch or share a screen (planned, see the iPhone calls study);
   - find peers on the local network by mDNS (raw multicast needs an entitlement Apple
     must grant); internet discovery and the relays still connect you;
   - update itself: rebuild from the Mac instead.
@@ -99,7 +104,16 @@ Run it with the Mac app open and signed in to the same account.
 10. **Swipes:** in a conversation, swipe a message to the left: "Replying to …" shows
     above the keyboard. Swipe right anywhere in the feed: the drawer opens; swipe left on
     it: it closes. Scrolling up and down must never open the drawer or start a reply.
-11. **After a day closed:** leave the phone app closed for a day while the space is used,
+11. **Voice call:** with the Mac in a space's voice channel ("General" under the
+    channels), tap that channel on the phone. iOS asks for the microphone the first time:
+    Allow. The phone joins at once; both sides hear each other, the phone on its
+    loudspeaker. The green strip shows the channel and "2 here"; Mute on the strip mutes
+    (the Mac stops hearing you), Leave ends the call. Plug in headphones or connect
+    AirPods: the call moves to them, with their microphone. Lock the phone mid-call: the
+    call keeps going and the Mac still shows you online. Unlock, tap Leave, go to the
+    Home Screen: the Mac shows you offline. If you said no to the microphone: the call still joins (you can listen) and a
+    notice says where to allow it.
+12. **After a day closed:** leave the phone app closed for a day while the space is used,
    then open it. Everything arrives and you can send.
 
 Please note anything that looks wrong (a screenshot helps) and any `ERROR` or `WARN`
@@ -115,7 +129,8 @@ lines from the terminal.
 | `notify-rust` notifications | None (phase 2 and the alerts design) |
 | In-app updates | Off: the update check returns at once |
 | mDNS local discovery | Off |
-| Online while the app runs | Offline as soon as the app leaves the screen: the page's `visibilitychange` calls `RunnerHandle::set_foreground(false)`, which says goodbye on every space and holds the heartbeats until the app is back |
+| Online while the app runs | Offline as soon as the app leaves the screen: the page's `visibilitychange` calls `RunnerHandle::set_foreground(false)`, which says goodbye on every space and holds the heartbeats until the app is back. In a call it stays online (the `audio` background mode keeps the app running) and says goodbye when the call ends |
+| Audio devices: no setup | `media-cpal`'s `ios_session.rs` puts the `AVAudioSession` in `PlayAndRecord` / `VoiceChat` with `DefaultToSpeaker` + `AllowBluetoothHFP` while a call is open (its default category cannot record: cpal then fails with "channel count must be at least 1"), and the app asks for the microphone before joining |
 | Window sizes | Ignored; an edge-to-edge viewport, `data-platform="ios"` CSS for the safe area and keyboard (`assets/main.css`, end) |
 | Mouse and keyboard | Also touch: `touch.rs` adds the swipes (they press the existing Reply, ☰ and drawer-scrim buttons), and rows are at least 44 pt tall |
 
