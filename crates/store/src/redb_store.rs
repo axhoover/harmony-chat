@@ -80,7 +80,10 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// channels) and `SpaceContext::banned` in the stored MLS group context; 14 relay joins (the runner's `JoinTicket` holds the invite's relay
 /// link and topic check, a mailbox Welcome may be routed into the relay folder, and the
 /// pending add's route names either; docs/relay.md §8); 15 the relay's file buffer limits
-/// (`DepotConfig::{media_mb, media_file_mb}`) in the stored MLS group context.
+/// (`DepotConfig::{media_mb, media_file_mb}`) in the stored MLS group context. Direct
+/// conversations (protocol 26) needed no bump: the `Direct` membership slot is new
+/// rows only, and a stored context without `SpaceContext::direct` still decodes
+/// (`decode_space_context`).
 pub const SCHEMA_VERSION: u64 = 15;
 /// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed

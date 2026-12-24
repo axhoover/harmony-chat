@@ -272,6 +272,20 @@ pub(crate) const ENTRIES: &[Entry] = &[
         "disappearing ephemeral expire delete retention lifetime",
     ),
     e(
+        "privacy-dm-requests",
+        S::Privacy,
+        "Message requests",
+        "Who you share a space with can ask to message you. Turn a space off to refuse requests from its members.",
+        "direct messages dm requests private message inbox strangers",
+    ),
+    e(
+        "privacy-blocked",
+        S::Privacy,
+        "Blocked people",
+        "They can't message you, their posts in your spaces are folded away and they are silent in calls. They are not told.",
+        "block unblock blocked ignore mute harass",
+    ),
+    e(
         "privacy-account",
         S::Privacy,
         "Your account ID",

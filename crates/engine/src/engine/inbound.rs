@@ -38,6 +38,9 @@ impl<S: EngineStore> Engine<S> {
             InboundFrame::Signal(frame) => {
                 self.process_signal(space, &frame, now_ms, &mut step)?;
             }
+            InboundFrame::Direct(envelope) => {
+                self.process_direct_envelope(space, &envelope, now_ms, &mut step)?;
+            }
             InboundFrame::Relay(msg) => match msg {
                 RelayMsg::CatchUpRequest { .. } => {
                     // Answer with the oldest window the requester is missing, sized
@@ -217,6 +220,8 @@ impl<S: EngineStore> Engine<S> {
         for space in self.active_spaces() {
             self.remove_revoked_leaves(&space, now_ms, &mut step)?;
         }
+        // Direct conversations: requests, joins, linked devices, outboxes.
+        self.tick_direct(now_ms, &mut step)?;
         Ok(step)
     }
 

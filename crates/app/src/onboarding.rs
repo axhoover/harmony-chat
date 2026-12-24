@@ -25,12 +25,21 @@ pub(crate) fn Home() -> Element {
             div { class: "home",
                 div { class: "home-card",
                     PendingJoins {}
-                    h2 { class: "home-title", "Pick a space" }
-                    p { class: "home-text", "Choose a space on the left to open its channels." }
-                    button {
-                        class: "btn-ghost",
-                        onclick: move |_| ui.modal.clone().set(Modal::AddSpace),
-                        "Create or join another space"
+                    h2 { class: "home-title", "Direct messages" }
+                    p { class: "home-text",
+                        "Pick a conversation beside the rail, or message anyone you share a space with. Choose a space on the left to open its channels."
+                    }
+                    div { class: "home-actions",
+                        button {
+                            class: "btn-accent",
+                            onclick: move |_| ui.modal.clone().set(Modal::NewMessage),
+                            "New message"
+                        }
+                        button {
+                            class: "btn-ghost",
+                            onclick: move |_| ui.modal.clone().set(Modal::AddSpace),
+                            "Create or join another space"
+                        }
                     }
                 }
             }

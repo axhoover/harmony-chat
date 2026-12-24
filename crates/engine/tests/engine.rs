@@ -4188,10 +4188,12 @@ fn spoofed_commit_in_catch_up_batch_is_dropped_and_batch_continues() {
         more: false,
         frames: vec![
             BufferedFrame {
+                direct: false,
                 seq: 9_001,
                 bytes: spoofed,
             },
             BufferedFrame {
+                direct: false,
                 seq: 9_002,
                 bytes: honest_mls,
             },
@@ -4666,10 +4668,12 @@ fn catch_up_batch_commit_is_not_buffered() {
         more: false,
         frames: vec![
             BufferedFrame {
+                direct: false,
                 seq: 1_001,
                 bytes: commit_mls,
             },
             BufferedFrame {
+                direct: false,
                 seq: 1_002,
                 bytes: app_mls,
             },

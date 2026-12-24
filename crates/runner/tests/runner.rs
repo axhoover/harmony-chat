@@ -4857,3 +4857,83 @@ async fn screen_share_reaches_only_watchers() {
         "no frames after stopping"
     );
 }
+
+// =============================================================================
+// DIRECT CONVERSATIONS (docs/direct-messages.md)
+// =============================================================================
+
+/// Two members of one space: A asks B for a conversation with a first message,
+/// B accepts, and both then talk in it. Every frame rides the shared space (the
+/// conversation has no overlay of its own), and the app's space list leaves the
+/// conversation out.
+#[tokio::test]
+async fn a_direct_conversation_rides_the_shared_space() {
+    use harmony_runner::DirectStatus;
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = SpaceId::from_label("dm-carrier");
+    timeout(T, found(&a.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, join(&b.handle, &ch, vec![a.handle.local_peer_addr()]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
+    // Both sides see the add settle before A relies on B's leaf.
+    timeout(T, b.handle.send_op(ch.clone(), post("here"), None))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_for(&mut a_events, "A heard B", |e| is_text(e, "here")).await;
+
+    let dm = timeout(T, a.handle.start_direct(b.id.clone()))
+        .await
+        .expect("start timeout")
+        .expect("start ok");
+    timeout(T, a.handle.send_op(dm.clone(), post("hi bob"), None))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    // B sees the request with A's first message as its preview.
+    let b_id = b.id.clone();
+    let a_id = a.id.clone();
+    wait_for(&mut b_events, "B got the request", |e| {
+        matches!(e, EngineEvent::DirectChanged(s)
+            if s.conversation == dm && s.peer == a_id
+                && matches!(&s.status, DirectStatus::RequestReceived { preview, .. }
+                    if preview.iter().any(|m| line_text(m) == "hi bob")))
+    })
+    .await;
+    timeout(T, b.handle.accept_direct(dm.clone()))
+        .await
+        .expect("accept timeout")
+        .expect("accept ok");
+    wait_for(&mut a_events, "A's conversation is active", |e| {
+        matches!(e, EngineEvent::DirectChanged(s)
+            if s.conversation == dm && s.peer == b_id && s.status == DirectStatus::Active)
+    })
+    .await;
+    timeout(T, b.handle.send_op(dm.clone(), post("hi alice"), None))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    let ev = wait_for(&mut a_events, "A got B's reply", |e| is_text(e, "hi alice")).await;
+    assert!(matches!(&ev, EngineEvent::MessageReceived(m) if m.space == dm && m.author == b.id));
+
+    // The conversation is listed apart from the spaces.
+    let spaces = a.handle.spaces().await.expect("spaces");
+    assert_eq!(spaces, vec![ch.clone()]);
+    let listed = a.handle.direct_conversations().await.expect("list");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].conversation, dm);
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}

@@ -105,6 +105,8 @@ pub use harmony_engine::{TrackId as MediaTrackId, TrackKind as MediaTrackKind};
 
 /// One page of a channel's feed, as [`RunnerHandle::history_page`] returns it.
 pub use harmony_engine::HistoryPage;
+/// Direct conversations (`docs/direct-messages.md`): what the app lists and sets.
+pub use harmony_engine::{DirectPolicy, DirectStatus, DirectSummary};
 
 /// Re-exported audio device seam so a host can
 /// implement [`MediaBackend`] — its real cpal capture/playback backends (M3) — without
@@ -1106,6 +1108,8 @@ pub(crate) enum Command {
     Spaces {
         reply: oneshot::Sender<Vec<SpaceId>>,
     },
+    /// Direct conversations: start, accept, remove, list, policy.
+    Direct(crate::loop_state::direct::DirectCommand),
     /// Read the spaces whose join is still waiting for a Welcome (DEFERRED.md
     /// #8). A pure engine read.
     JoiningSpaces {
@@ -1921,6 +1925,67 @@ impl RunnerHandle {
         self.request(|reply| Command::Spaces { reply }).await
     }
 
+    // === Direct conversations (docs/direct-messages.md) ===
+    //
+    // A conversation is a space of its own (its id is a `SpaceId`), so reading
+    // its history and sending in it use the ordinary calls (`history_page`,
+    // `send_op` with a `Post` in `ChannelId::GENERAL`). Its frames ride the
+    // spaces the two people share; the calls here manage the conversations.
+    // `RunnerHandle::spaces` leaves conversations out.
+
+    /// Open the conversation with `peer` and return its id; an existing one is
+    /// returned as is. With our own account this is the note to self. With
+    /// someone else it sends a REQUEST: up to 5 messages sent before they accept
+    /// ride it, and they show once accepted. Fails with
+    /// `EngineError::NoSharedSpace` when no space we share lets us send one.
+    pub async fn start_direct(&self, peer: IdentityId) -> Result<SpaceId, RunnerError> {
+        self.request(|reply| {
+            Command::Direct(crate::loop_state::direct::DirectCommand::Start { peer, reply })
+        })
+        .await?
+    }
+
+    /// Accept a request someone sent us ([`DirectStatus::RequestReceived`]).
+    pub async fn accept_direct(&self, conversation: SpaceId) -> Result<(), RunnerError> {
+        self.request(|reply| {
+            Command::Direct(crate::loop_state::direct::DirectCommand::Accept {
+                conversation,
+                reply,
+            })
+        })
+        .await?
+    }
+
+    /// Delete a conversation, or a request sent or received, from this device
+    /// (nobody is told). Also what blocking does to an existing conversation.
+    pub async fn remove_direct(&self, conversation: SpaceId) -> Result<(), RunnerError> {
+        self.request(|reply| {
+            Command::Direct(crate::loop_state::direct::DirectCommand::Remove {
+                conversation,
+                reply,
+            })
+        })
+        .await?
+    }
+
+    /// Every conversation and request, newest first.
+    pub async fn direct_conversations(&self) -> Result<Vec<DirectSummary>, RunnerError> {
+        self.request(|reply| {
+            Command::Direct(crate::loop_state::direct::DirectCommand::List { reply })
+        })
+        .await
+    }
+
+    /// Replace who may reach us: blocked accounts (their requests and frames are
+    /// dropped unseen) and spaces closed to requests. Not persisted by the
+    /// runner: the app keeps it and sets it at every start.
+    pub async fn set_direct_policy(&self, policy: DirectPolicy) -> Result<(), RunnerError> {
+        self.request(|reply| {
+            Command::Direct(crate::loop_state::direct::DirectCommand::SetPolicy { policy, reply })
+        })
+        .await
+    }
+
     /// The spaces we asked to join whose Welcome has not arrived yet
     /// (DEFERRED.md #8). The runner keeps asking the invite's contacts, also
     /// after a restart; [`Self::leave_space`] cancels a join.
@@ -2346,6 +2411,7 @@ impl Runner {
                 mailbox_dirty: HashSet::new(),
             },
             admission: crate::loop_state::admission::AdmissionState::default(),
+            direct: crate::loop_state::direct::DirectState::default(),
             sync: crate::loop_state::sync::SyncState {
                 catch_up_peers: HashMap::new(),
                 catch_up_asks: crate::catch_up::CatchUpAsks::default(),

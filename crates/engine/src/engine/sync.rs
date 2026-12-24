@@ -172,6 +172,7 @@ impl<S: EngineStore> Engine<S> {
             space: space.clone(),
             frame: frame_live(&mls),
             origin: Some(origin),
+            conversation: None,
         });
         Ok(())
     }
@@ -344,6 +345,9 @@ impl<S: EngineStore> Engine<S> {
         let applied = self.relay.apply_batch(batch)?;
         for mls in applied.frames {
             self.process_live(space, mls, FrameSource::CatchUp, now_ms, step)?;
+        }
+        for envelope in applied.direct {
+            self.process_direct_envelope(space, &envelope, now_ms, step)?;
         }
         if applied.cursors_changed {
             self.relay.persist_cursors(space, &mut self.store)?;

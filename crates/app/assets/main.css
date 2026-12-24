@@ -6485,3 +6485,251 @@ kbd {
   object-fit: cover;
   background: var(--surface-2);
 }
+
+/* ===================== Direct messages (direct.rs) ===================== */
+
+/* A conversation row: a small avatar, the name and one quiet line under it. */
+.dm-row .rail-channel-open {
+  gap: 8px;
+}
+
+.dm-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-weight: 700;
+  font-size: 0.8571rem;
+  object-fit: cover;
+  user-select: none;
+}
+
+.dm-avatar.dm-note {
+  background: var(--surface-2);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.dm-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+  line-height: 1.2;
+}
+
+.dm-text .rail-name,
+.dm-text .member-name {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dm-sub {
+  color: var(--text-muted);
+  font-size: 0.7857rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dm-list .side-pane-hint {
+  padding: 8px 10px;
+}
+
+/* The header line of a conversation ("Paused: …"): a status, not a button. */
+.status-chip.dm-state {
+  cursor: default;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status-chip.dm-state.neutral .status-chip-dot {
+  animation: none;
+}
+
+.topbar-verified {
+  margin-left: 4px;
+}
+
+/* A request we received: in place of the composer. */
+.dm-request {
+  margin: 0 16px 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dm-request-title {
+  margin: 0;
+  font-size: 1.0714rem;
+  font-weight: 700;
+}
+
+.dm-request-text {
+  margin: 0;
+  color: var(--text-muted);
+}
+
+.dm-request-preview {
+  margin: 0;
+  padding: 8px 12px;
+  list-style: none;
+  border-left: 3px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.dm-request-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.dm-request-note {
+  margin: 0 0 6px;
+  color: var(--text-muted);
+  font-size: 0.8571rem;
+}
+
+.danger-text {
+  color: var(--danger);
+}
+
+.dm-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dm-confirm p {
+  margin: 0;
+}
+
+/* The profile column of a conversation (in place of the members list). */
+.dm-profile {
+  padding: 16px 14px;
+  gap: 12px;
+  overflow-y: auto;
+}
+
+.dm-profile-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+}
+
+.dm-profile-avatar {
+  padding: 0;
+  border-radius: 50%;
+}
+
+.dm-profile-avatar .card-avatar {
+  object-fit: cover;
+}
+
+.dm-profile-text {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.8571rem;
+}
+
+.dm-shared {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dm-shared-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 6px;
+  border-radius: 6px;
+  color: inherit;
+  text-align: left;
+}
+
+.dm-shared-row:hover {
+  background: var(--surface-2);
+}
+
+.dm-shared-icon {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-size: 0.7143rem;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.dm-profile-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: auto;
+}
+
+/* The New message dialog. */
+.dm-new {
+  width: min(440px, 92vw);
+}
+
+.dm-new-search {
+  width: 100%;
+}
+
+.dm-new-list {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow-y: auto;
+}
+
+/* Settings: the per-space request switches and the blocked list. */
+.dm-settings-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dm-settings-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dm-settings-name {
+  flex: 1;
+}
+
+.home-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}

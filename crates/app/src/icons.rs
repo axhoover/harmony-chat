@@ -34,7 +34,6 @@ pub(crate) enum IconName {
     Film,
     Fullscreen,
     Hash,
-    Home,
     Image,
     Inbox,
     Info,
@@ -127,10 +126,6 @@ impl IconName {
                 "M16 21h3a2 2 0 0 0 2-2v-3",
             ],
             IconName::Hash => &["M4 9h16", "M4 15h16", "M10 3 8 21", "M16 3l-2 18"],
-            IconName::Home => &[
-                "m3 10 9-7 9 7v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
-                "M9 22V12h6v10",
-            ],
             IconName::Image => &[
                 "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z",
                 "M7 9a2 2 0 1 0 4 0a2 2 0 1 0-4 0",
@@ -300,7 +295,6 @@ mod tests {
         IconName::Film,
         IconName::Fullscreen,
         IconName::Hash,
-        IconName::Home,
         IconName::Image,
         IconName::Inbox,
         IconName::Info,

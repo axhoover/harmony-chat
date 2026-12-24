@@ -45,6 +45,10 @@ use harmony_account::VerifiedDevice;
 /// The MLS exporter label for the per-epoch signal key. Distinct from the SFrame
 /// label, so the two keys are independent.
 pub const SIGNAL_EXPORTER_LABEL: &[u8] = b"harmony signal v1";
+
+/// MLS exporter label of a space's per-epoch DIRECT-CARRIER key (see
+/// [`SpaceGroup::carrier_key`]).
+pub const CARRIER_EXPORTER_LABEL: &[u8] = b"harmony direct carrier v1";
 const AAD_DOMAIN: &[u8] = b"harmony-signal-aad:v1";
 const SIG_DOMAIN: &[u8] = b"harmony-signal-sig:v1";
 const NONCE_LEN: usize = 24;
@@ -72,6 +76,8 @@ pub struct OpenedSignal {
 pub(crate) struct SignalEpoch {
     epoch: u64,
     key: Zeroizing<[u8; 32]>,
+    /// The epoch's direct-carrier key ([`CARRIER_EXPORTER_LABEL`]).
+    carrier: Zeroizing<[u8; 32]>,
     roster: BTreeMap<u32, VerifiedDevice>,
 }
 
@@ -112,8 +118,16 @@ impl SpaceGroup {
         let secret = self.export_secret(SIGNAL_EXPORTER_LABEL, self.group_id(), 32)?;
         let mut key = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(&secret);
+        let secret = self.export_secret(CARRIER_EXPORTER_LABEL, self.group_id(), 32)?;
+        let mut carrier = Zeroizing::new([0u8; 32]);
+        carrier.copy_from_slice(&secret);
         let roster = self.devices().into_iter().collect();
-        let next = SignalEpoch { epoch, key, roster };
+        let next = SignalEpoch {
+            epoch,
+            key,
+            carrier,
+            roster,
+        };
         self.signals.previous = self.signals.current.replace(next);
         Ok(())
     }
@@ -123,6 +137,34 @@ impl SpaceGroup {
     /// merge; a failure only loses that grace, so it is not fatal.
     pub(crate) fn remember_signal_epoch(&mut self) {
         let _ = self.refresh_signal_epoch();
+    }
+
+    /// The CURRENT epoch and its direct-carrier key: the MLS exporter
+    /// [`CARRIER_EXPORTER_LABEL`], which every member of this epoch holds and
+    /// nobody else does. A direct-message envelope carried through this space is
+    /// MACed under it, so members can tell an envelope from a fellow member
+    /// (worth buffering) from an outsider's, without learning who sent it.
+    pub fn carrier_key(&mut self) -> Result<(u64, Zeroizing<[u8; 32]>), CryptoError> {
+        self.refresh_signal_epoch()?;
+        match &self.signals.current {
+            Some(ctx) => Ok((ctx.epoch, ctx.carrier.clone())),
+            None => Err(reject("no carrier key for the current epoch")),
+        }
+    }
+
+    /// The direct-carrier key of `epoch` if it is the current epoch or the one
+    /// just before it (the same grace as signals), else `None`.
+    pub fn carrier_key_at(
+        &mut self,
+        epoch: u64,
+    ) -> Result<Option<Zeroizing<[u8; 32]>>, CryptoError> {
+        self.refresh_signal_epoch()?;
+        let found = [&self.signals.current, &self.signals.previous]
+            .into_iter()
+            .flatten()
+            .find(|ctx| ctx.epoch == epoch)
+            .map(|ctx| ctx.carrier.clone());
+        Ok(found)
     }
 
     /// Seal `body` on the signal lane as our own leaf, under the current epoch.

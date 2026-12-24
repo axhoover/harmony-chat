@@ -99,7 +99,7 @@ impl LoopState {
     pub(crate) async fn on_presence_tick<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
         let now = now_ms();
         let gap = self.signals.presence_interval.as_millis() as u64;
-        for space in engine.active_spaces() {
+        for space in beat_spaces(engine) {
             let last = self
                 .signals
                 .last_beat_ms
@@ -128,7 +128,7 @@ impl LoopState {
 
     /// Broadcast a clean-quit goodbye (offline beat) on every active space.
     pub(crate) async fn broadcast_goodbye<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
-        for space in engine.active_spaces() {
+        for space in beat_spaces(engine) {
             self.beat_space(engine, &space, false).await;
         }
     }
@@ -137,7 +137,7 @@ impl LoopState {
     /// engine already holds the new value, see [`Engine::set_status`]), rather than
     /// waiting for the next heartbeat.
     pub(crate) async fn broadcast_status<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
-        for space in engine.active_spaces() {
+        for space in beat_spaces(engine) {
             self.beat_space(engine, &space, true).await;
         }
     }
@@ -180,4 +180,14 @@ impl LoopState {
             }
         }
     }
+}
+
+/// The spaces we beat on: every active space but direct conversations, whose
+/// frames ride other spaces and where presence would cost an envelope per beat.
+fn beat_spaces<S: RunnerStore>(engine: &Engine<S>) -> Vec<SpaceId> {
+    engine
+        .active_spaces()
+        .into_iter()
+        .filter(|s| !engine.is_direct(s))
+        .collect()
 }
