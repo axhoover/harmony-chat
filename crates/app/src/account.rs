@@ -41,6 +41,7 @@ pub(crate) fn decode_link_code(text: &str) -> Result<LinkCode, String> {
 // === Stay signed in ===
 
 /// The service name entries live under in the OS secret store.
+#[cfg(not(target_os = "ios"))]
 const KEYCHAIN_SERVICE: &str = "harmony-chat";
 
 /// Where "stay signed in" keeps its secret.
@@ -54,12 +55,14 @@ const KEYCHAIN_SERVICE: &str = "harmony-chat";
 ///   every update, even after "Always Allow" (the same fix as Alex's FreeTube fork, PR 12).
 ///   A secret an older build put in the Keychain is moved to the file on the first unlock
 ///   (one last keychain prompt) and deleted from the Keychain.
+/// - iOS: the same file, inside the app's own sandboxed container (the `keyring` crate's
+///   iOS store needs a signed app and entitlements; Face ID unlock comes later, docs/ios.md).
 ///
 /// Where no store is available, `get` reports nothing (the password path still works) and
 /// `put` fails with a readable error.
 pub(crate) struct OsSecretStore;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 impl SecretStore for OsSecretStore {
     fn put(&self, entry: &str, secret: &[u8; 32]) -> Result<(), IdentityError> {
         KeyringStore.put(entry, secret)
@@ -74,8 +77,8 @@ impl SecretStore for OsSecretStore {
     }
 }
 
-/// The folder "stay signed in" secrets live in on macOS.
-#[cfg(target_os = "macos")]
+/// The folder "stay signed in" secrets live in on macOS and iOS.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn signed_in_store() -> Result<harmony_identity::FileSecretStore, IdentityError> {
     crate::paths::data_dir()
         .map(|dir| harmony_identity::FileSecretStore::new(dir.join("signed-in")))
@@ -121,14 +124,32 @@ impl SecretStore for OsSecretStore {
     }
 }
 
+#[cfg(target_os = "ios")]
+impl SecretStore for OsSecretStore {
+    fn put(&self, entry: &str, secret: &[u8; 32]) -> Result<(), IdentityError> {
+        signed_in_store()?.put(entry, secret)
+    }
+
+    fn get(&self, entry: &str) -> Result<Option<Zeroizing<[u8; 32]>>, IdentityError> {
+        signed_in_store()?.get(entry)
+    }
+
+    fn delete(&self, entry: &str) -> Result<(), IdentityError> {
+        signed_in_store()?.delete(entry)
+    }
+}
+
 /// The OS secret store through the `keyring` crate (macOS Keychain, Windows Credential
 /// Manager, the Linux Secret Service). On macOS only old entries are read and removed.
+#[cfg(not(target_os = "ios"))]
 struct KeyringStore;
 
+#[cfg(not(target_os = "ios"))]
 fn keychain_err(e: keyring::Error) -> IdentityError {
     IdentityError::Keychain(e.to_string())
 }
 
+#[cfg(not(target_os = "ios"))]
 impl SecretStore for KeyringStore {
     fn put(&self, entry: &str, secret: &[u8; 32]) -> Result<(), IdentityError> {
         keyring::Entry::new(KEYCHAIN_SERVICE, entry)

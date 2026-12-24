@@ -93,6 +93,11 @@ pub(crate) async fn check(auto_download: bool) -> CheckResult {
 }
 
 async fn check_inner(auto_download: bool) -> CheckResult {
+    // The App Store (or Xcode, for a trial build) updates the iPhone app; Apple's rules
+    // forbid an app that downloads new code (guideline 2.5.2).
+    if cfg!(target_os = "ios") {
+        return quiet("On iPhone, Harmony is updated by reinstalling it, not from here.");
+    }
     let Some(running) = running_version() else {
         return quiet("This build has no release version, so it does not check for updates.");
     };

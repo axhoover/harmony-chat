@@ -197,11 +197,20 @@ All wire protocol and cores are OS-agnostic; only the impure shell (`app`, `runn
   capture is Windows.Graphics.Capture / WGC (`capture_win.rs`, entire primary display, software
   openh264 encode) — the Share control now shows on Windows; the live WGC path is hand-tested
   (CI has no display). No build blockers known.
+- **iPhone (iOS) — trial, CI-checked only (docs/ios.md).** The same app built with `dx serve
+  --platform ios --device` from a Mac with a free Apple account; no wire, engine or store
+  difference. Off on iOS: `rfd` (a `file_dialog` stand-in picks nothing), `arboard` (webview
+  clipboard), `keyring` ("stay signed in" is a file, as on macOS), `notify-rust`, the update
+  check, mDNS (raw multicast needs Apple's entitlement), calls and screen capture. The app
+  says goodbye when it leaves the screen (`RunnerHandle::set_foreground`). CI's `ios` job runs
+  clippy for `aarch64-apple-ios`; keep new OS-specific code compiling there. iroh must stay
+  at 1.6 or later: 1.0's `netwatch`/`netdev` do not build for iOS with `libc` >= 0.2.190.
 - **Linux — CI-built + unit-tested only; real-device audio is DEFERRED** (no test machine; see
   DEFERRED.md). cpal→ALSA compiles and unit tests pass in CI, but no one has driven a live call.
 
 CI matrix (`.github/workflows/ci.yml`): `clippy` and `test` run on a `matrix.os` of
-`[ubuntu-latest, windows-latest, macos-latest]` (`fail-fast: false`); `fmt` and `deny` stay on
+`[ubuntu-latest, windows-latest, macos-latest]` (`fail-fast: false`); `ios` runs clippy for
+`aarch64-apple-ios` on `macos-15`; `fmt` and `deny` stay on
 `ubuntu-latest` only (OS-independent). Linux installs GTK/WebKit + ALSA/opus headers via the
 `./.github/actions/linux-deps` composite (gated `if: runner.os == 'Linux'`); macOS/Windows need
 no apt.

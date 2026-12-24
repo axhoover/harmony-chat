@@ -223,6 +223,7 @@ fn author_name(ui: Ui, identity: &IdentityId) -> String {
 
 /// Show an OS notification off the UI thread. Failure (no notification daemon, a
 /// sandbox) is logged, never surfaced: notifications are best effort.
+#[cfg(not(target_os = "ios"))]
 pub(crate) fn show_os_notification(title: String, body: String) {
     // Inside a macOS .app bundle, post as Harmony instead of the default sender.
     #[cfg(target_os = "macos")]
@@ -248,6 +249,13 @@ pub(crate) fn show_os_notification(title: String, body: String) {
             tracing::warn!("could not show a notification: {e}");
         }
     });
+}
+
+/// iOS: no OS notifications yet (`notify-rust` has no iOS backend). The chime and the
+/// badges still work while the app is open; alerts are phase 2 (docs/ios.md).
+#[cfg(target_os = "ios")]
+pub(crate) fn show_os_notification(title: String, body: String) {
+    tracing::debug!(%title, body_len = body.len(), "OS notifications are not available on iPhone yet");
 }
 
 /// A short two-note chime through the webview's audio (no asset, no device setup).

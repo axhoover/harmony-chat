@@ -27,15 +27,8 @@ tracing.workspace = true
 # Verified against the vendored source of these exact versions (the public API
 # moved a lot pre-1.0 — e.g. `NodeId` -> `EndpointId`, `NodeAddr` -> `EndpointAddr`,
 # discovery -> "address lookup"). DO NOT bump without re-checking the API.
-iroh = "=1.0.0"
+iroh = "=1.7.0"
 iroh-gossip = "=0.101.0"
-
-# mDNS / LAN address lookup for INTERNET-mode discovery. In iroh 1.0 the mDNS
-# discovery service was moved OUT of the iroh crate into this separate crate
-# (DNS/pkarr lookup stayed in iroh, via `presets::N0`). Pinned EXACT and verified
-# against its source: it depends on `iroh =1.0.0` and its `MdnsAddressLookup`
-# builder plugs into `Endpoint::builder(..).address_lookup(..)`. Track iroh's pin.
-iroh-mdns-address-lookup = "=0.4.0"
 
 # blake3 derives the per-channel gossip TopicId from the ChannelId string.
 blake3 = "=1.8.5"
@@ -60,6 +53,13 @@ iroh-blobs = "=0.103.1"
 # failure is an error, not a panic), `zeroize` to wipe decapsulation keys.
 rustls = { version = "=0.23.47", default-features = false, features = ["ring", "std"] }
 ml-kem = { version = "=0.3.4", features = ["getrandom", "hazmat", "zeroize"] }
+
+# mDNS / LAN address lookup for INTERNET-mode discovery (iroh's mDNS lives in this
+# separate crate; DNS/pkarr lookup stays in iroh via `presets::N0`). Pinned EXACT,
+# tracking iroh's pin. Not on iOS: raw multicast needs Apple's restricted
+# entitlement (docs/ios.md), so the iPhone build finds peers by DNS/pkarr only.
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+iroh-mdns-address-lookup = "=0.4.0"
 
 [dev-dependencies]
 # Builds the fixed test accounts + device credentials (and, through its

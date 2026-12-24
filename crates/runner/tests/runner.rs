@@ -390,6 +390,82 @@ async fn two_peers_live_message() {
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
+/// A phone app leaving the screen (`set_foreground(false)`) says goodbye at once, so
+/// its peers show it offline; coming back shows it online again (docs/ios.md).
+#[tokio::test]
+async fn going_to_the_background_shows_offline_then_online() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+
+    let ch = space();
+    let a_addr = a.handle.local_peer_addr();
+    timeout(T, found(&a.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    let a_id = a.id.clone();
+    let presence = move |e: &EngineEvent, want: bool| {
+        matches!(e, EngineEvent::PresenceChanged { identity, online, .. }
+            if *identity == a_id && *online == want)
+    };
+    // A's first online beat can land before B's join event, or be lost before the
+    // mesh forms (signals are never buffered), so note it in passing, warm the mesh
+    // with a message, and only then ask A to beat again if B has not seen it yet.
+    let seen_online = std::cell::Cell::new(false);
+    let note = |e: &EngineEvent| {
+        if presence(e, true) {
+            seen_online.set(true);
+        }
+    };
+    wait_for(&mut b_events, "B joined", |e| {
+        note(e);
+        is_joined(e, &ch)
+    })
+    .await;
+    timeout(T, a.handle.send_op(ch.clone(), post("warm"), None))
+        .await
+        .expect("warm send timeout")
+        .expect("warm send ok");
+    wait_for(&mut b_events, "B got warm", |e| {
+        note(e);
+        is_text(e, "warm")
+    })
+    .await;
+    if !seen_online.get() {
+        timeout(T, a.handle.set_foreground(true))
+            .await
+            .expect("foreground timeout")
+            .expect("foreground ok");
+        wait_for(&mut b_events, "B sees A online", |e| presence(e, true)).await;
+    }
+
+    timeout(T, a.handle.set_foreground(false))
+        .await
+        .expect("background timeout")
+        .expect("background ok");
+    wait_for(&mut b_events, "B sees A offline", |e| presence(e, false)).await;
+
+    timeout(T, a.handle.set_foreground(true))
+        .await
+        .expect("foreground timeout")
+        .expect("foreground ok");
+    wait_for(&mut b_events, "B sees A online again", |e| {
+        presence(e, true)
+    })
+    .await;
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
 /// Shutdown is BOUNDED even when a neighbour vanished without closing anything: B's
 /// runner task is aborted (its endpoint is dropped with no QUIC close and no
 /// gossip goodbye), so A's goodbye, gossip `Disconnect` and connection close all
@@ -876,7 +952,29 @@ async fn reconnected_peer_can_still_send() {
         .await
         .expect("warm send timeout")
         .expect("warm send ok");
-    wait_for(&mut b_events, "B got warm", |e| is_text(e, "warm")).await;
+    // "warm" can reach B through its catch-up request (a direct connection) before
+    // B's gossip link is back (on macOS with iroh 1.7 the gossip dial after a
+    // restart takes about a second), so also wait until B's overlay is connected:
+    // a broadcast into an empty overlay is lost, which is not what this test is about.
+    let b_connected = std::cell::Cell::new(false);
+    let note_connected = |e: &EngineEvent| {
+        if let EngineEvent::ConnectionChanged { space, connected } = e {
+            if *space == ch {
+                b_connected.set(*connected);
+            }
+        }
+    };
+    wait_for(&mut b_events, "B got warm", |e| {
+        note_connected(e);
+        is_text(e, "warm")
+    })
+    .await;
+    if !b_connected.get() {
+        wait_for(&mut b_events, "B's overlay connected", |e| {
+            matches!(e, EngineEvent::ConnectionChanged { space, connected: true } if *space == ch)
+        })
+        .await;
+    }
 
     // B sends AGAIN. With the ratchet persisted this uses a fresh generation and A
     // decrypts it; with the rewind bug it reuses "b-before"'s generation and A

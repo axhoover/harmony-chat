@@ -1,0 +1,106 @@
+# Harmony on iPhone (trial)
+
+This is phase 1 of the iPhone plan: the desktop app, unchanged in protocol and storage,
+built for iOS and installed from a Mac with a free Apple account. The phone joins as a new
+DEVICE of your account through the normal linking flow (docs/identity.md), so it gets your
+spaces and their history from your Mac. Nothing here needs the paid Apple Developer
+Program.
+
+## What the trial build does and does not do
+
+- Does: link to your account, show your spaces with the narrow-window layout (space rail
+  and channel list in drawers), read and send messages, react, edit, catch up on opening
+  (through the space's relay folder, or from any member who is online), stay signed in.
+- Does not, yet:
+  - attach or save files (the buttons do nothing: `rfd` has no iOS backend);
+  - show alerts while the app is closed, or OS notifications at all;
+  - voice calls, watching or sharing a screen (planned, see the iPhone calls study);
+  - find peers on the local network by mDNS (raw multicast needs an entitlement Apple
+    must grant); internet discovery and the relays still connect you;
+  - update itself: rebuild from the Mac instead.
+- A free account's install stops opening after 7 days. Rebuilding (step 6 below) renews
+  it; the app's data stays, as long as the bundle identifier stays the same.
+
+## One-time setup on the Mac
+
+1. Install **Xcode** from the App Store, open it once, and let it install the iOS
+   platform (Xcode → Settings → Components → iOS if it does not offer).
+2. Add your Apple account: Xcode → Settings → Accounts → **+** → Apple Account. It shows
+   up as "(Personal Team)".
+3. In a terminal, from the repository:
+
+   ```sh
+   rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+   cargo install dioxus-cli --version 0.7.10 --locked   # must match the dioxus version in crates/app
+   ```
+
+4. **Make the signing profile once.** `dx` signs with a provisioning profile Xcode made for
+   the same bundle identifier (`chat.harmony.app`, in `crates/app/Dioxus.toml`):
+   - Plug in the iPhone and unlock it; tap **Trust** on the phone if asked.
+   - Xcode → File → New → Project → iOS → App. Product Name `app`, Organization
+     Identifier `chat.harmony` (so the bundle identifier reads `chat.harmony.app`), Team
+     = your Personal Team. Save it anywhere (it is thrown away afterwards).
+   - Pick the iPhone as the run destination and press Run (⌘R).
+   - If Xcode says the identifier is not available, use another one that is yours, such
+     as `computer.<yourname>.harmony`, in Xcode AND in `crates/app/Dioxus.toml` as
+     `identifier = "…"` under `[ios]` (do not change `[bundle] identifier`: the desktop
+     updater checks it).
+5. **On the iPhone:** Settings → Privacy & Security → **Developer Mode** → on, then
+   restart (the switch appears after Xcode has seen the phone). After the first install:
+   Settings → General → VPN & Device Management → your Apple account → **Trust**.
+
+## Build and install (and every 7 days)
+
+6. With the phone plugged in and unlocked:
+
+   ```sh
+   cd crates/app
+   dx serve --platform ios --device --release
+   ```
+
+   `--release` matters: the post-quantum crypto is slow in a debug build. The app's log
+   prints in this terminal; keep it open while you test.
+
+## The trial checklist
+
+Run it with the Mac app open and signed in to the same account.
+
+1. **First launch:** iOS asks to allow Harmony to find devices on your local network:
+   Allow. Choose **Link to an existing account**; a `harmony://link/…` code shows.
+2. **Link:** copy the code on the phone, paste it on the Mac (Universal Clipboard) in
+   Settings → Devices, check that both show the SAME 6-digit number, confirm on both. The
+   phone opens with your spaces and their history; Settings → Devices on the Mac lists it.
+3. **Layout:** nothing sits under the notch, the status bar or the home bar. The ☰ button
+   opens the spaces and channels; picking a channel closes the drawer. Rotate the phone:
+   still nothing cut off.
+4. **Typing:** tap the composer. The keyboard opens and the composer stays visible just
+   above it. Send a message; it shows on the Mac at once.
+5. **Copy:** copy a message's text or an invite link on the phone and paste it on the Mac.
+6. **Presence:** go to the Home Screen on the phone. Within a few seconds the Mac shows
+   you offline; open Harmony again and you are online again.
+7. **Catch up:** swipe Harmony away on the phone. Send three messages from the Mac. Open
+   Harmony on the phone again: all three arrive, in order, within a few seconds (in a
+   space with a relay folder, even if the Mac has quit by then).
+8. **Stay signed in:** with "Stay signed in" checked at unlock, quit and reopen: no
+   password asked.
+9. **After a day closed:** leave the phone app closed for a day while the space is used,
+   then open it. Everything arrives and you can send.
+
+Please note anything that looks wrong (a screenshot helps) and any `ERROR` or `WARN`
+lines from the terminal.
+
+## How the build differs from the desktop
+
+| Desktop | iPhone build |
+| --- | --- |
+| `rfd` file dialogs | `file_dialog` stand-in that picks nothing (phase 2: the system picker) |
+| `arboard` clipboard | The webview's clipboard |
+| OS secret store / macOS file for "stay signed in" | A file in the app's own container, as on macOS (phase 2: Face ID) |
+| `notify-rust` notifications | None (phase 2 and the alerts design) |
+| In-app updates | Off: the update check returns at once |
+| mDNS local discovery | Off |
+| Online while the app runs | Offline as soon as the app leaves the screen: the page's `visibilitychange` calls `RunnerHandle::set_foreground(false)`, which says goodbye on every space and holds the heartbeats until the app is back |
+| Window sizes | Ignored; an edge-to-edge viewport, `data-platform="ios"` CSS for the safe area and keyboard (`assets/main.css`, end) |
+
+CI's `ios` job runs clippy for `aarch64-apple-ios` on every pull request, so a change
+that breaks the iPhone build is caught there. Nothing in CI links, signs or runs the app.

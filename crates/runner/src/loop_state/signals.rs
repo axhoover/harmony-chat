@@ -26,6 +26,9 @@ pub(crate) struct SignalState {
     /// the newcomer and we saw each other as "unknown" until the 5-minute
     /// heartbeat (seen with four instances).
     pub(crate) owed_beat_ms: HashMap<SpaceId, u64>,
+    /// The app is in the background ([`Command::SetForeground`]): we said goodbye, and
+    /// no "online" beat goes out until it comes back.
+    pub(crate) in_background: bool,
 }
 
 /// How long after the roster grows before we beat there (see
@@ -79,6 +82,10 @@ impl LoopState {
         if online && engine.space_deletion(space).is_some() {
             return;
         }
+        // In the background we said goodbye: a heartbeat must not undo it.
+        if online && self.signals.in_background {
+            return;
+        }
         let now = now_ms();
         match engine.send_member_state(space, online, now) {
             Ok(step) => {
@@ -130,6 +137,24 @@ impl LoopState {
     pub(crate) async fn broadcast_goodbye<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
         for space in beat_spaces(engine) {
             self.beat_space(engine, &space, false).await;
+        }
+    }
+
+    /// The app left the screen (`foreground = false`) or came back: say goodbye on
+    /// every active space and hold the heartbeats, or beat online everywhere again.
+    pub(crate) async fn set_foreground<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        foreground: bool,
+    ) {
+        if foreground {
+            self.signals.in_background = false;
+            for space in engine.active_spaces() {
+                self.beat_space(engine, &space, true).await;
+            }
+        } else {
+            self.signals.in_background = true;
+            self.broadcast_goodbye(engine).await;
         }
     }
 

@@ -47,6 +47,19 @@ jobs:
         uses: ./.github/actions/linux-deps
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+
+  # The iPhone build (docs/ios.md): every crate, the app included, must compile for iOS.
+  # Clippy without --all-targets: the test code is never built for a phone. Nothing here
+  # links or signs an app; that needs Alex's Mac and Apple account.
+  ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustc --version
+      - run: rustup target add aarch64-apple-ios
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --exclude xtask --target aarch64-apple-ios --locked -- -D warnings
+
   test:
     strategy:
       fail-fast: false
