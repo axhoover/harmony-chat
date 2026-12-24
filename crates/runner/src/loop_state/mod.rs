@@ -1293,9 +1293,17 @@ impl LoopState {
                 // A direct conversation's envelope (docs/direct-messages.md) is
                 // kept in the folder too, whole, so the other person gets it
                 // with nobody else online, under a writer that names no device.
-                // Its send outcome stays with gossip.
+                // The upload confirms its send, like a space frame's.
                 Some((&harmony_engine::TAG_DIRECT, _)) => {
-                    self.depot_enqueue_envelope(&space, &out.frame);
+                    let sent = match (&out.conversation, origin.as_ref()) {
+                        (Some(conversation), Some(message)) => {
+                            Some((conversation.clone(), message.clone()))
+                        }
+                        _ => None,
+                    };
+                    if self.depot_enqueue_envelope(&space, &out.frame, sent) {
+                        origin = None;
+                    }
                 }
                 _ => {}
             }

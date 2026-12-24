@@ -1293,3 +1293,58 @@ async fn a_direct_conversation_uses_the_shared_relay_while_nobody_is_online() {
     b2.handle.shutdown().await;
     timeout(T, b2.join).await.expect("b2 ended").expect("clean");
 }
+
+/// A request sent while nobody else is online counts as sent once it is in the
+/// shared space's relay folder, and the request's first message stays "sent"
+/// after the conversation starts (GUI run of PR 65).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_through_the_relay_is_reported_sent() {
+    use harmony_runner::DirectStatus;
+    let relay = Arc::new(MemoryBackend::new());
+    let (_ch, a, mut a_events, b, _b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
+    let mut b = Some(b);
+    let b_off = stop(&mut b).await;
+
+    let dm = a
+        .handle
+        .start_direct(b_off.id.clone())
+        .await
+        .expect("start");
+    a.handle
+        .send_op(dm.clone(), post("are you there?"), None)
+        .await
+        .expect("send");
+    wait_for(
+        &mut a_events,
+        "the request's message is sent",
+        |e| match e {
+            EngineEvent::MessageSent { space, .. } => space == &dm,
+            EngineEvent::MessageSendFailed { space, reason, .. } if space == &dm => {
+                panic!("reported failed: {reason}")
+            }
+            _ => false,
+        },
+    )
+    .await;
+
+    let b2 = restart(b_off, &relay).await;
+    let mut b_events = b2.handle.events().expect("b2 events");
+    wait_for(&mut b_events, "B got the request", |e| {
+        matches!(e, EngineEvent::DirectChanged(s)
+            if s.conversation == dm && matches!(s.status, DirectStatus::RequestReceived { .. }))
+    })
+    .await;
+    b2.handle.accept_direct(dm.clone()).await.expect("accept");
+    wait_for(&mut a_events, "A's conversation is active", |e| {
+        matches!(e, EngineEvent::DirectChanged(s)
+            if s.conversation == dm && s.status == DirectStatus::Active)
+    })
+    .await;
+    // Nothing reports the first message failed afterwards.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while let Ok(Some(e)) = tokio::time::timeout_at(deadline, a_events.recv()).await {
+        if let EngineEvent::MessageSendFailed { space, reason, .. } = &e {
+            assert_ne!(space, &dm, "a message of the conversation failed: {reason}");
+        }
+    }
+}
