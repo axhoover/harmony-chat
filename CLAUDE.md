@@ -497,6 +497,15 @@ that still binds new work:
   `_harmony.<domain>` TXT records list the space (`core-types::domain`, looked up by
   `transport::lookup_domain`); a domain's records may also publish invite links. A domain
   label grants nothing in the space.
+- **A space's PICTURE is `SpaceMeta.icon`, a `FileRef` in the agreed context.** Set with
+  `RunnerHandle::set_space_icon` (Manage space, a `SetMeta` context edit): the runner crops,
+  scales and re-encodes the image to a 256 px PNG BEFORE serving it, so no metadata of the
+  original travels. `SpaceMeta::validate` → `validate_space_icon` (PNG / WebP / JPEG, ≤
+  `MAX_SPACE_ICON_BYTES` = 256 KiB) runs on every context, so every member refuses a commit
+  with any other icon. Only the reference rides the commit; members fetch the bytes from
+  learned peers of the space or the relay's file buffer (`loop_state/space_icons.rs`), and
+  `Engine::referenced_blob_hashes` / `space_blob_hashes` include it. The app shows it in
+  the rail (`nav::SpaceAvatar` / `space_icon_src`) once held, initials until then.
 - **Roles and permissions live in the space context; the ENGINE gates every logged op (#118).**
   The context's `roles` slot holds `[ROLES_VERSION=1] ‖ postcard(RoleTable)` (`core-types/src/roles.rs`,
   PURE): one `owner` (every permission, rank 0), `roles` in RANK order (highest first), `everyone`

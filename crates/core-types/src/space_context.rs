@@ -20,6 +20,15 @@ pub const MAX_SPACE_DESCRIPTION_CHARS: usize = 300;
 pub const MAX_SPACE_TAGS: usize = 5;
 /// Most characters in one tag.
 pub const MAX_SPACE_TAG_CHARS: usize = 24;
+/// Most bytes in a space's icon image (the same cap as a profile picture: the
+/// runner re-encodes every icon to a small square PNG, so a real one is far
+/// smaller). Checked on every context, so a commit carrying a larger icon is
+/// refused by every member.
+pub const MAX_SPACE_ICON_BYTES: u64 = crate::MAX_AVATAR_BYTES as u64;
+/// The image types a space icon may have: still images every webview draws.
+/// (The runner only ever makes PNG; the others are accepted so a later build can
+/// choose a smaller encoding without a protocol change.)
+pub const SPACE_ICON_MIMES: [&str; 3] = ["image/png", "image/webp", "image/jpeg"];
 /// Most live invites a space holds at once.
 pub const MAX_INVITES: usize = 64;
 /// Most characters in an invite's label.
@@ -105,7 +114,9 @@ pub struct SpaceMeta {
     /// The space's name (validated by [`crate::SpaceId::validate_name`]).
     pub name: String,
     pub description: String,
-    /// The space's icon, a blob served by members.
+    /// The space's icon (its picture in the space list), a blob served by the
+    /// members who hold it and fetched on demand; only this reference travels.
+    /// Checked by [`validate_space_icon`].
     pub icon: Option<FileRef>,
     /// Lowercase topic tags.
     pub tags: Vec<String>,
@@ -188,6 +199,10 @@ pub enum SpaceContextError {
     Roles,
     #[error("text contains a control character")]
     ControlChar,
+    #[error(
+        "the space icon must be a PNG, WebP or JPEG image of at most {MAX_SPACE_ICON_BYTES} bytes"
+    )]
+    Icon,
     #[error("a roles edit is applied by the engine, not here")]
     RolesEdit,
     #[error("not a valid domain name")]
@@ -217,6 +232,16 @@ pub fn valid_space_tag(tag: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// Whether `icon` may be a space's icon: a valid [`FileRef`] naming a still
+/// image ([`SPACE_ICON_MIMES`]) of 1 to [`MAX_SPACE_ICON_BYTES`] bytes.
+pub fn validate_space_icon(icon: &FileRef) -> Result<(), SpaceContextError> {
+    icon.validate().map_err(|_| SpaceContextError::Icon)?;
+    if !SPACE_ICON_MIMES.contains(&icon.mime.as_str()) || icon.size > MAX_SPACE_ICON_BYTES {
+        return Err(SpaceContextError::Icon);
+    }
+    Ok(())
+}
+
 impl SpaceMeta {
     /// Check every field against its limit.
     pub fn validate(&self) -> Result<(), SpaceContextError> {
@@ -243,6 +268,9 @@ impl SpaceMeta {
             if crate::normalize_domain(domain).as_ref() != Some(domain) {
                 return Err(SpaceContextError::Domain);
             }
+        }
+        if let Some(icon) = &self.icon {
+            validate_space_icon(icon)?;
         }
         Ok(())
     }
@@ -500,6 +528,62 @@ mod tests {
             approval: false,
             label: String::new(),
         }
+    }
+
+    fn icon(mime: &str, size: u64) -> FileRef {
+        FileRef {
+            hash: [9; 32],
+            size,
+            name: "space-icon.png".into(),
+            mime: mime.into(),
+        }
+    }
+
+    #[test]
+    fn a_space_icon_must_be_a_small_still_image() {
+        let mut context = SpaceContext::new("club".into());
+        for mime in SPACE_ICON_MIMES {
+            context.meta.icon = Some(icon(mime, MAX_SPACE_ICON_BYTES));
+            assert_eq!(context.validate(), Ok(()), "{mime}");
+        }
+        for bad in [
+            icon("image/png", MAX_SPACE_ICON_BYTES + 1),
+            icon("image/png", 0),
+            icon("image/gif", 100),
+            icon("image/svg+xml", 100),
+            icon("video/mp4", 100),
+            icon("", 100),
+            FileRef {
+                name: String::new(),
+                ..icon("image/png", 100)
+            },
+        ] {
+            context.meta.icon = Some(bad.clone());
+            assert_eq!(context.validate(), Err(SpaceContextError::Icon), "{bad:?}");
+        }
+        context.meta.icon = None;
+        assert_eq!(context.validate(), Ok(()));
+    }
+
+    #[test]
+    fn setting_meta_with_an_oversize_icon_is_refused() {
+        let context = SpaceContext::new("club".into());
+        let meta = SpaceMeta {
+            icon: Some(icon("image/png", MAX_SPACE_ICON_BYTES + 1)),
+            ..context.meta.clone()
+        };
+        assert_eq!(
+            context.apply(&ContextEdit::SetMeta(meta), 0),
+            Err(SpaceContextError::Icon)
+        );
+        let meta = SpaceMeta {
+            icon: Some(icon("image/png", 4096)),
+            ..context.meta.clone()
+        };
+        let next = context
+            .apply(&ContextEdit::SetMeta(meta), 0)
+            .expect("valid icon");
+        assert_eq!(next.meta.icon.map(|i| i.size), Some(4096));
     }
 
     #[test]

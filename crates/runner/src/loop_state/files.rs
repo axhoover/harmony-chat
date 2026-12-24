@@ -287,8 +287,11 @@ impl LoopState {
     /// live message + every avatar hash) to the transport, so the durable store's GC
     /// protects exactly those and reclaims the rest. Cheap call; the SCAN is in
     /// `Engine::referenced_blob_hashes`, so callers throttle the periodic case.
-    pub(crate) fn refresh_protected_blobs<S: RunnerStore>(&self, engine: &Engine<S>) {
-        self.transport
-            .set_protected_blobs(engine.referenced_blob_hashes());
+    pub(crate) fn refresh_protected_blobs<S: RunnerStore>(&mut self, engine: &Engine<S>) {
+        let mut keep = engine.referenced_blob_hashes();
+        // A space icon we just served is named by no context until its commit
+        // lands (a settle window, or longer behind another commit in flight).
+        keep.extend(self.recent_own_icons(Instant::now()));
+        self.transport.set_protected_blobs(keep);
     }
 }

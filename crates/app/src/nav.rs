@@ -7,7 +7,9 @@
 
 use dioxus::prelude::*;
 
-use harmony_core_types::{PresenceState, SpaceId};
+use std::collections::HashSet;
+
+use harmony_core_types::{FileRef, PresenceState, SpaceId};
 
 use crate::helpers::*;
 use crate::icons::{Icon, IconName};
@@ -54,6 +56,47 @@ pub(crate) fn space_color(name: &str) -> String {
         hash = hash.wrapping_mul(0x0100_0193);
     }
     format!("hsl({} 55% 34%)", hash % 360)
+}
+
+/// The `src` of a space's picture (`SpaceMeta::icon`), once this device holds its
+/// bytes; `None` shows the initials instead (no icon, an invalid one, or still
+/// fetching). PURE.
+pub(crate) fn space_icon_src(icon: Option<&FileRef>, held: &HashSet<[u8; 32]>) -> Option<String> {
+    let icon = icon?;
+    if harmony_core_types::validate_space_icon(icon).is_err() || !held.contains(&icon.hash) {
+        return None;
+    }
+    Some(crate::file_asset::file_src(
+        &icon.hash, &icon.mime, icon.size,
+    ))
+}
+
+/// [`space_icon_src`] for `space`, from the app's state.
+pub(crate) fn space_icon_for(ui: Ui, space: &SpaceId) -> Option<String> {
+    let contexts = ui.contexts.read();
+    let icon = contexts.get(space).and_then(|c| c.meta.icon.as_ref());
+    space_icon_src(icon, &ui.files_held.read())
+}
+
+/// A space's picture, or its initials on its colour when it has none (yet).
+/// Decorative: whatever holds it carries the space's name.
+#[component]
+pub(crate) fn SpaceAvatar(space: SpaceId, class: String) -> Element {
+    let ui = use_context::<Ui>();
+    let name = space_label(ui, &space);
+    match space_icon_for(ui, &space) {
+        Some(src) => rsx! {
+            img { class: "{class} space-avatar-img", src: "{src}", alt: "", draggable: false, "aria-hidden": "true" }
+        },
+        None => {
+            let color = space_color(&space.to_hex());
+            rsx! {
+                span { class: "{class}", style: "background: {color}", "aria-hidden": "true",
+                    "{space_initials(&name)}"
+                }
+            }
+        }
+    }
 }
 
 /// The space icon rail.
@@ -211,6 +254,10 @@ pub(crate) fn SpaceRail() -> Element {
                         let drop_target = space.clone();
                         let initials = space_initials(&name);
                         let color = space_color(&key);
+                        let picture = space_icon_for(ui, space);
+                        if picture.is_some() {
+                            class.push_str(" has-picture");
+                        }
                         rsx! {
                             button {
                                 key: "space-{key}",
@@ -267,7 +314,14 @@ pub(crate) fn SpaceRail() -> Element {
                                     ui.drag_space.clone().set(None);
                                 },
                                 ondragend: move |_| ui.drag_space.clone().set(None),
-                                span { class: "space-icon-initials", aria_hidden: "true", "{initials}" }
+                                match picture {
+                                    Some(src) => rsx! {
+                                        img { class: "space-icon-img", src: "{src}", alt: "", draggable: false, aria_hidden: "true" }
+                                    },
+                                    None => rsx! {
+                                        span { class: "space-icon-initials", aria_hidden: "true", "{initials}" }
+                                    },
+                                }
                                 if mention_count > 0 {
                                     span { class: "space-icon-badge", aria_hidden: "true",
                                         if mention_count > 99 { "99+" } else { "{mention_count}" }
@@ -497,6 +551,34 @@ mod tests {
         assert_eq!(space_initials("x"), "X");
         assert_eq!(space_initials("  "), "?");
         assert_eq!(space_initials("émile"), "Ém");
+    }
+
+    #[test]
+    fn a_space_picture_shows_only_once_held_and_valid() {
+        let icon = FileRef {
+            hash: [3; 32],
+            size: 2_000,
+            name: "space-icon.png".into(),
+            mime: "image/png".into(),
+        };
+        let mut held = HashSet::new();
+        assert_eq!(space_icon_src(None, &held), None);
+        assert_eq!(space_icon_src(Some(&icon), &held), None, "not fetched yet");
+        held.insert(icon.hash);
+        let src = space_icon_src(Some(&icon), &held).expect("held");
+        assert_eq!(
+            src,
+            crate::file_asset::file_src(&icon.hash, "image/png", 2_000)
+        );
+        let svg = FileRef {
+            mime: "image/svg+xml".into(),
+            ..icon
+        };
+        assert_eq!(
+            space_icon_src(Some(&svg), &held),
+            None,
+            "never an invalid icon"
+        );
     }
 
     #[test]
