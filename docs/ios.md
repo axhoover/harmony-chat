@@ -11,6 +11,13 @@ Program.
 - Does: link to your account, show your spaces with the narrow-window layout (space rail
   and channel list in drawers), read and send messages, react, edit, catch up on opening
   (through the space's relay folder, or from any member who is online), stay signed in.
+- Direct messages work as on the desktop, in the same drawer: the speech-bubble button at
+  the top of the space rail lists your conversations, requests and Note to self. A red
+  count on the ☰ button and on the Inbox says when a direct message or a request is
+  waiting; the Inbox lists requests first. Tap a conversation's name for the person
+  (spaces you share, Block, Delete).
+- Swipes: swipe LEFT on a message to reply to it; swipe RIGHT to go back to the drawer
+  (or to close the person panel); swipe left on the open drawer to close it.
 - Does not, yet:
   - attach or save files (the buttons do nothing: `rfd` has no iOS backend);
   - show alerts while the app is closed, or OS notifications at all;
@@ -83,7 +90,16 @@ Run it with the Mac app open and signed in to the same account.
    space with a relay folder, even if the Mac has quit by then).
 8. **Stay signed in:** with "Stay signed in" checked at unlock, quit and reopen: no
    password asked.
-9. **After a day closed:** leave the phone app closed for a day while the space is used,
+9. **Direct messages:** from the Mac (or a second account in a shared space) send the
+   phone's account a message request. The phone's ☰ button and Inbox show a red count;
+   the Inbox lists "wants to message you"; tap it, then Accept. Reply from the phone; it
+   shows on the Mac. Tap the person's name at the top: their panel slides in (Block,
+   Delete). Open Note to self from the drawer and write a note: it shows on the Mac's
+   Note to self too.
+10. **Swipes:** in a conversation, swipe a message to the left: "Replying to …" shows
+    above the keyboard. Swipe right anywhere in the feed: the drawer opens; swipe left on
+    it: it closes. Scrolling up and down must never open the drawer or start a reply.
+11. **After a day closed:** leave the phone app closed for a day while the space is used,
    then open it. Everything arrives and you can send.
 
 Please note anything that looks wrong (a screenshot helps) and any `ERROR` or `WARN`
@@ -101,6 +117,7 @@ lines from the terminal.
 | mDNS local discovery | Off |
 | Online while the app runs | Offline as soon as the app leaves the screen: the page's `visibilitychange` calls `RunnerHandle::set_foreground(false)`, which says goodbye on every space and holds the heartbeats until the app is back |
 | Window sizes | Ignored; an edge-to-edge viewport, `data-platform="ios"` CSS for the safe area and keyboard (`assets/main.css`, end) |
+| Mouse and keyboard | Also touch: `touch.rs` adds the swipes (they press the existing Reply, ☰ and drawer-scrim buttons), and rows are at least 44 pt tall |
 
 CI's `ios` job runs clippy for `aarch64-apple-ios` on every pull request, so a change
 that breaks the iPhone build is caught there. Nothing in CI links, signs or runs the app.

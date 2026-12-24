@@ -14,6 +14,7 @@ use dioxus::prelude::*;
 use harmony_core_types::{ChannelId, IdentityId, Message, SpaceId};
 
 use crate::helpers::*;
+use crate::icons::{Icon, IconName};
 use crate::profile;
 use crate::state::*;
 
@@ -198,14 +199,20 @@ pub(crate) fn Inbox() -> Element {
             profile::short_label(id)
         }
     };
+    // Direct conversations show as the person, not as a "#general" of a space.
+    let directs = ui.directs.read().clone();
+    let requests = crate::direct::waiting_requests(&directs);
+    let place = |space: &SpaceId, channel: &ChannelId| -> Place {
+        match directs.get(space) {
+            Some(d) => Place::Direct(crate::direct::title(ui, d)),
+            None => Place::Channel {
+                name: channel_name_of(ui, space, channel),
+                space: crate::space_label(ui, space),
+            },
+        }
+    };
     let messages = ui.messages.read();
     let models = ui.models.read();
-    let channel_name = |space: &SpaceId, channel: &ChannelId| -> String {
-        models
-            .get(space)
-            .and_then(|m| m.channels.get(channel))
-            .map_or_else(|| "deleted channel".to_string(), |c| c.name.clone())
-    };
     let unread = collect_unread(
         &messages,
         &settings.last_read,
@@ -276,8 +283,8 @@ pub(crate) fn Inbox() -> Element {
                             aria_selected: "{current == Tab::Unread}",
                             onclick: move |_| tab.set(Tab::Unread),
                             "Unread"
-                            if !unread.is_empty() {
-                                span { class: "inbox-tab-count", "{unread.len()}" }
+                            if !unread.is_empty() || !requests.is_empty() {
+                                span { class: "inbox-tab-count", "{unread.len() + requests.len()}" }
                             }
                         }
                         button {
@@ -304,8 +311,59 @@ pub(crate) fn Inbox() -> Element {
                     }
                 }
                 if current == Tab::Unread {
-                    if unread.is_empty() {
+                    if unread.is_empty() && requests.is_empty() {
                         div { class: "mention-inbox-empty", "You're all caught up." }
+                    }
+                    // Message requests wait for an answer: first, like the iPhone
+                    // design's "Needs you" group.
+                    if !requests.is_empty() {
+                        div { class: "mention-inbox-list inbox-requests", role: "group", aria_label: "Needs you",
+                            for request in requests.iter() {
+                                {
+                                    let who = crate::direct::title(ui, request);
+                                    let via = match &request.status {
+                                        harmony_runner::DirectStatus::RequestReceived { via, .. } => {
+                                            crate::space_label(ui, via)
+                                        }
+                                        _ => String::new(),
+                                    };
+                                    let first = match &request.status {
+                                        harmony_runner::DirectStatus::RequestReceived { preview, .. } => preview
+                                            .iter()
+                                            .map(crate::direct::preview_text)
+                                            .find(|t| !t.is_empty())
+                                            .unwrap_or_default(),
+                                        _ => String::new(),
+                                    };
+                                    let open = request.conversation.clone();
+                                    rsx! {
+                                        div { key: "{request.conversation.to_hex()}", class: "inbox-unread",
+                                            div { class: "inbox-unread-head",
+                                                button {
+                                                    class: "inbox-unread-open",
+                                                    title: "Open the request from {who}",
+                                                    onclick: move |_| {
+                                                        ui.mention_inbox.clone().set(false);
+                                                        select_space(ui, open.clone());
+                                                    },
+                                                    Icon { name: IconName::MessageSquare, size: 14 }
+                                                    span { class: "inbox-unread-where", "{who}" }
+                                                    span { class: "inbox-unread-space", "wants to message you" }
+                                                    if !via.is_empty() {
+                                                        span { class: "inbox-unread-count", "in {via}" }
+                                                    }
+                                                }
+                                            }
+                                            if !first.is_empty() {
+                                                ul { class: "inbox-unread-preview",
+                                                    li { span { class: "inbox-unread-snippet", "{first}" } }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     div { class: "mention-inbox-list",
                         for entry in unread.iter() {
@@ -314,7 +372,7 @@ pub(crate) fn Inbox() -> Element {
                                 let open_channel = entry.channel;
                                 let read_space = entry.space.clone();
                                 let read_channel = entry.channel;
-                                let name = channel_name(&entry.space, &entry.channel);
+                                let here = place(&entry.space, &entry.channel);
                                 let count_label = if entry.count == 1 {
                                     "1 new".to_string()
                                 } else {
@@ -327,13 +385,21 @@ pub(crate) fn Inbox() -> Element {
                                         div { class: "inbox-unread-head",
                                             button {
                                                 class: "inbox-unread-open",
-                                                title: "Open #{name}",
+                                                title: "Open {here.title()}",
                                                 onclick: move |_| {
                                                     ui.mention_inbox.clone().set(false);
                                                     select_channel(ui, open_space.clone(), open_channel);
                                                 },
-                                                span { class: "inbox-unread-where", "# {name}" }
-                                                span { class: "inbox-unread-space", "{crate::space_label(ui, &entry.space)}" }
+                                                match &here {
+                                                    Place::Direct(who) => rsx! {
+                                                        Icon { name: IconName::MessageSquare, size: 14 }
+                                                        span { class: "inbox-unread-where", "{who}" }
+                                                    },
+                                                    Place::Channel { name, space } => rsx! {
+                                                        span { class: "inbox-unread-where", "# {name}" }
+                                                        span { class: "inbox-unread-space", "{space}" }
+                                                    },
+                                                }
                                                 span { class: "inbox-unread-count", "{count_label}" }
                                                 if entry.mentions > 0 {
                                                     span { class: "rail-mention", "@{entry.mentions}" }
@@ -341,7 +407,7 @@ pub(crate) fn Inbox() -> Element {
                                             }
                                             button {
                                                 class: "btn-ghost inbox-unread-read",
-                                                aria_label: "Mark #{name} in {crate::space_label(ui, &entry.space)} read",
+                                                aria_label: "Mark {here.title()} read",
                                                 onclick: move |_| mark_channel_read(ui, &read_space, read_channel),
                                                 "Mark read"
                                             }
@@ -369,7 +435,7 @@ pub(crate) fn Inbox() -> Element {
                                 let jump_space = entry.space.clone();
                                 let jump_channel = entry.channel;
                                 let jump_id = entry.message_id.clone();
-                                let name = channel_name(&entry.space, &entry.channel);
+                                let here = place(&entry.space, &entry.channel);
                                 let row_class = if entry.unread {
                                     "mention-row unread"
                                 } else {
@@ -386,7 +452,7 @@ pub(crate) fn Inbox() -> Element {
                                             crate::open_message(ui, jump_space.clone(), jump_channel, jump_id.clone());
                                         },
                                         div { class: "mention-row-meta",
-                                            span { class: "mention-row-channel", "{crate::space_label(ui, &entry.space)} · # {name}" }
+                                            span { class: "mention-row-channel", "{here.short()}" }
                                             span { class: "mention-row-author", "{name_of(&entry.author)}" }
                                             if entry.unread {
                                                 span { class: "mention-row-dot", title: "Unread" }
@@ -402,6 +468,44 @@ pub(crate) fn Inbox() -> Element {
             }
         }
     }
+}
+
+/// Where an inbox row points: a channel of a space, or a direct conversation.
+#[derive(Clone, Debug, PartialEq)]
+enum Place {
+    Channel {
+        name: String,
+        space: String,
+    },
+    /// The person (or "Note to self").
+    Direct(String),
+}
+
+impl Place {
+    /// For "Open …" and "Mark … read".
+    fn title(&self) -> String {
+        match self {
+            Place::Channel { name, space } => format!("#{name} in {space}"),
+            Place::Direct(who) => format!("your conversation with {who}"),
+        }
+    }
+
+    /// The mention row's one-line place.
+    fn short(&self) -> String {
+        match self {
+            Place::Channel { name, space } => format!("{space} · # {name}"),
+            Place::Direct(who) => format!("Direct message · {who}"),
+        }
+    }
+}
+
+/// A channel's name as the inbox shows it.
+fn channel_name_of(ui: Ui, space: &SpaceId, channel: &ChannelId) -> String {
+    ui.models
+        .peek()
+        .get(space)
+        .and_then(|m| m.channels.get(channel))
+        .map_or_else(|| "deleted channel".to_string(), |c| c.name.clone())
 }
 
 #[cfg(test)]
