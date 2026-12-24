@@ -1,0 +1,21 @@
+name: debug-mac (temporary)
+on:
+  push:
+    branches: [claude/project-thread-ero5ml]
+permissions:
+  contents: read
+jobs:
+  reconnect:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: run reconnected_peer_can_still_send with logs
+        env:
+          RUST_LOG: harmony_runner=debug,harmony_transport=debug,iroh_gossip=debug,harmony_engine=debug
+        run: |
+          cargo test -p harmony-runner --test runner --locked --no-run
+          for i in 1 2 3; do
+            cargo test -p harmony-runner --test runner --locked reconnected_peer_can_still_send -- --nocapture > run$i.log 2>&1 && echo "run $i ok" || echo "run $i FAILED"
+          done
+          for i in 1 2 3; do echo "=== run $i"; tail -400 run$i.log; done
