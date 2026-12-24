@@ -119,3 +119,7 @@ tempfile = "3.27.0"
 
 [lints]
 workspace = true
+
+# iPhone experiment: on iOS the Keychain store needs its `protected` (data-protection) feature.
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "=1.0.3", features = ["protected"] }
