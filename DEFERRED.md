@@ -1416,3 +1416,49 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      - **Not removed:** what the pixels or audio themselves reveal, encoder/library strings inside
        codec bitstreams, and a video's per-track `hdlr` names. File NAMES are sent as chosen.
      - The app still reads a whole file into memory before the size check (300 MiB cap).
+
+## Direct messages (see docs/direct-messages.md)
+
+123. **Direct messages, part 1 (protocol 26) leaves these for later:**
+     - **Relay folder: no budget of its own.** Envelopes share the route folder's message cap,
+       and a conversation's frames and files use the borrowed folder's caps (`max_mb`, `media_mb`)
+       like a space would; nothing reserves room for direct messages or deletes an envelope on a
+       delivered receipt. A conversation also polls the folder like a space does (one more link
+       per conversation).
+     - **No delivered / read receipts** (planned `KIND_RECEIPT`); "sent" means it reached a
+       live overlay of a route space, as for space messages.
+     - **Calls and screen share** are not offered in a conversation.
+     - **No personal relay folder** for notes to self between one's own devices; with no shared
+       space with another of one's devices a note stays on this device.
+     - **The block list is local** (`DirectPolicy`, kept by the app) and is not synced across
+       one's own devices.
+     - **Re-requesting while a conversation is active** (the peer deleted theirs) makes a second
+       conversation; nothing merges the two. Either party may also remove the other's leaves
+       (the guard allows any party), which ends the conversation for them; there is no UI for it.
+     - **Crossing requests** settle on the smaller id only when each side's request reaches the
+       other; a request lost on one side leaves two conversations until it is re-sent (6 h).
+     - **Spaces founded before protocol 26** do not grant `SEND_DIRECT_MESSAGES` to everyone (their
+       stored role table predates the bit), so requests through them need an owner to turn it on.
+     - **Carrier metadata:** route members see envelope sizes and times, and which envelopes share
+       a tag within one UTC day on one route; a gossip neighbour sees which endpoint first sent an
+       envelope (docs/direct-messages.md §7).
+     - **The direct lane can be flushed.** A route member can fill the anonymous 8 MiB per-space
+       lane with junk that carries valid proofs and push out every pending envelope (oldest
+       first), and can make every member try up to 16 X-Wing decapsulations per Request-lane
+       envelope. Envelopes already ride gossip, so one is at most 256 KiB; a per-neighbour rate
+       limit or a fair share per source endpoint would bound this. Live delivery and the relay
+       folder are not affected by the lane (the folder has its own cap, `max_mb`).
+     - **K never rotates.** A device removed from the conversation (revoked, stolen) keeps the
+       key, so it can still compute the daily tags and the borrowed folder's names and keep
+       seeing sizes and timing (not content: the MLS group moved on) for the conversation's life.
+       Rotating K needs a new conversation id or a K carried in the group context.
+     - **Previous-epoch proofs.** A member just removed from a route space can still make valid
+       carrier proofs under the previous epoch's key until the next commit (the same grace as
+       signals); it can only spend carrier buffer space.
+     - **The other party can welcome our new linked device.** When a sibling asks to join, the
+       other party may add it before one of our devices does; it then joins the right group
+       (the context names only the two accounts) but may briefly miss our other devices' view.
+       No third party can get in.
+     - **The anonymous envelope writer lives as long as the link**, and its uploads go up in the
+       same job as the device's own frames, so folder timestamps can still tie them together. A
+       fresh writer per envelope and a separate, jittered upload would hide it.

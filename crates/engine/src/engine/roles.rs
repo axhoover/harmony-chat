@@ -41,6 +41,10 @@ impl<S: EngineStore> Engine<S> {
         if self.deleted.contains_key(space) {
             return false;
         }
+        // A direct conversation carries messages only (no channels, roles, ...).
+        if self.is_direct(space) && !super::direct::allowed_in_direct(content) {
+            return false;
+        }
         let table = self.role_table(space);
         // A moderator's removal also needs a higher rank than the post's author.
         if let Content::Moderate {

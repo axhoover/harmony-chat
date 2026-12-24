@@ -21,7 +21,8 @@ use harmony_core_types::{IdentityId, SpaceId};
 use harmony_relay::{
     frame_relay, AppliedBatch, BufferedFrame, CatchUpCursor, FrameKind, Relay, RelayInstance,
     RelayMsg, StoreForwardError, DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE, DEFAULT_TTL_MS,
-    MAX_CATCH_UP_BATCH_FRAMES, MAX_CATCH_UP_CURSORS,
+    DIRECT_TTL_MS, MAX_BUFFERED_DIRECT_BYTES_PER_SPACE, MAX_CATCH_UP_BATCH_FRAMES,
+    MAX_CATCH_UP_CURSORS,
 };
 use harmony_store::RedbStore;
 
@@ -123,6 +124,7 @@ fn batch(
         frames: seqs
             .iter()
             .map(|&seq| BufferedFrame {
+                direct: false,
                 seq,
                 bytes: vec![(seq & 0xff) as u8],
             })
@@ -1216,4 +1218,67 @@ fn a_far_behind_peer_catches_up_through_a_gossip_sized_budget() {
         batches >= 2_000 / 4,
         "about four 900-byte frames per window"
     );
+}
+
+// Direct lane: envelopes carried through a space for a direct conversation.
+
+#[test]
+fn direct_envelopes_are_served_in_order_and_kept_apart_on_replay() {
+    let ch = space();
+    let a = IdentityId([1; 32]);
+    let mut server = relay();
+    server.observe(&ch, &a, 0, FrameKind::App, vec![1]);
+    server.observe_direct(&ch, 0, vec![2]);
+    server.observe(&ch, &a, 0, FrameKind::Commit, vec![3]);
+    server.observe_direct(&ch, 0, vec![4]);
+
+    let served = serve_all(&server, &ch).expect("served");
+    let RelayMsg::CatchUpBatch { frames, .. } = &served else {
+        panic!("a batch");
+    };
+    let flags: Vec<(u64, bool)> = frames.iter().map(|f| (f.seq, f.direct)).collect();
+    assert_eq!(flags, vec![(1, false), (2, true), (3, false), (4, true)]);
+
+    let mut client = relay();
+    let applied = client.apply_batch(served).expect("apply");
+    assert_eq!(applied.frames, vec![vec![1], vec![3]]);
+    assert_eq!(applied.direct, vec![vec![2], vec![4]]);
+}
+
+#[test]
+fn direct_envelopes_ignore_acks_and_live_for_their_own_ttl() {
+    let ch = space();
+    let a = IdentityId([1; 32]);
+    let mut relay = relay();
+    relay.observe_direct(&ch, 0, vec![9]);
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![1]);
+    // The only roster member acked past everything: its own frame goes, the
+    // envelope (which nobody acks) stays.
+    let rosters = HashMap::from([(ch.clone(), vec![a.clone()])]);
+    assert_eq!(relay.prune(1_000, &rosters), 1);
+    assert_eq!(batch_seqs(&serve_all(&relay, &ch)), vec![1]);
+    // Past the space TTL it is still there; past the direct TTL it is gone.
+    assert_eq!(relay.prune(DEFAULT_TTL_MS + 1, &rosters), 0);
+    assert_eq!(relay.prune(DIRECT_TTL_MS + 1, &rosters), 1);
+    assert!(serve_all(&relay, &ch).is_none());
+    assert_eq!(relay.buffered_direct_bytes(&ch), 0);
+}
+
+#[test]
+fn the_direct_lane_has_its_own_budget() {
+    let ch = space();
+    let a = IdentityId([1; 32]);
+    let mut relay = relay();
+    relay.set_max_buffered_bytes(10);
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![0; 8]);
+    let big = MAX_BUFFERED_DIRECT_BYTES_PER_SPACE / 2 + 1;
+    relay.observe_direct(&ch, 0, vec![1; big]);
+    relay.observe_direct(&ch, 0, vec![2; big]);
+    // The second envelope pushed the first out; the space's own frame stayed.
+    assert_eq!(relay.buffered_direct_bytes(&ch), big);
+    assert_eq!(relay.buffered_bytes(&ch), 8);
+    assert_eq!(batch_seqs(&serve_all(&relay, &ch)), vec![1, 3]);
+    // And the space's cap never evicts an envelope.
+    relay.observe(&ch, &a, 0, FrameKind::App, vec![0; 8]);
+    assert_eq!(relay.buffered_direct_bytes(&ch), big);
 }

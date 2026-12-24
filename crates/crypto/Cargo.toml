@@ -26,6 +26,9 @@ harmony-sig.workspace = true
 # so the media-plane SFrame key bridge (`harmony-media-keys`) never copies raw
 # group key material into a long-lived buffer. Pinned EXACT to the lock.
 zeroize = "=1.9.0"
+# The direct seal (`direct.rs`) reads our own leaf's HPKE key pair from the
+# provider's storage, which OpenMLS serializes with serde.
+serde.workspace = true
 # TODO(integration): `cargo add openmls openmls_rust_crypto`.
 # If you switch the channel model to Signal Sender Keys instead of MLS, this is
 # the ONLY crate that should need to change. See CLAUDE.md.

@@ -283,6 +283,10 @@ fn PrivacySection() -> Element {
     let settings = ui.settings.read().clone();
     let account_hex = profile::identity_hex(&session.me);
     let mut copied = use_signal(|| false);
+    let spaces = ui.spaces.read().clone();
+    let mut blocked: Vec<harmony_core_types::IdentityId> =
+        crate::direct::blocked_now(ui).into_iter().collect();
+    blocked.sort();
     rsx! {
         SectionBlock { section: Section::Privacy,
             Row { id: "privacy-typing",
@@ -308,6 +312,58 @@ fn PrivacySection() -> Element {
                             value: "{key}",
                             selected: settings::lifetime_key(settings.message_lifetime_ms) == key,
                             "{label}"
+                        }
+                    }
+                }
+            }
+            Block { id: "privacy-dm-requests",
+                if spaces.is_empty() {
+                    p { class: "settings-hint", "Join a space first." }
+                } else {
+                    ul { class: "dm-settings-list",
+                        for space in spaces {
+                            {
+                                let key = space.to_hex();
+                                let allowed = !settings.dm_closed_spaces.contains(&key);
+                                let name = crate::space_label(ui, &space);
+                                let control = format!("{}-{key}", ctl("privacy-dm-requests"));
+                                rsx! {
+                                    li { key: "{key}",
+                                        input {
+                                            id: "{control}",
+                                            r#type: "checkbox",
+                                            checked: allowed,
+                                            onchange: move |e| crate::direct::set_requests_from(ui, &space, e.checked()),
+                                        }
+                                        label { r#for: "{control}", "{name}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Block { id: "privacy-blocked",
+                if blocked.is_empty() {
+                    p { class: "settings-hint", "You haven't blocked anyone." }
+                } else {
+                    ul { class: "dm-settings-list",
+                        for who in blocked {
+                            {
+                                let key = profile::identity_hex(&who);
+                                let name = crate::roles_ui::display_name(ui, &who);
+                                rsx! {
+                                    li { key: "{key}",
+                                        span { class: "dm-settings-name", "{name}" }
+                                        button {
+                                            class: "btn-ghost",
+                                            "aria-label": "Unblock {name}",
+                                            onclick: move |_| crate::direct::unblock(ui, who.clone()),
+                                            "Unblock"
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }

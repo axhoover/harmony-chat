@@ -14,6 +14,7 @@ file references (`crate/src/file.rs`) point at the code that backs each claim. D
 | [Identity v2](identity.md) | Accounts with per-device keys, device linking and revocation, recovery phrase and pre-rotation; hybrid Ed25519 + ML-DSA-44 keys. |
 | [Trust model](trust-model.md) | Actors, trust boundaries, assumptions, what each party can and cannot do, and the open security findings. |
 | [Releases and in-app updates](releasing.md) | How a version is built, signed and published, how an installed app verifies and installs it, and what that trusts. |
+| [Direct messages](direct-messages.md) | How a conversation between two people who share a space (or a note to self) rides that space's peers, what a request is, and what carriers learn. |
 | [Core architecture (proposed)](core-architecture.md) | The target design for the core (op log, signal lane, read-model crate, runner services, spaces) and the PR-by-PR migration plan. |
 
 These complement, and do not replace, the existing top-level documents:

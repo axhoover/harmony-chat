@@ -455,7 +455,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 25) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 26) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -466,7 +466,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 15: the relay file buffer limits `DepotConfig::{media_mb, media_file_mb}` in the stored group context; 14: relay joins (`JoinTicket.{relay, topic_check}`, relay-routed mailbox Welcomes and pending-add routes); 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
+  any change to `Message`/`Content` (stored as postcard). (= 15 still: direct conversations added only new rows, and `decode_space_context` reads a stored context that predates `SpaceContext.direct` as `None`; 15: the relay file buffer limits `DepotConfig::{media_mb, media_file_mb}` in the stored group context; 14: relay joins (`JoinTicket.{relay, topic_check}`, relay-routed mailbox Welcomes and pending-add routes); 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
   `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
@@ -688,6 +688,30 @@ that still binds new work:
   references, stream it into the blob store (`IrohTransport::import_blob_stream`), keep it
   only if its BLAKE3 hash matches, and delete one that fails (a former member still has the
   seal key). Avatar/file bytes still never ride gossip, store-and-forward or a record.
+- **Direct messages ride SHARED SPACES (protocol 26, docs/direct-messages.md, DEFERRED.md #123).**
+  Only between accounts that share a space (Alex, 2026-12-24); a note to self is the one-account
+  case. A conversation is its own MLS group: a space whose `SpaceContext.direct` names its
+  accounts. That context never changes (`authorize_context_change` refuses), only the parties'
+  devices may commit, be added or be removed (`authorize_commit`), and nobody joins by invite.
+  It has NO gossip topic: every frame of it (`Engine::route_direct`, which the runner calls on
+  every effect `drain` parks for a conversation) rides a `TAG_DIRECT`=0x03 ENVELOPE on up to 3
+  route spaces both accounts are in, with a proof MAC under the route's per-epoch exporter
+  `"harmony direct carrier v1"` (members only; checked before a carrier buffers it in the
+  relay's DIRECT LANE: memory, 14 days, 8 MiB per space, apart from the space's buffer). The
+  body is sealed under the conversation key K (requester-chosen, never in a route space's
+  clear) behind a daily per-route tag. First contact is a REQUEST sealed to the recipient's
+  LEAF keys in a route space (`SpaceGroup::seal_direct`) and needs `SEND_DIRECT_MESSAGES`
+  (bit 17) there, checked by both sides; accept creates the group and Welcomes the requester.
+  Linked devices learn conversations from SIBLING notices and are added only by a device of
+  their own account. No shared space left: frames wait in the record's outbox
+  (`DirectWaiting`) and go when there is one again (Alex chose this "pause", 2026-12-24).
+  `RunnerHandle::spaces` leaves conversations out; they get no beats or catch-up of their own.
+  With a relay on a route, envelopes are also uploaded to that folder, and an active conversation
+  BORROWS that relay under keys derived from K (`Engine::direct_relay`; its own directory, acks and
+  file buffer), so messages and files reach someone who is never online with anyone. An envelope
+  whose route epoch we no longer hold a carrier key for is read if it is ours, never carried on.
+  Never give a conversation a topic of its own or put K, a request or a body anywhere a route
+  member can read it.
 - **Offline invites: several contacts, durable joins, a Welcome mailbox (#8).** An invite link is
   `Invite { version, space, secret, name, contacts, relay, topic_check }`: our address plus up to 3 recently learned members
   (`RunnerHandle::invite_contacts`, `MAX_INVITE_CONTACTS`). Any member admits a joiner on its own, so

@@ -97,6 +97,10 @@ pub(crate) fn permission_text(name: &str) -> (&'static str, &'static str) {
             "Remove lower-ranked members' messages, and pin messages.",
         ),
         "send_messages" => ("Send messages", "Post and edit messages."),
+        "send_direct_messages" => (
+            "Send message requests",
+            "Ask other members of this space to start a direct conversation.",
+        ),
         "add_reactions" => ("Add reactions", "React to messages."),
         "attach_files" => ("Attach files", "Attach files and images to messages."),
         "add_emoji" => ("Add emoji", "Add custom emoji to the space."),

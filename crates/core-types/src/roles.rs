@@ -83,6 +83,10 @@ impl Permissions {
     /// Ban a lower-ranked account (removing its devices and keeping it out of
     /// the space until unbanned), and lift any ban.
     pub const BAN_MEMBERS: Permissions = Permissions(1 << 16);
+    /// Ask another member of this space to start a direct conversation
+    /// (docs/direct-messages.md). Checked by the RECIPIENT on each request that
+    /// arrives through this space; conversations already started are not affected.
+    pub const SEND_DIRECT_MESSAGES: Permissions = Permissions(1 << 17);
 
     /// What a member with no role may do in a new space: take part, not manage.
     pub const DEFAULT_EVERYONE: Permissions = Permissions(
@@ -91,12 +95,13 @@ impl Permissions {
             | Self::ATTACH_FILES.0
             | Self::ADD_EMOJI.0
             | Self::CREATE_INVITES.0
-            | Self::JOIN_CALLS.0,
+            | Self::JOIN_CALLS.0
+            | Self::SEND_DIRECT_MESSAGES.0,
     );
 
     /// Every permission this build knows AND ENFORCES, with its stable name, in
     /// display order. A permission is added here only together with its check.
-    pub const NAMED: [(Permissions, &'static str); 15] = [
+    pub const NAMED: [(Permissions, &'static str); 16] = [
         (Self::ADMINISTRATOR, "administrator"),
         (Self::MANAGE_SPACE, "manage_space"),
         (Self::MANAGE_ROLES, "manage_roles"),
@@ -112,6 +117,7 @@ impl Permissions {
         (Self::ADD_EMOJI, "add_emoji"),
         (Self::CREATE_INVITES, "create_invites"),
         (Self::JOIN_CALLS, "join_calls"),
+        (Self::SEND_DIRECT_MESSAGES, "send_direct_messages"),
     ];
 
     /// Whether every bit of `other` is set here.

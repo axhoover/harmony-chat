@@ -226,6 +226,11 @@ impl LoopState {
         let now = Instant::now();
         self.load_join_tickets(engine);
         for space in engine.joining_spaces() {
+            // A direct conversation's join rides envelopes (the engine re-sends
+            // it), not invite contacts or a join folder.
+            if engine.is_direct(&space) {
+                continue;
+            }
             self.start_depot_join(engine, &space);
             let contacts = self.load_persisted_peers(engine, &space);
             for peer in &contacts {

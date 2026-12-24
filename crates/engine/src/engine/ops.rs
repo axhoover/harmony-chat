@@ -49,6 +49,17 @@ impl<S: EngineStore> Engine<S> {
             return Err(EngineError::UnsendableContent(*kind));
         }
         content.validate()?;
+        if self.is_direct(space) {
+            if !direct::allowed_in_direct(&content) {
+                return Err(EngineError::NotInDirect);
+            }
+            // Not accepted yet: the message rides the request.
+            if !matches!(self.spaces.get(space), Some(SpaceEntry::Active(_))) {
+                return self.batched(|engine| {
+                    engine.send_request_item(space, content, lifetime_ms, now_ms)
+                });
+            }
+        }
         self.check_permitted(space, &content)?;
         if let Content::Call(CallEvent::Join(channel)) = &content {
             if !self.is_voice_channel(space, channel)? {

@@ -49,6 +49,8 @@ pub(crate) enum Modal {
     AddSpace,
     /// The Discover dialog: spaces shared in your spaces (`discover.rs`).
     Discover,
+    /// The New message dialog: pick someone you share a space with (`direct.rs`).
+    NewMessage,
 }
 
 /// An open right-click context menu on a space in the rail: which space and
@@ -235,6 +237,9 @@ pub(crate) enum SendStatus {
     /// Could not reach any connected peer (e.g. severed after reconnect). Rendered
     /// with a "failed" affordance plus Resend / Delete actions.
     Failed,
+    /// A direct message held on this device because the two people share no space
+    /// right now (`EngineEvent::DirectWaiting`); it goes out once they do.
+    Waiting,
 }
 
 /// Fetch state of a file attachment whose bytes we do not yet hold locally.
@@ -269,6 +274,10 @@ pub(crate) struct Ui {
     /// Each space's context (name, description, invites, approvals; DEFERRED.md
     /// #117), from `SpaceContextChanged` and seeded at startup.
     pub(crate) contexts: Signal<HashMap<SpaceId, harmony_core_types::SpaceContext>>,
+    /// Every direct conversation and message request, by conversation id
+    /// (`direct.rs`). A conversation is a space of its own, so its messages, model
+    /// and unread counts live in the per-space maps, but it is NEVER in `spaces`.
+    pub(crate) directs: Signal<HashMap<SpaceId, harmony_runner::DirectSummary>>,
     /// Each space's relay health (`EngineEvent::DepotStatusChanged`, docs/relay.md).
     pub(crate) depot_status: Signal<HashMap<SpaceId, harmony_engine::DepotStatus>>,
     /// The name an invite link suggested for a space we are still joining (shown
