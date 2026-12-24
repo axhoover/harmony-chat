@@ -6830,8 +6830,8 @@ html[data-platform="ios"] .dm-avatar { width: 32px; height: 32px; }
 /* iPhone swipes (touch.rs): the feed leaves sideways moves to the script, and a
    message being swiped left for a reply follows the finger a little. */
 html[data-platform="ios"] .feed { touch-action: pan-y; }
-.msg-line.swipe-reply { transition: none; }
-.msg-line.swipe-settle { transition: transform .15s ease; }
+.swipe-reply { transition: none; }
+.swipe-settle { transition: transform .15s ease; }
 @media (prefers-reduced-motion: reduce) {
-  .msg-line.swipe-settle { transition: none; }
+  .swipe-settle { transition: none; }
 }

@@ -32,18 +32,24 @@ pub(crate) const SWIPE_JS: &str = r#"
   const ignored = (t) => !(t instanceof Element) || !!t.closest(
     "input, textarea, select, pre, table, [role=dialog], [role=alertdialog], " +
     ".modal-scrim, .context-menu-scrim, .participant-screen, .msg-toolbar");
-  const settle = (line) => {
-    if (!line) return;
-    line.classList.remove("swipe-reply");
-    line.classList.add("swipe-settle");
-    line.style.transform = "";
-    setTimeout(() => line.classList.remove("swipe-settle"), 200);
+  const settle = (el) => {
+    if (!el) return;
+    el.classList.remove("swipe-reply");
+    el.classList.add("swipe-settle");
+    el.style.transform = "";
+    setTimeout(() => el.classList.remove("swipe-settle"), 200);
   };
   const api = {
     start(x, y, target) {
       s = null;
       if (ignored(target)) return;
-      s = { x, y, axis: null, line: target.closest(".feed .msg-line") };
+      const line = target.closest(".feed .msg-line");
+      // What follows the finger: the line, or its whole group when it is the
+      // group's first line (so the text never slides over the avatar).
+      let moving = line;
+      const group = line && line.closest(".msg-group");
+      if (group && group.querySelector(".msg-line") === line) moving = group;
+      s = { x, y, axis: null, line, moving };
     },
     move(x, y) {
       if (!s) return;
@@ -53,17 +59,17 @@ pub(crate) const SWIPE_JS: &str = r#"
       }
       const shell = document.querySelector(".shell");
       const drawer = shell && (shell.classList.contains("nav-open") || shell.classList.contains("members-open"));
-      if (s.axis === "h" && s.line && dx < 0 && !drawer) {
-        s.line.classList.add("swipe-reply");
-        s.line.style.transform = "translateX(" + Math.max(dx, -FOLLOW) + "px)";
+      if (s.axis === "h" && s.moving && dx < 0 && !drawer) {
+        s.moving.classList.add("swipe-reply");
+        s.moving.style.transform = "translateX(" + Math.max(dx, -FOLLOW) + "px)";
       }
     },
     // Returns what the swipe did (for tests): "reply", "back", "close" or null.
     end(x, y) {
       if (!s) return null;
-      const { x: x0, axis, line } = s;
+      const { x: x0, axis, line, moving } = s;
       s = null;
-      settle(line);
+      settle(moving);
       const dx = x - x0;
       if (axis !== "h" || Math.abs(dx) < DISTANCE) return null;
       const shell = document.querySelector(".shell");
@@ -82,7 +88,7 @@ pub(crate) const SWIPE_JS: &str = r#"
       }
       return null;
     },
-    cancel() { if (s) settle(s.line); s = null; },
+    cancel() { if (s) settle(s.moving); s = null; },
   };
   window.__harmonySwipe = api;
   const point = (e) => e.changedTouches && e.changedTouches[0];
@@ -122,8 +128,9 @@ mod tests {
             ("class: \"feed\"", main),
             ("nav-open", main),
             ("members-open", main),
-            (".msg-line.swipe-reply", css),
-            (".msg-line.swipe-settle", css),
+            ("class: \"msg-group\"", main),
+            (".swipe-reply {", css),
+            (".swipe-settle {", css),
             ("html[data-platform=\"ios\"] .feed { touch-action: pan-y; }", css),
         ] {
             assert!(source.contains(class), "missing {class}");
@@ -137,6 +144,7 @@ mod tests {
             "members-open",
             "swipe-reply",
             "swipe-settle",
+            ".msg-group",
         ] {
             assert!(SWIPE_JS.contains(name), "script lost {name}");
         }
