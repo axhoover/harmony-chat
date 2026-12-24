@@ -167,6 +167,8 @@ mod screen;
 mod share_picker;
 mod space_admin;
 mod state;
+#[cfg(target_os = "linux")]
+mod video_stream;
 use crate::file_asset::FileAssets;
 use crate::helpers::*;
 use crate::icons::{Icon, IconName};
@@ -297,6 +299,13 @@ fn App() -> Element {
         use_asset_handler("harmony-file", move |request, responder| {
             file_asset::serve(&assets, &request, responder);
         });
+    }
+    // Linux plays <video> previews from a loopback stream instead (WebKitGTK cannot play
+    // media from a custom scheme; see `video_stream`). Started once; a no-op elsewhere.
+    #[cfg(target_os = "linux")]
+    {
+        let assets = file_assets.clone();
+        use_hook(move || video_stream::start(assets));
     }
     // Give the handler the live session's runner handle once a session unlocks (covers
     // every session-set path; idempotent). Re-runs when `session` changes.
@@ -5846,7 +5855,7 @@ fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
         }
         if file.is_video() {
             return rsx! {
-                video { class: "file-video", controls: true, "aria-label": "{file.name}", src: file_asset::file_src(&hash, &file.mime, file.size) }
+                video { class: "file-video", controls: true, "aria-label": "{file.name}", src: file_asset::video_src(&hash, &file.mime, file.size) }
             };
         }
         // Everything else: a card whose native Save… streams the blob to disk in

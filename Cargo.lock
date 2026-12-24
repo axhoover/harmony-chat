@@ -3352,6 +3352,7 @@ dependencies = [
  "postcard",
  "pulldown-cmark",
  "qrcode",
+ "rand_core 0.6.4",
  "reqwest",
  "rfd",
  "rustls",
