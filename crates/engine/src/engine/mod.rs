@@ -1052,6 +1052,19 @@ impl<S: EngineStore> Engine<S> {
             .collect()
     }
 
+    /// The spaces whose stored group no longer seats this device: a commit that
+    /// removed us was applied, but the host never left (it stopped first, or an
+    /// older build applied it). The host leaves each one quietly at startup.
+    pub fn removed_spaces(&self) -> Vec<SpaceId> {
+        self.spaces
+            .iter()
+            .filter_map(|(id, entry)| match entry {
+                SpaceEntry::Active(a) if !a.group.is_active() => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// The cached display profile for `identity`, or `None` if we have never
     /// received (or set, for ourselves) one. Read-through to the durable
     /// [`ProfileStore`]; a store read error surfaces as `None` (the UI falls back

@@ -1794,6 +1794,41 @@ async fn profile_propagates_over_the_wire() {
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
 
+/// A member who set a profile BEFORE someone joined is still named for the joiner.
+/// Found in the multi-instance GUI test: the admitter's re-announce at add-finalize
+/// went out before the joiner was on the topic, and the dedup mark then counted the
+/// joiner as reached, so a newcomer saw the admitter as a hex id indefinitely.
+#[tokio::test]
+async fn a_joiner_learns_existing_members_profiles() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = space();
+    timeout(T, found(&a.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(
+        T,
+        a.handle
+            .set_profile("alice".into(), "#ff8800".into(), String::new()),
+    )
+    .await
+    .expect("a set_profile timeout")
+    .expect("a set_profile ok");
+    timeout(T, join(&b.handle, &ch, vec![a.handle.local_peer_addr()]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut b_events, "B learns A's profile after joining", |e| {
+        is_profile(e, &a.id, "alice")
+    })
+    .await;
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+}
+
 // =============================================================================
 // 7. ADDITIVE HANDLE READS/KNOBS (spaces + set_ttl_ms)
 // =============================================================================

@@ -593,6 +593,13 @@ impl SpaceGroup {
         u32::try_from(self.group.members().count()).unwrap_or(u32::MAX)
     }
 
+    /// Whether this device still has a leaf here. `false` once we merged a commit
+    /// that removed us (a kick, a ban, a revocation): the group can then neither
+    /// send nor read anything new.
+    pub fn is_active(&self) -> bool {
+        self.group.is_active()
+    }
+
     /// Whether ANY device of `identity` has a leaf in this group.
     ///
     /// The engine uses this to tell a RECONNECTING member apart from a NEW joiner.

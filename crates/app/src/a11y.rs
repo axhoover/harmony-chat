@@ -754,6 +754,49 @@ mod tests {
         }
     }
 
+    /// Every rule is closed before the next one opens. The stylesheet uses no
+    /// CSS nesting, so a style rule opened inside another style rule is a missing
+    /// `}`. Found in the multi-instance GUI test: one unclosed `.btn-accent.danger`
+    /// nested every rule after it (the Roles dialog, the Space settings blocks)
+    /// under that selector, so none of them applied.
+    #[test]
+    fn every_css_rule_is_closed_before_the_next_opens() {
+        let css = css();
+        // One entry per open block: is it an at-rule (`@media`, `@supports`, ...)?
+        let mut open: Vec<bool> = Vec::new();
+        let mut header = String::new();
+        for (n, line) in css.lines().enumerate() {
+            for ch in line.chars() {
+                match ch {
+                    '{' => {
+                        let at_rule = header.trim_start().starts_with('@');
+                        assert!(
+                            at_rule || open.last() != Some(&false),
+                            "main.css:{}: `{}` opens inside an unclosed style rule \
+                             (a missing `}}`?)",
+                            n + 1,
+                            header.trim()
+                        );
+                        open.push(at_rule);
+                        header.clear();
+                    }
+                    '}' => {
+                        assert!(open.pop().is_some(), "main.css:{}: stray `}}`", n + 1);
+                        header.clear();
+                    }
+                    ';' if open.last() != Some(&true) => header.clear(),
+                    _ => header.push(ch),
+                }
+            }
+            header.push('\n');
+        }
+        assert!(
+            open.is_empty(),
+            "main.css ends with {} unclosed block(s)",
+            open.len()
+        );
+    }
+
     #[test]
     fn theme_contrast_meets_wcag_aa_in_every_palette() {
         check("dark", &palette("[data-theme=\"system\"] {"));

@@ -360,6 +360,48 @@ fn commit_is_retained_for_a_quiet_roster_member() {
     );
 }
 
+// 6c. QUIET-MEMBER APPLICATION RETENTION: the same rule for application frames.
+//     Found in the multi-instance GUI test: with only originators counted, a lone
+//     founder's frames were collectable at once (it was the only originator), so a
+//     newcomer's catch-up found none of the profile announces and messages sent
+//     between its add and its own first frame, and a quiet member lost what was
+//     sent while it was offline.
+#[test]
+fn app_frames_are_retained_for_a_quiet_roster_member() {
+    let ch = space();
+    let a = IdentityId([1; 32]); // the founder, the only talker so far
+    let b = IdentityId([2; 32]); // just added, has not originated yet
+    let mut rosters = HashMap::new();
+    rosters.insert(ch.clone(), vec![a.clone(), b.clone()]);
+
+    let mut r = relay();
+    r.observe(&ch, &a, 0, FrameKind::Commit, b"add b".to_vec()); // seq 1
+    r.observe(&ch, &a, 0, FrameKind::App, b"a's profile".to_vec()); // seq 2
+    r.observe(&ch, &a, 0, FrameKind::App, b"a: hi".to_vec()); // seq 3
+    r.prune(1_000, &rosters);
+    assert_eq!(
+        batch_seqs(&serve_all(&r, &ch)),
+        vec![1, 2, 3],
+        "B has acked nothing yet, so everything A sent stays for B's catch-up"
+    );
+
+    // Once B originates (acking past them), A's frames are collectable; B's own
+    // frame stays until A acks past it in turn.
+    r.observe(&ch, &b, 0, FrameKind::App, b"b's profile".to_vec()); // seq 4
+    r.prune(1_000, &rosters);
+    assert_eq!(
+        batch_seqs(&serve_all(&r, &ch)),
+        vec![4],
+        "A's frames are acked by all; B's waits for A"
+    );
+
+    // Without a roster the best-effort originator rule still applies.
+    let mut no_roster = relay();
+    no_roster.observe(&ch, &a, 0, FrameKind::App, b"a1".to_vec());
+    no_roster.prune(1_000, &no_rosters());
+    assert!(batch_seqs(&serve_all(&no_roster, &ch)).is_empty());
+}
+
 // 7. RESTART: persisted cursors survive a store reopen, in most-recently-used
 //    order, so a rejoining peer requests only the tail from each responder.
 #[test]

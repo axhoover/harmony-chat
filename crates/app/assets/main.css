@@ -5388,7 +5388,7 @@ kbd {
   gap: 10px;
 }
 .btn-accent.danger {
-  background: var(--danger);
+  background: var(--danger-bg);
 }
 /* ---- Roles dialog (roles_ui.rs) ---------------------------------------- */
 .modal.roles-modal {

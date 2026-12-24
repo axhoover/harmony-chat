@@ -990,6 +990,25 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 show_notice(ui, format!("{by} deleted the space {name}."));
             }
         }
+        // Someone removed us (a kick or a ban): the runner leaves the space
+        // quietly and its `SpaceLeft` clears it; say why it went away.
+        if let EngineEvent::RemovedFromSpace { space, by } = &event {
+            if ui.spaces.peek().contains(space) {
+                let name = space_label(ui, space);
+                show_notice(
+                    ui,
+                    match by {
+                        Some(by) => {
+                            format!(
+                                "{} removed you from {name}.",
+                                roles_ui::display_name(ui, by)
+                            )
+                        }
+                        None => format!("You were removed from {name}."),
+                    },
+                );
+            }
+        }
         match event {
             EngineEvent::MessageReceived(message) => {
                 let space = message.space.clone();
@@ -1706,7 +1725,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             EngineEvent::DeviceSignedOut => ui.account_alert.set(Some(AccountAlert::SignedOut)),
             // Another of our devices left a space: the runner leaves it here too and
             // the resulting `SpaceLeft` clears the UI.
-            EngineEvent::AccountLeftSpace(_) => {}
+            EngineEvent::AccountLeftSpace(_) | EngineEvent::RemovedFromSpace { .. } => {}
         }
     }
 }
@@ -6545,18 +6564,25 @@ fn AddSpaceModal() -> Element {
                 {
                     Ok(()) => {
                         // A fresh join waits for a member to admit us (DEFERRED.md
-                        // #8): list it as pending until `SpaceJoined` arrives.
-                        if !ui.spaces.peek().contains(&space) {
+                        // #8): list it as pending until `SpaceJoined` arrives, and
+                        // show Home, which explains the wait (and a refusal) and
+                        // offers Cancel. Selecting the pending space would show an
+                        // empty space with a composer that cannot send.
+                        if ui.spaces.peek().contains(&space) {
+                            select_space(ui, space);
+                        } else {
                             if !inv.name.is_empty() {
                                 ui.join_names.write().insert(space.clone(), inv.name);
                             }
                             ui.join_status.write().remove(&space);
-                            let mut pending = ui.joining.write();
-                            if !pending.contains(&space) {
-                                pending.push(space.clone());
+                            {
+                                let mut pending = ui.joining.write();
+                                if !pending.contains(&space) {
+                                    pending.push(space.clone());
+                                }
                             }
+                            ui.selected.set(None);
                         }
-                        select_space(ui, space);
                         ui.modal.set(Modal::None);
                     }
                     Err(e) => {

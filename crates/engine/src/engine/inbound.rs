@@ -122,11 +122,11 @@ impl<S: EngineStore> Engine<S> {
         for space in settle_ready {
             self.resolve_passive_settle(&space, now_ms, &mut step)?;
         }
-        // Hand the relay the CURRENT roster of every active space so commit
-        // retention can hold a commit until EVERY member (even one that joined but
-        // never originated) has acked past it — only the TTL reaps a vanished
-        // member. The roster crosses as plain IdentityIds; the relay never parses
-        // MLS. App-frame retention stays best-effort and ignores the roster.
+        // Hand the relay the CURRENT roster of every active space so retention can
+        // hold a frame (commit or application) until EVERY member (even one that
+        // joined but never originated) has acked past it — only the TTL or the byte
+        // cap reaps a vanished member's backlog. The roster crosses as plain
+        // IdentityIds; the relay never parses MLS.
         let rosters: HashMap<SpaceId, Vec<IdentityId>> = self
             .spaces
             .iter()
@@ -607,11 +607,19 @@ impl<S: EngineStore> Engine<S> {
                             self.apply_presence(space, &sender, true, stamp, now_ms, step);
                         }
                     }
+                    // Profile and account announces are relay-buffered like chat,
+                    // so a newcomer who missed a member's re-announce live (it goes
+                    // out when the member sees the add commit, before the newcomer is
+                    // on the topic) can pull it from whichever member it asks.
                     AppPayload::Profile(record) => {
                         self.handle_profile_record(space, record, &sender, step)?;
+                        self.relay
+                            .observe(space, &sender, now_ms, FrameKind::App, mls);
                     }
                     AppPayload::Account(announce) => {
                         self.handle_account_announce(space, &announce.record, step)?;
+                        self.relay
+                            .observe(space, &sender, now_ms, FrameKind::App, mls);
                     }
                 }
             }
@@ -660,6 +668,9 @@ impl<S: EngineStore> Engine<S> {
                 self.finalize_pending(space, now_ms, step)?;
             }
             LiveAction::Lost { committer, intent } => {
+                if self.removed_us(space, &committer, step)? {
+                    return Ok(());
+                }
                 // `mls` IS the winning foreign commit (crypto returns the inbound
                 // frame verbatim as foreign_commit); buffer it to serve onward.
                 self.observe_commit(space, &committer, now_ms, mls)?;

@@ -78,6 +78,8 @@ To check a published release by hand: download its assets into a folder and run
 | `harmony-update.json` | the update manifest the app reads |
 | `SHA256SUMS`, `THIRD-PARTY-LICENSES.html` | checksums, attribution |
 
+The Linux build runs on a PINNED `ubuntu-24.04` runner, never `ubuntu-latest`: the binary needs the glibc of the machine that built it, and v0.2.2 (built on 26.04) needed glibc 2.43, so it would not start on Ubuntu 24.04 LTS or Debian 13 (a 24.04 build needs glibc 2.39: Debian 12, with 2.36, still cannot run it). Raise the pin only when the oldest Linux we support has the newer glibc (check with `objdump -T usr/bin/harmony | grep -o "GLIBC_[0-9.]*" | sort -V | tail -1` inside the AppImage).
+
 The manifest (`crates/updater/src/manifest.rs`):
 
 ```json
