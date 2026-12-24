@@ -356,6 +356,13 @@ pub(crate) const ENTRIES: &[Entry] = &[
         "screen share quality 720p 1080p",
     ),
     e("video-fps", S::Voice, "Screen-share frame rate", "", "screen share fps frames"),
+    e(
+        "video-auto-watch",
+        S::Voice,
+        "Watch screen shares automatically",
+        "Off: a share shows a Watch button, and nothing is sent to you until you press it.",
+        "screen share watch stream auto automatic bandwidth",
+    ),
     // --- Notifications ---
     e(
         "notify-desktop",

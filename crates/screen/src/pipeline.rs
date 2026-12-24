@@ -42,6 +42,21 @@ impl ScreenEncoder {
         })
     }
 
+    /// Make the next encoded frame a keyframe (a new viewer starts at once).
+    pub fn force_keyframe(&mut self) -> Result<(), ScreenError> {
+        self.encoder.force_keyframe()
+    }
+
+    /// Retune the target bitrate (bits/s) from the next frame on (adaptive quality).
+    pub fn set_bitrate(&mut self, bitrate_bps: u32) -> Result<(), ScreenError> {
+        self.encoder.set_bitrate(bitrate_bps)
+    }
+
+    /// The encoder's current target bitrate (bits/s).
+    pub fn bitrate(&self) -> u32 {
+        self.encoder.config().bitrate_bps
+    }
+
     /// Encode one frame to an fMP4 segment ready to `send_media` and feed straight to a
     /// `SourceBuffer`: a keyframe yields a self-contained `ftyp+moov+moof+mdat`, a P-frame a
     /// `moof+mdat` fragment ([`EncodedSegment::keyframe`] says which). Returns `Ok(None)`

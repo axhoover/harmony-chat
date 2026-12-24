@@ -324,6 +324,7 @@ pub(super) const SIGNAL_VERSION: u8 = 1;
 pub(super) mod signal_kinds {
     pub(in crate::engine) const TYPING: u32 = 4; // postcard(TypingBeat)
     pub(in crate::engine) const STATE: u32 = 5; // postcard(MemberState)
+    pub(in crate::engine) const WATCHING: u32 = 6; // postcard(WatchBeat), protocol v27
 }
 
 /// Encode a [`Signal`] into the body the signal lane seals.
@@ -332,6 +333,7 @@ pub(super) fn encode_signal(signal: &Signal) -> Result<Vec<u8>, EngineError> {
     let (kind, body) = match signal {
         Signal::State(state) => (k::STATE, postcard_body(state)?),
         Signal::Typing(beat) => (k::TYPING, postcard_body(beat)?),
+        Signal::Watching(beat) => (k::WATCHING, postcard_body(beat)?),
     };
     let frame = postcard_body(&AppEnvelope { kind, body })?;
     let mut out = Vec::with_capacity(1 + frame.len());
@@ -352,6 +354,7 @@ pub(super) fn decode_signal(bytes: &[u8]) -> Result<Option<Signal>, EngineError>
     Ok(Some(match envelope.kind {
         k::STATE => Signal::State(decode_body(body)?),
         k::TYPING => Signal::Typing(decode_body(body)?),
+        k::WATCHING => Signal::Watching(decode_body(body)?),
         _ => return Ok(None),
     }))
 }
@@ -643,6 +646,13 @@ mod payload_codec_tests {
                 Signal::Typing(TypingBeat {
                     sent_ms: 42,
                     channel: ChannelId([5; 32]),
+                }),
+            ),
+            (
+                signal_kinds::WATCHING,
+                Signal::Watching(WatchBeat {
+                    sharers: vec![IdentityId([6; 32])],
+                    sent_ms: 43,
                 }),
             ),
         ];

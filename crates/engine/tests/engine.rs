@@ -5780,6 +5780,60 @@ fn typing_beat_is_surfaced_and_not_logged() {
     assert!(b.engine.history(&ch).expect("history").is_empty());
 }
 
+/// A watching beat names the sharers a device watches: the receiver learns whether
+/// it names THEM, from which device, and nothing is logged. Too many sharers is
+/// refused on send.
+#[test]
+fn watching_beat_tells_a_sharer_who_watches() {
+    let ch = space();
+    let mut a = node("alice");
+    let mut b = node("bob");
+    found_and_add(&mut a, &mut b, &ch, 1_000);
+
+    let watching = |step: &EngineStep| {
+        step.events
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::WatchBeat {
+                    space,
+                    identity,
+                    device,
+                    watching_us,
+                    sent_ms,
+                } if *space == ch => Some((identity.clone(), *device, *watching_us, *sent_ms)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let beat = b
+        .engine
+        .send_watching(&ch, std::slice::from_ref(&a.id), 5_000)
+        .expect("watch");
+    let got = deliver_all(&beat, &mut a, &b.id, 5_000);
+    assert_eq!(
+        watching(&got),
+        vec![(b.id.clone(), b.engine.device_id(), true, 5_000)]
+    );
+
+    // Stopping is an empty list: still from bob's device, no longer naming alice.
+    let stop = b.engine.send_watching(&ch, &[], 6_000).expect("stop");
+    let got = deliver_all(&stop, &mut a, &b.id, 6_000);
+    assert_eq!(
+        watching(&got),
+        vec![(b.id.clone(), b.engine.device_id(), false, 6_000)]
+    );
+    assert!(a.engine.history(&ch).expect("history").is_empty());
+
+    let many: Vec<IdentityId> = (0..=harmony_core_types::MAX_WATCHED_SHARES as u8)
+        .map(|n| IdentityId([n; 32]))
+        .collect();
+    assert!(matches!(
+        b.engine.send_watching(&ch, &many, 7_000),
+        Err(EngineError::TooManyWatched(_))
+    ));
+}
+
 // === Signal lane ===
 
 /// Beats ride the signal lane: tagged `TAG_SIGNAL`, delivered as events, and never

@@ -181,6 +181,7 @@ mod space_admin;
 mod state;
 #[cfg(target_os = "linux")]
 mod video_stream;
+mod watching;
 use crate::file_asset::FileAssets;
 use crate::helpers::*;
 use crate::icons::{Icon, IconName};
@@ -265,6 +266,10 @@ fn App() -> Element {
         share_picker: use_signal(|| None),
         screen_sharers: use_signal(HashMap::new),
         screen_last_seen: use_signal(HashMap::new),
+        announced_sharers: use_signal(HashMap::new),
+        watching: use_signal(HashMap::new),
+        watch_choice: use_signal(HashMap::new),
+        share_watchers: use_signal(HashMap::new),
         focused_share: use_signal(|| None),
         fullscreen_share: use_signal(|| None),
         feed_window: use_signal(|| FEED_WINDOW_MESSAGES),
@@ -1298,6 +1303,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ui.sharing.write().remove(&space);
                 ui.screen_sharers.write().remove(&space);
                 ui.screen_last_seen.write().remove(&space);
+                ui.announced_sharers.write().remove(&space);
+                ui.watching.write().remove(&space);
+                ui.watch_choice.write().retain(|(s, _), _| s != &space);
+                ui.share_watchers.write().remove(&space);
                 screen_stopped.retain(|(c, _), _| c != &space);
                 if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&space) {
                     ui.focused_share.set(None);
@@ -1434,6 +1443,17 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 identity,
                 online,
             } => {
+                // Someone who went offline is not sharing any more (their goodbye
+                // may not have said so).
+                if !online
+                    && ui
+                        .announced_sharers
+                        .peek()
+                        .get(&space)
+                        .is_some_and(|s| s.contains(&identity))
+                {
+                    watching::on_share_changed(ui, &space, &identity, false);
+                }
                 // Were they ONLINE before this event? (Read before the insert below.)
                 // Only a genuine online→offline transition surfaces the offline notice;
                 // a first-ever "offline" sighting (e.g. an opening goodbye) does not.
@@ -1573,6 +1593,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 identity,
                 sharing,
             } => {
+                // Watch it (or offer to) per the auto setting; forget a pick on stop.
+                watching::on_share_changed(ui, &space, &identity, sharing);
                 if identity != session.me && ui.calls.peek().contains(&space) {
                     let name = spoken_name(ui, &identity);
                     let text = if sharing {
@@ -1632,6 +1654,16 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // the media connection's RTT (free, no extra traffic) and re-emits it ~every
             // 2 s. Call-scoped + purely local — upsert the latest estimate; the whole map
             // is cleared on end_call / leave.
+            // Consumed by the runner (who watches our share); never forwarded.
+            EngineEvent::WatchBeat { .. } => {}
+            // Who watches OUR share (the sharer's own tile shows how many).
+            EngineEvent::ShareWatchers { space, watchers } => {
+                if watchers.is_empty() {
+                    ui.share_watchers.write().remove(&space);
+                } else {
+                    ui.share_watchers.write().insert(space, watchers);
+                }
+            }
             EngineEvent::PeerRtt {
                 identity, rtt_ms, ..
             } => {
@@ -1682,6 +1714,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     screen_stopped.remove(&key);
                 }
                 let is_self = sender == session.me;
+                // A share we do not watch (any more): its in-flight frames are ignored.
+                if !is_self && !watching::is_watching(ui, &space, &sender) {
+                    continue;
+                }
                 let len = data.len();
                 let id = screen.push(data);
                 let hex = profile::identity_hex(&sender);
@@ -3549,6 +3585,13 @@ fn Participant(
     /// connection). `None` for our own tile or before the first sample; rendered as a
     /// small muted `"45 ms"` label next to the name when present.
     ping: Option<u32>,
+    /// Whether this (remote) participant says it is sharing its screen, watched or not.
+    /// Not watched: the tile offers a Watch button (nothing is sent to us until then).
+    announced: bool,
+    /// Whether we watch this (remote) participant's share.
+    watching: bool,
+    /// On our own tile while we share: how many members watch it.
+    watchers: usize,
 ) -> Element {
     let ui = use_context::<Ui>();
     let tile_class = if speaking {
@@ -3613,7 +3656,13 @@ fn Participant(
                     }
                 }
                 div { class: "participant-name", style: "{a11y::name_style(&color)}",
-                    if sharing { "{name} (you · sharing)" } else { "{name}" }
+                    if sharing && watchers > 0 {
+                        "{name} (you · sharing · {watchers} watching)"
+                    } else if sharing {
+                        "{name} (you · sharing)"
+                    } else {
+                        "{name}"
+                    }
                 }
                 button {
                     class: "{self_mute_class}",
@@ -3637,6 +3686,10 @@ fn Participant(
     let expand_ch = space.clone();
     let menu_id = identity.clone();
     let fs_button_id = identity.clone();
+    let watch_space = space.clone();
+    let watch_id = identity.clone();
+    let unwatch_space = space.clone();
+    let unwatch_id = identity.clone();
     let volume_state = if muted_local {
         Some("muted for you".to_string())
     } else if volume_percent != DEFAULT_VOLUME_PERCENT {
@@ -3648,7 +3701,7 @@ fn Participant(
         &name,
         false,
         speaking,
-        sharing,
+        sharing || announced,
         volume_state.as_deref(),
         ping.map(format_rtt).as_deref(),
     );
@@ -3694,6 +3747,18 @@ fn Participant(
                         onclick: move |e| e.stop_propagation(),
                         ondoubleclick: move |_| toggle_fullscreen_share(ui, fs_remote.clone()),
                     }
+                    // Stop watching: the sharer stops sending to us; the tile goes back
+                    // to the avatar with a Watch button.
+                    button {
+                        class: "screen-expand-btn screen-stop-watch-btn",
+                        title: "Stop watching",
+                        "aria-label": "Stop watching {name}'s screen",
+                        onclick: move |e| {
+                            e.stop_propagation();
+                            watching::choose(ui, &unwatch_space, &unwatch_id, false);
+                        },
+                        Icon { name: IconName::MonitorOff, size: 16 }
+                    }
                     // Fullscreen without a double-click (WCAG 2.1.1 / 2.5.7-style: every
                     // gesture has a plain button).
                     button {
@@ -3727,6 +3792,22 @@ fn Participant(
                     }
                 } else {
                     AvatarCircle { color: color.clone(), initial, avatar }
+                    if announced && !watching {
+                        // Sharing, not watched: nothing of it reaches us until we ask.
+                        button {
+                            class: "screen-watch-btn",
+                            title: "Watch {name}'s screen",
+                            "aria-label": "Watch {name}'s screen",
+                            onclick: move |e| {
+                                e.stop_propagation();
+                                watching::choose(ui, &watch_space, &watch_id, true);
+                            },
+                            Icon { name: IconName::Monitor, size: 14 }
+                            "Watch"
+                        }
+                    } else if announced {
+                        span { class: "screen-watch-pending", "Loading screen…" }
+                    }
                 }
                 if muted_local {
                     span { class: "participant-muted-badge", title: "Muted for you", "aria-hidden": "true",
@@ -4238,6 +4319,15 @@ fn CallView(space: SpaceId) -> Element {
     // Per-participant call pings (keyed by identity), read off the media connection's
     // RTT. Absent for self and until the first ~2 s poll arrives.
     let pings = ui.rtt.read().clone();
+    // Who says they share (watched or not), whose shares we watch, and who watches ours.
+    let announced = ui
+        .announced_sharers
+        .read()
+        .get(&space)
+        .cloned()
+        .unwrap_or_default();
+    let watched = ui.watching.read().get(&space).cloned().unwrap_or_default();
+    let my_watchers = ui.share_watchers.read().get(&space).map_or(0, Vec::len);
     // Who is currently screen-sharing in this space (idle-pruned in the event pump).
     let sharers = ui
         .screen_sharers
@@ -4326,6 +4416,9 @@ fn CallView(space: SpaceId) -> Element {
                                 sharing: is_sharing,
                                 focused: is_focused,
                                 ping,
+                                announced: !is_self && announced.contains(identity),
+                                watching: watched.contains(identity),
+                                watchers: if is_self { my_watchers } else { 0 },
                             }
                         }
                     }

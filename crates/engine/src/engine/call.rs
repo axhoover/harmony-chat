@@ -112,6 +112,25 @@ impl<S: EngineStore> Engine<S> {
         keyframe: bool,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        self.send_media_to(space, track, payload, keyframe, now_ms, None)
+    }
+
+    /// [`Self::send_media`] to an AUDIENCE of devices: `Some(set)` sends the frame
+    /// only to the roster devices in `set` (a screen share goes only to the members
+    /// watching it; voice only to the members of our voice room), `None` to every
+    /// other member. The frame still takes the track's next sequence number, so a
+    /// device left out sees a gap (voice conceals it; a screen viewer waits for the
+    /// next keyframe). An audience with nobody of the roster in it emits nothing and
+    /// spends no SFrame counter. Same staleness guard and errors as [`Self::send_media`].
+    pub fn send_media_to(
+        &mut self,
+        space: &SpaceId,
+        track: TrackId,
+        payload: &[u8],
+        keyframe: bool,
+        now_ms: u64,
+        audience: Option<&BTreeSet<DeviceId>>,
+    ) -> Result<EngineStep, EngineError> {
         // Is the media epoch behind the MLS epoch? (Read first; the borrow of
         // `self.spaces` is released before the best-effort refresh below.)
         let lagging = match self.spaces.get(space) {
@@ -136,7 +155,7 @@ impl<S: EngineStore> Engine<S> {
         active
             .call_keys
             .media
-            .send_frame(track, payload, keyframe, now_ms)?;
+            .send_frame_to(track, payload, keyframe, now_ms, audience)?;
         drain_media(space, &mut active.call_keys, &mut step);
         Ok(step)
     }

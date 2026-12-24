@@ -1078,6 +1078,29 @@ impl IrohTransport {
             .map(|path| path.rtt())
     }
 
+    /// Health of the attested media connection to `to` (round-trip time plus the
+    /// sent/lost packet counters), or `None` without one. Free: read off the QUIC
+    /// connection's own bookkeeping, no extra traffic. The runner diffs successive
+    /// snapshots to tell a congested link (rising loss or queueing delay) from a
+    /// clear one, which drives the screen-share bitrate.
+    pub fn media_link_stats(&self, to: &DeviceId) -> Option<crate::MediaLinkStats> {
+        let connection = lock(&self.media_connections).get(to)?.connection.clone();
+        let rtt = {
+            let paths = connection.paths();
+            paths
+                .iter()
+                .find(|path| path.is_selected())
+                .or_else(|| paths.iter().next())
+                .map(|path| path.rtt())?
+        };
+        let stats = connection.stats();
+        Some(crate::MediaLinkStats {
+            rtt,
+            sent_packets: stats.sent_packets,
+            lost_packets: stats.lost_packets,
+        })
+    }
+
     /// Test-only: number of retained in-flight media send streams to `to` (the
     /// bounded-backpressure invariant). Reachable from the in-crate test module.
     #[cfg(test)]

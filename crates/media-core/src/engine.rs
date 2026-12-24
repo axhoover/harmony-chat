@@ -2,7 +2,7 @@
 //! framing, the injected AEAD, the roster/epoch state, and the per-track receive
 //! buffers together. Pure and deterministic: see the crate docs.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{
     error::MediaCoreError,
@@ -177,7 +177,25 @@ impl<P: FrameProtector> MediaEngine<P> {
         track: TrackId,
         payload: &[u8],
         keyframe: bool,
+        now_ms: u64,
+    ) -> Result<(), MediaCoreError> {
+        self.send_frame_to(track, payload, keyframe, now_ms, None)
+    }
+
+    /// [`Self::send_frame`] to an AUDIENCE: `Some(set)` fans the frame out only to the
+    /// roster peers in `set` (a peer outside the roster is ignored), `None` to the
+    /// whole roster. The frame still takes the track's next `frame_seq`, so a peer left
+    /// out of some frames sees a sequence GAP: a voice receiver conceals it, a screen
+    /// receiver waits for the next keyframe. An audience with no roster peer in it
+    /// protects nothing and enqueues nothing (the SFrame counter is not spent), but
+    /// still consumes the `frame_seq`.
+    pub fn send_frame_to(
+        &mut self,
+        track: TrackId,
+        payload: &[u8],
+        keyframe: bool,
         _now_ms: u64,
+        audience: Option<&BTreeSet<PeerId>>,
     ) -> Result<(), MediaCoreError> {
         if !self.track_kinds.contains_key(&track) {
             return Err(MediaCoreError::UnknownTrack);
@@ -194,6 +212,21 @@ impl<P: FrameProtector> MediaEngine<P> {
                 "max_datagram_payload leaves no room for the header",
             ))?;
 
+        let recipients: Vec<PeerId> = match audience {
+            None => self.peers.keys().cloned().collect(),
+            Some(set) => self
+                .peers
+                .keys()
+                .filter(|peer| set.contains(*peer))
+                .cloned()
+                .collect(),
+        };
+        if recipients.is_empty() {
+            let seq = self.local_seq.entry(track).or_insert(0);
+            *seq = seq.wrapping_add(1);
+            return Ok(());
+        }
+
         let ciphertext = self
             .protector
             .protect(self.epoch, self.local_kid, payload)?;
@@ -209,7 +242,6 @@ impl<P: FrameProtector> MediaEngine<P> {
         })?;
 
         let frame_seq = *self.local_seq.entry(track).or_insert(0);
-        let recipients: Vec<PeerId> = self.peers.keys().cloned().collect();
         let last = frag_count.saturating_sub(1);
         for (idx, chunk) in chunks.into_iter().enumerate() {
             let frag_index = u16::try_from(idx)

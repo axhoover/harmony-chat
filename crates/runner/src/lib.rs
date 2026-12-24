@@ -1161,6 +1161,12 @@ pub(crate) enum Command {
     },
     /// Set the screen-share quality (capture resolution + frame rate) applied to the NEXT
     /// share. A purely local control knob (mirrors [`Command::SetTtl`]); produces no effects.
+    /// Say whose screen shares we watch on `space` (see [`RunnerHandle::set_watching`]).
+    SetWatching {
+        space: SpaceId,
+        sharers: Vec<IdentityId>,
+        reply: oneshot::Sender<Result<(), RunnerError>>,
+    },
     SetScreenQuality {
         quality: ScreenQuality,
         reply: oneshot::Sender<()>,
@@ -1972,6 +1978,25 @@ impl RunnerHandle {
             .await
     }
 
+    /// Say whose screen shares we WATCH on `space` (accounts; empty = none). A sharer
+    /// sends its screen frames only to members who watch it, so a member in the call
+    /// who is not watching costs it no upload. The runner announces a change at once
+    /// and repeats it while the list is non-empty; ending the call or leaving the
+    /// space stops watching there. More than
+    /// [`MAX_WATCHED_SHARES`](harmony_core_types::MAX_WATCHED_SHARES) sharers is refused.
+    pub async fn set_watching(
+        &self,
+        space: SpaceId,
+        sharers: Vec<IdentityId>,
+    ) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetWatching {
+            space,
+            sharers,
+            reply,
+        })
+        .await?
+    }
+
     /// Set the voice-processing stages for our microphone (DEFERRED.md #69): echo
     /// cancellation, noise suppression and automatic gain, all on by default. Applies at
     /// once to every live call and the self-test (the echo canceller then re-converges in
@@ -2352,6 +2377,7 @@ impl Runner {
                 call_stats: BTreeMap::new(),
                 last_stats_log_ms: 0,
                 last_rtt_poll_ms: 0,
+                send_backlog: HashMap::new(),
             },
             screen: crate::loop_state::screen::ScreenState {
                 screen_backend,
@@ -2360,6 +2386,7 @@ impl Runner {
                 screen_generation: 0,
                 screen_quality: ScreenQuality::default(),
             },
+            watch: crate::loop_state::watch::WatchState::default(),
             depot: crate::loop_state::depot::DepotState {
                 backends: config.depot_backends,
                 ..Default::default()
