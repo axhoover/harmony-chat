@@ -345,6 +345,30 @@ pub(crate) async fn load_all(mut ui: Ui, session: &Session) {
     }
 }
 
+/// Re-read every summary: which shared spaces carry a conversation changes when
+/// someone joins or leaves a space, which no `DirectChanged` reports.
+pub(crate) async fn refresh_routes(mut ui: Ui, session: &Session) {
+    if ui.directs.peek().is_empty() {
+        return;
+    }
+    let Ok(list) = session.handle.direct_conversations().await else {
+        return;
+    };
+    let changed: Vec<DirectSummary> = {
+        let known = ui.directs.peek();
+        list.into_iter()
+            .filter(|s| known.get(&s.conversation).is_some_and(|k| k != s))
+            .collect()
+    };
+    if changed.is_empty() {
+        return;
+    }
+    let mut directs = ui.directs.write();
+    for summary in changed {
+        directs.insert(summary.conversation.clone(), summary);
+    }
+}
+
 /// A conversation's summary changed (or a new one appeared).
 pub(crate) async fn on_changed(mut ui: Ui, session: &Session, summary: DirectSummary) {
     let conversation = summary.conversation.clone();
@@ -693,6 +717,8 @@ pub(crate) fn DirectTitle(space: SpaceId) -> Element {
     let name = title(ui, &summary);
     let note = summary.peer == me;
     let line = state_line(&summary, &me, &name);
+    // The chip says it in a word; the sentence is its tooltip and accessible name.
+    let chip = row_hint(&summary, &me).unwrap_or_default();
     let verified = !note && verify::is_verified(ui, &summary.peer);
     let warn = is_paused(&summary, &me)
         || matches!(
@@ -714,8 +740,9 @@ pub(crate) fn DirectTitle(space: SpaceId) -> Element {
                 class: if warn { "status-chip warn dm-state" } else { "status-chip neutral dm-state" },
                 role: "status",
                 title: "{line}",
+                aria_label: "{line}",
                 span { class: "status-chip-dot", aria_hidden: "true" }
-                "{line}"
+                "{chip}"
             }
         }
         div { class: "topbar-spacer" }

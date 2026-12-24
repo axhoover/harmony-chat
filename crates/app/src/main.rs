@@ -1308,6 +1308,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 if ui.focused_share.peek().as_ref().map(|(c, _)| c) == Some(&space) {
                     ui.focused_share.set(None);
                 }
+                direct::refresh_routes(ui, &session).await;
                 if ui.selected.peek().as_ref() == Some(&space) {
                     let next = ui.spaces.peek().first().cloned();
                     if let Some(next) = next {
@@ -1322,6 +1323,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 refresh_epoch(ui, &session.handle, &space).await;
                 refresh_members(ui, &session.handle, &space).await;
                 note_relay_link_holders(ui, &space, &before);
+                // Who shares a space with whom may have changed (direct.rs).
+                direct::refresh_routes(ui, &session).await;
             }
             EngineEvent::CommitRejected { space, .. } => {
                 // Rollback != intent: the engine never auto-retries. We just
@@ -5023,6 +5026,9 @@ fn Feed() -> Element {
             if dm_request {
                 direct::RequestBar { space }
             } else {
+                if dm.is_some() {
+                    direct::RequestNote { space: space.clone() }
+                }
                 Composer { space }
             }
         }
@@ -6408,8 +6414,8 @@ fn Composer(space: SpaceId) -> Element {
         .get(&space)
         .and_then(|model| model.channels.get(&channel).map(|c| c.name.clone()))
         .unwrap_or_else(|| ChannelId::GENERAL_NAME.to_string());
-    // A direct conversation is addressed to the person (files and polls do not
-    // ride conversations yet, so its "+" menu is hidden).
+    // A direct conversation is addressed to the person; its "+" menu offers files
+    // only (polls are for spaces).
     let dm = ui.directs.read().get(&space).cloned();
     let me_now = ui.session.read().as_ref().map(|s| s.me.clone());
     let composer_label = match &dm {
@@ -6442,9 +6448,6 @@ fn Composer(space: SpaceId) -> Element {
 
     rsx! {
         div { class: "composer",
-            if in_dm {
-                direct::RequestNote { space: space.clone() }
-            }
             if let Some(pending) = unclean_upload.read().as_ref() {
                 div {
                     class: "upload-confirm",
@@ -6566,11 +6569,10 @@ fn Composer(space: SpaceId) -> Element {
             div { class: "composer-box",
                 // Discord-style: ONE "+" beside the box opens the things you can add to
                 // a message (a file, a poll), instead of a row of buttons.
-                if !in_dm {
                 button {
                     class: "composer-plus",
-                    title: "Add a file or a poll",
-                    "aria-label": "Add a file or a poll",
+                    title: if in_dm { "Add a file" } else { "Add a file or a poll" },
+                    "aria-label": if in_dm { "Add a file" } else { "Add a file or a poll" },
                     "aria-haspopup": "menu",
                     "aria-expanded": if plus_open() { "true" } else { "false" },
                     onclick: move |_| plus_open.set(!plus_open()),
@@ -6603,6 +6605,7 @@ fn Composer(space: SpaceId) -> Element {
                             Icon { name: IconName::Upload, size: 18 }
                             "Upload a file"
                         }
+                        if !in_dm {
                         button {
                             class: "context-menu-item",
                             role: "menuitem",
@@ -6617,8 +6620,8 @@ fn Composer(space: SpaceId) -> Element {
                             Icon { name: IconName::BarChart, size: 18 }
                             "Create a poll"
                         }
+                        }
                     }
-                }
                 }
                 textarea {
                     id: "{COMPOSER_INPUT_ID}",
