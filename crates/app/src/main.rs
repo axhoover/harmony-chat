@@ -48,6 +48,7 @@ mod revisions;
 mod settings;
 mod settings_ui;
 mod status;
+mod touch;
 mod typing;
 mod updates;
 mod verify;

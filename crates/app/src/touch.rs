@@ -131,7 +131,10 @@ mod tests {
             ("class: \"msg-group\"", main),
             (".swipe-reply {", css),
             (".swipe-settle {", css),
-            ("html[data-platform=\"ios\"] .feed { touch-action: pan-y; }", css),
+            (
+                "html[data-platform=\"ios\"] .feed { touch-action: pan-y; }",
+                css,
+            ),
         ] {
             assert!(source.contains(class), "missing {class}");
         }
