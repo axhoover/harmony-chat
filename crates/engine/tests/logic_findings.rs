@@ -439,9 +439,13 @@ fn a_context_with_fields_from_a_newer_build_is_read_but_not_rewritten() {
     );
     assert!(!context_fully_read(&newer), "but not editable");
 
-    // A context from before `direct` (one byte shorter) is still editable.
-    let older = &ours[..ours.len() - 1];
-    assert!(context_fully_read(older));
+    // A context from before `parent` (one byte shorter), or before `direct` too
+    // (two), still reads as the same context and is still editable.
+    for missing in 1..=2 {
+        let older = &ours[..ours.len() - missing];
+        assert_eq!(decode_space_context(older).unwrap(), context);
+        assert!(context_fully_read(older));
+    }
 }
 
 /// L8. Ownership handed to an account that is not in the space (it left, was

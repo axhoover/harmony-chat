@@ -193,7 +193,11 @@ pub const fn logical_cap(epoch: u64) -> u64 {
 /// 27: the watching signal (`signal_kinds::WATCHING`, [`WatchBeat`]): a sharer sends
 /// its screen frames only to the devices that say they watch it, so a peer that
 /// never sends the beat sees no share.
-pub const PROTOCOL_VERSION: u32 = 27;
+/// 28: the logic review (2026-12-25): an op is dropped above the cap of the epoch it
+/// was sent in ([`logical_cap`], each space its own clock), a commit that removes an
+/// account's last leaf drops its roles, ownership goes only to a seated account,
+/// and `SpaceContext::parent` ties a private channel to its parent.
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
