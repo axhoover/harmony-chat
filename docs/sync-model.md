@@ -210,6 +210,7 @@ adds it here and checks every obligation against it.
 | L10 | A member offline for longer than the others kept a deleted space never learned of the deletion: nobody who held the space was left to serve the commit | P2, P3 | R14 | **fixed** |
 | L11 | Linking copied the account's spaces once: spaces and private channels created, joined or left later stayed on one device | P8 | R12 | **fixed** |
 | L12 | A call member was dialed only at learned peers and current gossip neighbours, once: a device that was neither (a linked device, a member outside a 5-peer gossip view) never got voice to or from some members | P7 | R13 | **fixed** |
+| L13 | With D1, a kicked or demoted member kept sending ops under the previous epoch's keys for 10 minutes, judged by its old roles (a kicked moderator could still erase posts) | P2 | D1 (`still_permitted`) | **fixed** |
 
 ### Rules in force
 
@@ -229,7 +230,12 @@ adds it here and checks every obligation against it.
   IN THAT EPOCH; the engine judges the op by THAT epoch's role table
   (`Engine::permitted_at`), so a member that decrypts it before a roles commit and one that
   decrypts it after give the same verdict. A ban silences the previous epoch too
-  (`banned_since`). The engine drops the copy `PAST_EPOCH_KEEP_MS` (10 minutes) after it
+  (`banned_since`), and so do a kick and a demotion (logic review L13,
+  `Engine::still_permitted`): a receiver cannot tell a late honest op from one a modified
+  client sent after the commit with the keys it kept, so an op of the previous epoch must
+  ALSO come from an account that still holds a leaf and be allowed by the CURRENT roles
+  (a `Leave` is exempt). Members that decrypt it before the commit keep it, so this adds
+  to the residual below. The engine drops the copy `PAST_EPOCH_KEEP_MS` (10 minutes) after it
   first saw the new epoch, and a restart drops it. Residual: an op that arrives later than
   that is still lost and members can differ on it (D4 detects and repairs).
 - **D2 The relay folder sequences commits (built).** While a space's relay works

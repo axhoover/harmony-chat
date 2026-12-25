@@ -1237,8 +1237,9 @@ fn received(step: &EngineStep) -> bool {
 
 /// A post sent in epoch E that reaches members only after a roles commit moved
 /// the space to E+1 is kept (F3: before D1 it was lost while its sender saw it
-/// as sent), and it is judged by the roles of E, the epoch it was sent in: the
-/// same verdict a member gives who got it before the commit.
+/// as sent), and it is judged by the roles of E, the epoch it was sent in: an op
+/// E did not allow stays out even though E+1 allows it. (It must ALSO be allowed
+/// now, L13: see `a_demoted_moderator_cannot_moderate_with_the_previous_epochs_keys`.)
 #[test]
 fn a_post_that_crosses_a_roles_commit_is_judged_by_its_own_epoch() {
     let ch = space();
@@ -1262,12 +1263,12 @@ fn a_post_that_crosses_a_roles_commit_is_judged_by_its_own_epoch() {
             100_001,
         )
         .unwrap();
-    // E+1: nobody without a role may post, everyone may manage channels.
+    // E+1: everyone may also manage channels.
     edit(
         &mut alice,
         &mut [&mut bob],
         ContextEdit::Roles(RolesEdit::SetEveryone {
-            permissions: Permissions::MANAGE_CHANNELS,
+            permissions: Permissions::SEND_MESSAGES | Permissions::MANAGE_CHANNELS,
         }),
         100_010,
     );
@@ -1342,10 +1343,9 @@ fn a_ban_drops_the_targets_posts_of_the_previous_epoch() {
 /// keys, so for ten minutes after the kick its client can still send ops
 /// encrypted under them, and members judge them by the OLD roles. A moderator
 /// removed for abuse can still erase other people's posts in that window. A
-/// receiver cannot tell a late honest op from one sent after the kick, which
-/// is why a ban drops them (`banned_since`); a kick does not.
+/// receiver cannot tell a late honest op from one sent after the kick, so a
+/// kick takes effect at once, like a ban (`Engine::still_permitted`).
 #[test]
-#[ignore = "logic review L13: kicked moderator acts for ten minutes after the kick"]
 fn a_kicked_moderator_cannot_moderate_with_the_previous_epochs_keys() {
     let ch = space();
     let (mut alice, mut bob, mut carol) = alice_bob_carol();
@@ -1381,4 +1381,55 @@ fn a_kicked_moderator_cannot_moderate_with_the_previous_epochs_keys() {
         ids(&carol).contains(&target),
         "the post survives the kicked moderator"
     );
+}
+
+/// L13 for a demotion: a moderator whose role was taken away cannot use the
+/// previous epoch's keys to keep moderating, but a plain post of that epoch
+/// (still allowed under the new roles) is kept.
+#[test]
+fn a_demoted_moderator_cannot_moderate_with_the_previous_epochs_keys() {
+    let ch = space();
+    let (mut alice, mut bob, mut carol) = alice_bob_carol();
+    let post_step = carol
+        .engine
+        .send_op(&ch, post("mine"), None, 100_000)
+        .unwrap();
+    let target = sent_id(&post_step);
+    deliver(&post_step, &mut alice, &carol.id, 100_010);
+    deliver(&post_step, &mut bob, &carol.id, 100_010);
+    let removal = bob
+        .engine
+        .send_op(
+            &ch,
+            Content::Moderate {
+                target: target.clone(),
+                author: carol.id.clone(),
+            },
+            None,
+            100_020,
+        )
+        .unwrap();
+    let hello = bob
+        .engine
+        .send_op(&ch, post("still here"), None, 100_030)
+        .unwrap();
+    // Alice demotes Bob; Carol applies it before Bob's ops reach her.
+    edit(
+        &mut alice,
+        &mut [&mut carol],
+        ContextEdit::Roles(RolesEdit::Revoke {
+            account: bob.id.clone(),
+            role: RoleId(0),
+        }),
+        101_000,
+    );
+    assert!(carol.engine.epoch(&ch) > bob.engine.epoch(&ch));
+    let got = deliver(&removal, &mut carol, &bob.id, 110_000);
+    assert!(
+        !received(&got),
+        "the demoted moderator's removal is dropped"
+    );
+    assert!(ids(&carol).contains(&target));
+    let got = deliver(&hello, &mut carol, &bob.id, 110_001);
+    assert!(received(&got), "a post he may still send is kept");
 }
