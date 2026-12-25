@@ -50,6 +50,7 @@ use crate::*;
 
 pub(crate) mod admission;
 pub(crate) mod call;
+pub(crate) mod deletion_query;
 pub(crate) mod depot;
 pub(crate) mod depot_join;
 pub(crate) mod depot_media;
@@ -104,6 +105,8 @@ pub(crate) struct LoopState {
     pub(crate) follow: private_follow::FollowState,
     /// The person's spaces following them to every device (sync rule R12).
     pub(crate) linked: linked_spaces::LinkedState,
+    /// Asking whether a space was deleted while we were away (logic review L10).
+    pub(crate) deletion: deletion_query::DeletionQueries,
     /// Invites v2 (DEFERRED.md #117): join tickets, queued context edits,
     /// logged join requests and space-card requests.
     pub(crate) admission: admission::AdmissionState,
@@ -337,12 +340,12 @@ impl LoopState {
                 let _ = reply.send(self.do_set_space_icon(engine, space, image).await);
             }
             Command::DeleteSpace { space, reply } => {
-                let edit =
-                    harmony_core_types::ContextEdit::Delete(harmony_core_types::SpaceDeletion {
-                        by: engine.identity().clone(),
-                        at_ms: now_ms(),
-                    });
-                let _ = reply.send(self.queue_context_edit(engine, space, edit).await);
+                // Signed now, once: a re-originated edit keeps the same notice.
+                let result = match engine.deletion_edit(&space, now_ms()) {
+                    Ok(edit) => self.queue_context_edit(engine, space, edit).await,
+                    Err(e) => Err(e.into()),
+                };
+                let _ = reply.send(result);
             }
             Command::CreateInvite {
                 space,
@@ -918,6 +921,13 @@ impl LoopState {
                     }
                 }
             }
+            KxArtifact::DeletionQuery { space, proof } => {
+                self.on_deletion_query(engine, space, proof, from, blob.sender);
+            }
+            KxArtifact::DeletionNotice { space, notice } => {
+                self.on_deletion_notice(engine, space, notice, blob.sender)
+                    .await;
+            }
             KxArtifact::CatchUpBatch { space, frame } => {
                 // Apply only an answer to a request we sent THIS authenticated
                 // endpoint for THIS space (trust-model F1): anyone with our
@@ -1143,6 +1153,7 @@ impl LoopState {
         // Deleted spaces (DEFERRED.md #119): forget each once it has relayed its
         // deletion long enough.
         self.pump_deleted_spaces(engine).await;
+        self.pump_deletion_queries(engine);
         // Private channels follow their parent's membership (L9).
         self.pump_private_follow(engine).await;
         // The person's spaces follow them to every device of the account (R12).

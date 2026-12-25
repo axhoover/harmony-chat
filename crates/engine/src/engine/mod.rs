@@ -922,6 +922,7 @@ impl<S: EngineStore> Engine<S> {
                 engine.deleted.insert(space, deletion);
             }
         }
+        engine.keep_missing_tombstones(&mut scratch);
         Ok(engine)
     }
 
@@ -1478,6 +1479,7 @@ mod bundle;
 mod call;
 mod codec;
 mod commit;
+mod deletion;
 mod departures;
 mod depot;
 mod direct;

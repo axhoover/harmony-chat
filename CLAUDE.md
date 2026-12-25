@@ -633,6 +633,19 @@ that still binds new work:
   earlier of `at_ms` and first sight (`pump_deleted_spaces`), so members who were offline still
   pull the deletion, then forgets it locally (`do_leave(.., notify = false)`, no `Leave` op).
   Private channels are their own spaces and are not deleted with the parent.
+  **A deletion outlives the space (sync rule R14, logic review L10).** The deleting commit
+  carries the owner's SIGNED notice (`SpaceContext::deletion_notice`, appended last; a
+  `harmony_account::DeletionNotice` signed with `Keystore::sign_deletion_notice`, made by
+  `Engine::deletion_edit`), and `authorize_context_change` refuses a deletion without a valid
+  one naming the committer and the same `at_ms` (`ContextRefusal::DeletionNotice`). Applying a
+  deletion keeps a TOMBSTONE (`MembershipSlot::Tombstone`: notice + a query key derived from
+  the topic key) that `leave_space` never deletes. The runner's `loop_state/deletion_query.rs`
+  asks remembered peers of every held space (`KxArtifact::DeletionQuery`, proof =
+  keyed-BLAKE3 of our endpoint under the query key, answered only to that authenticated
+  endpoint); `Engine::apply_deletion_notice` accepts only a notice for THIS space from a
+  still-valid device of the owner in OUR role table, from a peer we asked, then deletes and
+  forgets the space at once. Never serve a tombstone without the proof, and never accept a
+  notice that is not the owner's.
 - **COMMIT frames in the store-and-forward buffer are DURABLE (#119).** Every commit the relay
   buffers goes through `Engine::observe_commit`, which also appends it to the store's
   `RELAY_COMMITS` (`RelayMarkStore::append_relay_commit`), and every prune that drops commits

@@ -823,6 +823,9 @@ pub enum EngineError {
     /// sent to it, and it admits nobody.
     #[error("this space was deleted")]
     SpaceDeleted(SpaceId),
+    /// A deletion notice was refused or could not be made (logic review L10).
+    #[error("deletion notice: {0}")]
+    DeletionNotice(String),
     #[error("invalid profile: {0}")]
     InvalidProfile(String),
     #[error("not joined to channel {0:?}")]

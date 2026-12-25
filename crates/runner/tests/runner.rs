@@ -5555,3 +5555,104 @@ async fn a_direct_conversation_rides_the_shared_space() {
     timeout(T, a.join).await.expect("a ended").expect("a clean");
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
+
+// =============================================================================
+// Deletion notices (logic review L10)
+// =============================================================================
+
+/// A member offline for longer than the others keep a deleted space still
+/// learns that it was deleted. A and B apply the owner's deletion and forget the
+/// space (their relay retention here is 1 s); C was offline the whole time, so
+/// no member is left to serve the deleting commit. Each of them keeps the
+/// owner-signed deletion notice and hands it to C when C asks, and C deletes the
+/// space too instead of keeping it forever.
+#[tokio::test]
+async fn a_member_away_past_the_retention_still_learns_the_space_was_deleted() {
+    init_tracing();
+    let ch = space();
+    let quick = EngineConfig {
+        ttl_ms: 1_000,
+        ..engine_config()
+    };
+    let a = spawn_peer_cfg("alice", quick.clone()).await;
+    let b = spawn_peer_cfg("bob", quick).await;
+    let c = spawn_peer("carol").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let mut c_events = c.handle.events().expect("c events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, found(&a.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, join(&b.handle, &ch, vec![a_addr.clone()]))
+        .await
+        .expect("b join timeout")
+        .expect("b join ok");
+    wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
+    timeout(T, join(&c.handle, &ch, vec![a_addr.clone()]))
+        .await
+        .expect("c join timeout")
+        .expect("c join ok");
+    wait_for(&mut c_events, "C joined", |e| is_joined(e, &ch)).await;
+    // C has learned both of the others before it goes away.
+    timeout(T, a.handle.send_op(ch.clone(), post("hello all"), None))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_for(&mut c_events, "C got A's post", |e| is_text(e, "hello all")).await;
+    wait_for(&mut b_events, "B got A's post", |e| is_text(e, "hello all")).await;
+    drop(c_events);
+    let (_, c) = stop_peer(c).await;
+
+    // The owner deletes the space; A and B apply it, then forget it.
+    timeout(T, a.handle.delete_space(ch.clone()))
+        .await
+        .expect("delete timeout")
+        .expect("delete ok");
+    for (who, events) in [("A", &mut a_events), ("B", &mut b_events)] {
+        wait_for(
+            events,
+            &format!("{who} saw the deletion"),
+            |e| matches!(e, EngineEvent::SpaceDeleted { space, .. } if *space == ch),
+        )
+        .await;
+        wait_for(
+            events,
+            &format!("{who} forgot the space"),
+            |e| matches!(e, EngineEvent::SpaceLeft(s) if *s == ch),
+        )
+        .await;
+    }
+
+    // C comes back. Nobody holds the space any more, only the notice.
+    let c = restart_peer(c).await;
+    let mut c_events = c.handle.events().expect("c2 events");
+    // As the app does at launch: rejoin with the peers it remembers.
+    timeout(T, join(&c.handle, &ch, Vec::new()))
+        .await
+        .expect("c rejoin timeout")
+        .expect("c rejoin ok");
+    let ev = wait_for(
+        &mut c_events,
+        "C learned of the deletion",
+        |e| matches!(e, EngineEvent::SpaceDeleted { space, .. } if *space == ch),
+    )
+    .await;
+    assert!(
+        matches!(&ev, EngineEvent::SpaceDeleted { deletion, .. } if deletion.by == a.id),
+        "the deletion names the owner: {ev:?}"
+    );
+    wait_for(
+        &mut c_events,
+        "C forgot the space",
+        |e| matches!(e, EngineEvent::SpaceLeft(s) if *s == ch),
+    )
+    .await;
+
+    for peer in [a, b, c] {
+        peer.handle.shutdown().await;
+        timeout(T, peer.join).await.expect("ended").expect("clean");
+    }
+}

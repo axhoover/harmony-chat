@@ -417,6 +417,24 @@ impl Keystore {
         self.new_phrase.take()
     }
 
+    /// Sign a [`harmony_account::DeletionNotice`] saying THIS account deleted
+    /// `space` at `at_ms` (logic review L10). Only the owner's notice is ever
+    /// accepted; that check is the verifier's.
+    pub fn sign_deletion_notice(
+        &self,
+        space: harmony_core_types::SpaceId,
+        at_ms: u64,
+    ) -> Result<harmony_account::DeletionNotice, IdentityError> {
+        harmony_account::DeletionNotice::sign(
+            space,
+            self.identity(),
+            at_ms,
+            self.credential()?,
+            &self.device_key,
+        )
+        .map_err(|_| IdentityError::Crypto)
+    }
+
     /// Sign with the DEVICE key. Crate-private: every signing context adds its
     /// own domain prefix (profile, attestation); MLS signs via the exported seed.
     pub(crate) fn sign_device(&self, msg: &[u8]) -> Result<Vec<u8>, IdentityError> {

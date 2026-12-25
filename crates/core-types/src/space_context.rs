@@ -40,6 +40,9 @@ pub const MAX_APPROVED: usize = 64;
 pub const MAX_BANS: usize = 256;
 /// Most bytes in the opaque roles slot.
 pub const MAX_ROLES_BYTES: usize = 16 * 1024;
+/// The largest encoded owner-signed deletion notice ([`SpaceContext::deletion_notice`]):
+/// a device credential (≤ 80 KiB), a signature and a few fields.
+pub const MAX_DELETION_NOTICE_BYTES: usize = 88 * 1024;
 /// Most characters in the note a joiner sends with a request to join.
 pub const MAX_JOIN_NOTE_CHARS: usize = 200;
 /// Most characters in the name a joiner gives with a request to join.
@@ -98,6 +101,12 @@ pub struct SpaceContext {
     /// links). New context information goes in a new field at the END of this
     /// struct (see `context_fully_read` in the engine).
     pub parent: Option<crate::SpaceId>,
+    /// The owner's SIGNED deletion notice (`harmony_account::DeletionNotice`,
+    /// encoded; logic review L10), set by the deleting commit together with
+    /// [`Self::deleted`]. Members keep it after they forget the space and hand
+    /// it to a member who was away too long to get the commit. Opaque here: the
+    /// engine checks that the owner signed it.
+    pub deletion_notice: Option<Vec<u8>>,
 }
 
 /// The accounts of a direct conversation: two people, or one account talking
@@ -281,6 +290,8 @@ pub enum SpaceContextError {
     BannedApproved,
     #[error("a direct conversation names one or two accounts and holds nothing else")]
     Direct,
+    #[error("a deletion notice must come with the deletion and be at most {MAX_DELETION_NOTICE_BYTES} bytes")]
+    DeletionNotice,
 }
 
 fn has_control(s: &str) -> bool {
@@ -409,6 +420,11 @@ impl SpaceContext {
         }
         if let Some(depot) = &self.depot {
             depot.validate()?;
+        }
+        if let Some(notice) = &self.deletion_notice {
+            if self.deleted.is_none() || notice.len() > MAX_DELETION_NOTICE_BYTES {
+                return Err(SpaceContextError::DeletionNotice);
+            }
         }
         if let Some(direct) = &self.direct {
             direct.validate()?;
@@ -554,8 +570,12 @@ pub enum ContextEdit {
     /// with a new invite.
     Unban(IdentityId),
     /// Delete the space for everyone. Only the owner may, naming themselves in
-    /// `by`; it is final ([`SpaceContext::deleted`]).
-    Delete(SpaceDeletion),
+    /// `by`; it is final ([`SpaceContext::deleted`]). `notice` is the owner's
+    /// signed deletion notice ([`SpaceContext::deletion_notice`]).
+    Delete {
+        deletion: SpaceDeletion,
+        notice: Vec<u8>,
+    },
 }
 
 impl SpaceContext {
@@ -589,7 +609,10 @@ impl SpaceContext {
                 next.approved.retain(|a| a != &ban.account);
             }
             ContextEdit::Unban(account) => next.banned.retain(|b| &b.account != account),
-            ContextEdit::Delete(deletion) => next.deleted = Some(deletion.clone()),
+            ContextEdit::Delete { deletion, notice } => {
+                next.deleted = Some(deletion.clone());
+                next.deletion_notice = Some(notice.clone());
+            }
         }
         next.validate()?;
         Ok(next)
@@ -678,7 +701,13 @@ mod tests {
             at_ms: 5,
         };
         let deleted = context
-            .apply(&ContextEdit::Delete(deletion.clone()), 10)
+            .apply(
+                &ContextEdit::Delete {
+                    deletion: deletion.clone(),
+                    notice: vec![1, 2, 3],
+                },
+                10,
+            )
             .expect("delete applies");
         assert_eq!(deleted.deleted, Some(deletion.clone()));
         assert_eq!(
@@ -686,7 +715,13 @@ mod tests {
             Err(SpaceContextError::Deleted)
         );
         assert_eq!(
-            deleted.apply(&ContextEdit::Delete(deletion), 10),
+            deleted.apply(
+                &ContextEdit::Delete {
+                    deletion,
+                    notice: vec![1, 2, 3]
+                },
+                10
+            ),
             Err(SpaceContextError::Deleted)
         );
         // The invite that admitted before admits nobody now.

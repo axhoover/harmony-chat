@@ -69,6 +69,7 @@ A carrier is any path by which state moves between devices.
 | Blob fetch | file, avatar, emoji and icon bytes | BLAKE3 hash | while referenced |
 | Relay file buffer | file bytes in sealed chunks | BLAKE3 hash | budget, oldest first |
 | Profile pull | one profile record | account signature | none |
+| Deletion query | the owner's signed deletion notice of a forgotten space | owner's device signature; asked with a topic-key proof | forever (tombstone) |
 
 ## 2. Properties
 
@@ -120,6 +121,7 @@ missed in every configuration where the data comes by another.
 | Join requests, Welcome mailbox | joiner, admitter | direct, relay join folder | durable retry until delivered or 7 days | DEFERRED #8 |
 | The person's spaces (joined or left) | the person, from any of their devices | note-to-self ops (`Content::Personal`): its DM routes, relay, bundle | per space, the greatest key(o) wins (R12) | **fixed** (L11) |
 | Where to dial a device for a call (media reach) | each device in a call | signal lane | per device, newest `sent_ms`; forgotten after 35 s (R13) | **fixed** (L12) |
+| A space's deletion, after every member forgot the space | the owner, signed | the deleting commit's context, then tombstones via deletion queries | final; applied only from the owner the asker knows (R14) | **fixed** (L10) |
 | Read marks, verified marks, declined invitations, volumes, notification levels | the person | none (device file) | none | per device only (F7, D3); the carrier is R12's |
 | Delivery marks | local | none | set once per send outcome | not revised by later evidence (F5, D5) |
 
@@ -137,6 +139,7 @@ The same op can arrive by six carriers. A follow-up that is driven from the log 
 | Reply with our own beat | `reply_to_new_presence` on gossip; heartbeat | gossip, heartbeat |
 | Join or leave a space the person joined or left on another device | `loop_state/linked_spaces.rs`: the fold of the note to self, at start, every 15 s, and at once when a personal entry lands | any carrier of the note to self |
 | Dial a call member | `loop_state/reach.rs`: on a roster change, on every reach beat, and every 10 s for a call member we have no media connection to | signal lane, learned peers, gossip neighbours |
+| Learn that a space was deleted while away | `loop_state/deletion_query.rs`: every space we hold, 3 s after we first see it, then every 6 hours, asks up to 8 remembered peers | deletion query (a former member's tombstone) |
 
 **The download reconciler (rule R1).** The want set is a predicate over local state: every
 file a live, valid op of an active space references, that the policy π allows and that we
@@ -158,7 +161,7 @@ configuration that meets its fairness condition.
 | # | Dimension | Values |
 |---|---|---|
 | 1 | Relation of sender to receiver | same device; sibling device of the same account; another account |
-| 2 | Online overlap of a holder and the receiver | now; later, within the buffer's 3 days; later, after 3 days; never |
+| 2 | Online overlap of a holder and the receiver | now; later, within the buffer's 3 days; later, after 3 days; never; only with a former member who forgot the space (R14) |
 | 3 | Relay folder | none; working; failing; replaced by a new link; relay-only mode on some members |
 | 4 | Receiver's membership at e(o) | member; joined later (newcomer); sibling linked later; sibling that joined or left the space on another device of the account (R12); removed; left; banned; removed, left or banned in the PARENT of a private channel |
 | 4b | Builds in one space | one version; an older build that reads only part of the space context (it never rewrites it, R11) |
@@ -204,6 +207,7 @@ adds it here and checks every obligation against it.
 | L5 | Call ops name an account: one device leaving took the person out of a call another device was in | P4 | R8 | **fixed** |
 | L8 | Ownership could go to an account with no leaf: nobody could delete or hand on the space | P2 | `authorize_owner` | **fixed** |
 | L9 | Bans, kicks and leaves of the parent did not reach its private channels | P2 | R10 | **fixed** (honest clients; see R10) |
+| L10 | A member offline for longer than the others kept a deleted space never learned of the deletion: nobody who held the space was left to serve the commit | P2, P3 | R14 | **fixed** |
 | L11 | Linking copied the account's spaces once: spaces and private channels created, joined or left later stayed on one device | P8 | R12 | **fixed** |
 | L12 | A call member was dialed only at learned peers and current gossip neighbours, once: a device that was neither (a linked device, a member outside a 5-peer gossip view) never got voice to or from some members | P7 | R13 | **fixed** |
 
@@ -272,6 +276,23 @@ adds it here and checks every obligation against it.
   when it has a relay, direct addresses only without one, so no IP reaches members outside a
   relayless network). Every call member we hold no media connection to is redialed at its
   newest fresh address every 10 s, so one failed dial no longer leaves a pair silent.
+- **R14 Deletion outlives the space.** The deleting commit's context carries the owner's
+  signed notice (`SpaceContext::deletion_notice`, a `harmony_account::DeletionNotice`:
+  space, owner account, time, the signing device's credential and its hybrid signature),
+  and every member refuses a deletion without a valid one that names the committer and the
+  same time. Applying the deletion keeps a TOMBSTONE (`MembershipSlot::Tombstone`: the
+  notice and a query key derived from the topic key) that leaving never deletes. Each device
+  asks the remembered peers of every space it holds whether it was deleted
+  (`KxArtifact::DeletionQuery`, with `keyed_hash(query_key, own endpoint)`, so only members
+  learn the answer and a proof cannot be replayed from another endpoint); a peer with a
+  tombstone answers with the notice. The asker applies it only from a peer it asked, only
+  if it names this space and a still-valid device of the space's owner AS THE ASKER KNOWS
+  IT signed it, then deletes the space as the commit would have and forgets it at once,
+  keeping the tombstone in turn. Residuals: a member who missed an ownership transfer
+  cannot check the new owner's notice (it keeps the space until it leaves by hand), and an
+  owner, or a former owner towards members who missed the transfer, can make a member
+  drop the space locally while the others keep it (the owner could kick that member
+  anyway; it is visible to the member as "deleted by" the owner).
 
 ### Adopted, not yet built
 
