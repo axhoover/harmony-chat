@@ -561,9 +561,13 @@ that still binds new work:
   `roles::permission_for(&Content)` (the ONE table: add a row with every new `Content` variant):
   `send_op` refuses with `EngineError::NotPermitted`, a queued send is re-checked when it is
   flushed, and the INBOUND path drops an op its author was not allowed to send (never stored, a
-  `Warning`). Because `max_past_epochs` is 0 a message decrypts only in the epoch it was sent in,
-  and the roles are part of that epoch's group context, so every member judges an op against the
-  SAME table: an op in the log WAS permitted, and `harmony-model` folds need no role knowledge.
+  `Warning`). An op is judged by the roles of the epoch it was SENT in (`Engine::permitted_at`):
+  a message decrypts in its own epoch, or in the PREVIOUS one while `crypto::SpaceGroup` keeps
+  it (in memory, `PAST_EPOCH_KEEP_MS` = 10 minutes, docs/sync-model.md D1; OpenMLS's own
+  `max_past_epochs` stays 0, so no message write grows), judged by THAT epoch's context and
+  roster, so every member judges an op against the SAME table whichever side of a commit it
+  arrives on: an op in the log WAS permitted, and `harmony-model` folds need no role knowledge.
+  A ban also drops the target's previous-epoch frames (`banned_since`).
   NEVER derive authority from folded ops (a newcomer's history bundle carries no author
   signatures); authority is the MLS group context only. A moderator removes someone else's message
   with `Content::Moderate { target, author }` (kind `MODERATE`=12): `permitted` checks
@@ -687,7 +691,13 @@ that still binds new work:
   the HTTP client never follows redirects; `DepotConfig`'s `Debug` hides the password. Files are
   sealed under a key derived from the TOPIC key, with the path as AAD. Commits read from the
   folder apply only after `DEPOT_COMMIT_WINDOW_MS` of SERVER time since the epoch's first stored
-  commit, min hash wins. `DepotMode::DepotOnly` skips gossip for chat frames and catch-up WHILE
+  commit, min hash wins. While the relay works the folder is the commit SEQUENCER
+  (docs/sync-model.md D2, `Engine::set_commit_sequencer`, set by the runner from
+  `DepotLink::healthy`): commits from gossip or catch-up are ignored, our own commit is final
+  only when the folder picks it (the runner hands our uploaded commits back with their stored
+  time), and a folder winner beats our pending commit whatever the hashes
+  (`relay::adopt_sequenced`). A failing relay hands commits back to the gossip rule.
+  `DepotMode::DepotOnly` skips gossip for chat frames and catch-up WHILE
   THE RELAY WORKS (a failing relay falls back to peers, which is how a member who missed a link
   change learns the new one); a healthy relay also stands in for the periodic catch-up. Pruning
   (`plan_prune`, pure) NEVER drops a file holding a commit just for age: it stays until every

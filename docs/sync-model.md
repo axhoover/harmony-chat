@@ -12,9 +12,9 @@ the same PR: the inventory row, the follow-up table, the configuration dimension
 one appears, and the TLA+ module if it touches one of the modeled rules (CLAUDE.md, "Sync
 model"). CI runs the model checker on every PR (`.github/workflows/ci.yml`, job `tla`).
 
-Status at the time of writing (2026-12-24): rules R1, R2 (per device, implicit), R4 and R6
-are built; decisions D1 to D6 are adopted (Alex, 2026-12-24) and D6 is built; the rest are
-listed under [Adopted, not yet built](#adopted-not-yet-built).
+Status (2026-12-25): rules R1, R2 (per device, implicit), R4 and R6 are built; decisions D1
+to D6 are adopted (Alex, 2026-12-24) and D1, D2 and D6 are built; the rest are listed under
+[Adopted, not yet built](#adopted-not-yet-built).
 
 ## 1. System model and notation
 
@@ -99,8 +99,8 @@ missed in every configuration where the data comes by another.
 
 | Datum | Who may write | Carriers | Merge rule | Status |
 |---|---|---|---|---|
-| Commits and space context | committer, checked by every member (`authorize_commit`, `authorize_context_change`) | gossip, peer buffer (durable), relay folder, Welcome | one chain; two-way race by BLAKE3 min-hash (`relay::winner`); relay folder: min-hash within its window | 3 or more racing commits and a late lower hash fork (F8, DEFERRED #6); two winner rules in mixed mode (F9, D2) |
-| Chat ops: posts, polls, votes, pins | author account, gated by roles at e(o) | gossip, peer buffer, relay folder, bundle, link history, DM route | grow-only set; fold by key(o) | lost if decrypted after the next commit (F3, D1); lost after 3 days without a relay (F10, D4) |
+| Commits and space context | committer, checked by every member (`authorize_commit`, `authorize_context_change`) | gossip, peer buffer (durable), relay folder, Welcome | one chain; while the relay works its folder alone decides: min-hash within its window (D2); otherwise two-way race by BLAKE3 min-hash (`relay::winner`) | 3 or more racing commits and a late lower hash fork without a relay (F8, DEFERRED #6); members that cannot reach a working relay still follow gossip (F9 residual) |
+| Chat ops: posts, polls, votes, pins | author account, gated by roles at e(o) | gossip, peer buffer, relay folder, bundle, link history, DM route | grow-only set; fold by key(o) | lost if decrypted more than one epoch, or more than 10 minutes, after its epoch ended (F3, D1); lost after 3 days without a relay (F10, D4) |
 | Edits, deletes, moderation | target's author, or a higher-ranked moderator | as chat ops | newest edit by key wins; delete permanent, in either order | sound (permutation-tested) |
 | Reactions | reactor | as chat ops | newest op per (target, emoji, reactor) | sound |
 | Space-state ops: channels, emoji, pins, policy | per permission | as chat ops, always in the bundle | per-kind folds | sound |
@@ -181,13 +181,13 @@ adds it here and checks every obligation against it.
 | F1 | Files fetched only on live arrival, from one peer, once | P5 | R1 + D6 | **fixed**: one download reconciler |
 | F2 | Peer buffer acknowledged per account, so a sibling's sends let frames be pruned before the other device got them | P3 | R2 | **fixed**: per device |
 | F2b | Acknowledgements are implicit (a device's send acknowledges everything buffered), so a device that sends before its catch-up finished acknowledges ops it never got | P3 | R2, explicit | open: explicit cursors with D5 (the model shows the gap) |
-| F3 | No past-epoch keys: an op decrypted after the next commit is lost, its sender sees Sent | P3, P9 | D1 | adopted |
+| F3 | No past-epoch keys: an op decrypted after the next commit is lost, its sender sees Sent | P3, P9 | D1 | **fixed** for the previous epoch, 10 minutes; older stays lost (D4 repairs) |
 | F4 | Member state keyed per account: two devices overwrite each other | P7 | R4 | **fixed** |
 | F5 | Delivery mark set once, never revised | P9 | D5 | adopted |
 | F6 | Profile versions tie across devices and stay divergent | P6 | R6 | **fixed** |
 | F7 | Person-level settings stay on one device | P8 | D3 | adopted |
 | F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | research | DEFERRED #6 |
-| F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | adopted |
+| F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | **fixed** while every member reaches the relay; a member that cannot still follows gossip |
 | F10 | No repair of history older than the peer buffer | P3 | D4 | adopted |
 
 ### Rules in force
@@ -201,17 +201,38 @@ adds it here and checks every obligation against it.
   (space, account, device). The account is online, and sharing, if any device is. Its
   shown status comes from its online devices: Do not disturb over Active over Away, ties by
   the lowest device id (`account_status_view`). Events still flip per account.
+- **D1 Past-epoch keys (built).** When a commit is merged, `crypto::SpaceGroup` keeps a copy
+  of the group as it was (memory only, never persisted: kept in OpenMLS's own store it
+  would add every leaf of that epoch, about 38 KB each, to every message's write). An
+  application message of that epoch opens with the copy and is bound to its sender's leaf
+  IN THAT EPOCH; the engine judges the op by THAT epoch's role table
+  (`Engine::permitted_at`), so a member that decrypts it before a roles commit and one that
+  decrypts it after give the same verdict. A ban silences the previous epoch too
+  (`banned_since`). The engine drops the copy `PAST_EPOCH_KEEP_MS` (10 minutes) after it
+  first saw the new epoch, and a restart drops it. Residual: an op that arrives later than
+  that is still lost and members can differ on it (D4 detects and repairs).
+- **D2 The relay folder sequences commits (built).** While a space's relay works
+  (`DepotLink::healthy`), the runner tells the engine (`Engine::set_commit_sequencer`).
+  Then a commit is applied only from the folder (`apply_depot_frames`: min-hash among the
+  commits stored within `DEPOT_COMMIT_WINDOW_MS` of the epoch's first, by the server's
+  clock); gossip and catch-up commits are ignored; our own commit is not finalized by the
+  settle timer but when the folder picks it (the runner hands our uploaded commits back
+  with their stored time, since a reader never fetches its own files); and a foreign
+  winner from the folder is adopted even against our own lower hash
+  (`relay::adopt_sequenced`). A relay that fails hands commits back to the gossip rule,
+  so nobody is stuck behind it. Residuals: a member that cannot reach a working relay
+  follows gossip and can fork from the folder's readers (the `Commits` "mixed"
+  configuration); a restart while our commit waits for the folder re-uploads it, and the
+  copy's later stored time can differ from the time the others use. Commits take up to
+  the window plus a poll (about 20 to 35 seconds) to apply.
 - **R6 Profiles.** Records are ordered by (version, H(signing bytes)) and the maximum is
   kept, so concurrent edits from two devices converge on one record everywhere. The store
   accepts an equal version; the engine's order decides.
 
 ### Adopted, not yet built
 
-- **D1 Past-epoch keys.** Keep the previous 1 to 2 epochs' secrets for at most 10 minutes,
-  so an op sent during a commit still decrypts; later, the sender resends ops of a closed
-  epoch that no other device acknowledged.
-- **D2 The relay folder sequences commits.** When a space has a working relay, no member
-  merges a commit until the folder's window has closed on it; gossip only speeds delivery.
+- **D1, next step.** The sender resends ops of a closed epoch that no other device
+  acknowledged (needs the explicit acknowledgements of D5).
 - **D3 Person settings follow the person.** Read marks, verified marks, declined
   invitations, notification levels, mutes and per-person volume ride the note-to-self
   conversation as ops: a max-register per read watermark, a last-writer-wins register per
@@ -222,7 +243,9 @@ adds it here and checks every obligation against it.
   and says so; repair from any member's log, marked "shared by X", next.
 - **D5 Delivery marks.** Three states: Saved, Handed on (a neighbour, the relay, catch-up or
   a bundle took it), Received by another device (from explicit acknowledgements, which also
-  close F2b).
+  close F2b). Planned together with D4: a holder's buffer cannot name frames by its own
+  sequence numbers to a device that got them live, so the acknowledgement is stated in
+  D4's terms ("I hold device X's ops through n"), which every carrier can report.
 
 ## 7. The TLA+ model
 
@@ -235,7 +258,7 @@ unsafe rule must still fail, which shows the model can tell them apart.
 |---|---|---|---|
 | `Delivery` | NoLoss (P3, safety form): an op sent is held everywhere or still buffered somewhere | acks per account (fails, F2); implicit per device (fails, F2b); explicit (holds, R2) | 2 accounts, 3 devices, 3 ops |
 | `Blobs` | Available (P5, liveness under Φ_blob) | edge-triggered (fails, F1); level-triggered (holds, R1) | 3 devices, 2 files |
-| `Commits` | Agreement (P1) for one epoch | gossip (fails, F8); mixed relay-only and gossip (fails, F9); relay folder as sequencer (holds, D2) | 3 members, 3 commits |
+| `Commits` | Agreement (P1) for one epoch | gossip (fails, F8); mixed: some members cannot reach the relay and follow gossip (fails, the F9 residual); relay folder as sequencer for every member (holds, D2, built) | 3 members, 3 commits |
 
 What the model does not cover: MLS itself, the fold rules (tested by permutation in
 `harmony-model`), age-based retention (the documented fairness limit), and anything below
