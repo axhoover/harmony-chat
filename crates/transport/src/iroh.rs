@@ -334,6 +334,25 @@ impl IrohTransport {
         endpoint_peer_addr(&self.endpoint)
     }
 
+    /// Where call peers should dial us for media (a `MediaReach` beat): our
+    /// endpoint id and home-relay url only, when we have a relay (no IP address
+    /// goes to members we never connect to; a connection that opens through the
+    /// relay then finds a direct path itself), else our direct addresses (local
+    /// mode, where there is no relay).
+    pub fn media_reach_addr(&self) -> PeerAddr {
+        let mut addr = endpoint_peer_addr(&self.endpoint);
+        if addr.relay_url.is_some() {
+            addr.direct_addrs.clear();
+        }
+        addr
+    }
+
+    /// Whether we hold an attested OUTBOUND media connection to `to` (one we can
+    /// send its call media on).
+    pub fn has_media_connection(&self, to: DeviceId) -> bool {
+        lock(&self.media_connections).contains_key(&to)
+    }
+
     /// Join a space's gossip topic, seeding the swarm with `bootstrap_peers`.
     ///
     /// `topic_key` selects the topic together with the name (see

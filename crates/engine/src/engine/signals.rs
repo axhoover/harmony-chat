@@ -108,6 +108,22 @@ impl<S: EngineStore> Engine<S> {
         )
     }
 
+    /// Tell `space` where to dial THIS device for call media (a [`MediaReach`]).
+    /// The runner sends it while we are in a call there, so every other call
+    /// member can connect to us even when the space's overlay does not link us. A
+    /// beat over its caps is [`EngineError::InvalidReach`]. A [`Signal`] (see
+    /// [`Self::send_signal`]).
+    pub fn send_media_reach(
+        &mut self,
+        space: &SpaceId,
+        reach: MediaReach,
+    ) -> Result<EngineStep, EngineError> {
+        if !reach.is_valid() {
+            return Err(EngineError::InvalidReach);
+        }
+        self.send_signal(space, &Signal::Reach(reach))
+    }
+
     /// Record that we STARTED (`sharing = true`) or STOPPED (`sharing = false`)
     /// sharing our screen on `space` (DEFERRED.md #85a) and announce it at once with
     /// a [`MemberState`] beat (later heartbeats repeat it). The step also carries our
@@ -198,6 +214,20 @@ impl<S: EngineStore> Engine<S> {
                     identity: sender,
                     device: harmony_account::device_id(&opened.device.device_key),
                     sent_ms: beat.sent_ms,
+                });
+            }
+            Signal::Reach(reach) => {
+                if !reach.is_valid() {
+                    step.events.push(EngineEvent::Warning(format!(
+                        "dropped a media address beat over its caps from {sender:?}"
+                    )));
+                    return Ok(());
+                }
+                step.events.push(EngineEvent::MediaReach {
+                    space: space.clone(),
+                    identity: sender,
+                    device: harmony_account::device_id(&opened.device.device_key),
+                    reach,
                 });
             }
         }

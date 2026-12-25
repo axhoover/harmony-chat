@@ -18,6 +18,7 @@
 //! Secrets (root seeds, device seeds, the recovery phrase) live in
 //! `harmony-identity`; this crate only takes a `&SigningKey` to sign with.
 
+mod deletion;
 mod device;
 mod error;
 pub mod invite;
@@ -27,6 +28,7 @@ mod record;
 mod recovery;
 mod verify;
 
+pub use crate::deletion::{DeletionNotice, MAX_DELETION_NOTICE_BYTES};
 pub use crate::device::{
     CertBody, DeviceCert, DeviceCredential, DeviceRevocation, RevocationBody, VerifiedDevice,
 };

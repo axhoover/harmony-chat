@@ -325,7 +325,6 @@ fn the_owner_deletes_the_space_for_everyone() {
 /// deletion by anyone but the owner, or in someone else's name.
 #[test]
 fn only_the_owner_may_delete_a_space() {
-    use harmony_core_types::SpaceDeletion;
     use harmony_engine::{authorize_commit, ContextRefusal};
     let ch = space();
     let (mut alice, mut bob, mut carol) = alice_bob_carol();
@@ -360,34 +359,203 @@ fn only_the_owner_may_delete_a_space() {
     ));
 
     let old = alice.engine.space_context(&ch).unwrap();
-    let deleted_by = |by: &IdentityId| {
-        let mut new = old.clone();
-        new.deleted = Some(SpaceDeletion {
-            by: by.clone(),
-            at_ms: 1,
-        });
-        new
+    // The context a deletion edit makes, signed by `signer`'s device.
+    let deleted_by = |signer: &Dev| {
+        old.apply(&signer.engine.deletion_edit(&ch, 1).unwrap(), 1)
+            .unwrap()
     };
     // An administrator who is not the owner.
     assert_eq!(
-        authorize_commit(&old, &deleted_by(&bob_id), &bob_id, &[], &[], &[]),
+        authorize_commit(&old, &deleted_by(&bob), &bob_id, &[], &[], &[]),
         Err(ContextRefusal::Delete)
     );
     // The owner's deletion, committed by someone else in the owner's name.
     assert_eq!(
-        authorize_commit(&old, &deleted_by(&alice.id), &bob_id, &[], &[], &[]),
+        authorize_commit(&old, &deleted_by(&alice), &bob_id, &[], &[], &[]),
         Err(ContextRefusal::Delete)
     );
     // The owner, in their own name.
     assert_eq!(
-        authorize_commit(&old, &deleted_by(&alice.id), &alice.id, &[], &[], &[]),
+        authorize_commit(&old, &deleted_by(&alice), &alice.id, &[], &[], &[]),
         Ok(())
     );
     // Once deleted, nothing changes again, even undeleting by the owner.
-    let gone = deleted_by(&alice.id);
+    let gone = deleted_by(&alice);
     assert_eq!(
         authorize_commit(&gone, &old, &alice.id, &[], &[], &[]),
         Err(ContextRefusal::Deleted)
+    );
+
+    // The deleting commit must carry the owner's signed notice (logic review
+    // L10), matching the deletion: none, someone else's, another time, or a
+    // broken signature is refused.
+    let without = |notice: Option<Vec<u8>>| {
+        let mut new = deleted_by(&alice);
+        new.deletion_notice = notice;
+        new
+    };
+    let refused = Err(ContextRefusal::DeletionNotice);
+    assert_eq!(
+        authorize_commit(&old, &without(None), &alice.id, &[], &[], &[]),
+        refused
+    );
+    let bobs = deleted_by(&bob).deletion_notice;
+    assert_eq!(
+        authorize_commit(&old, &without(bobs), &alice.id, &[], &[], &[]),
+        refused
+    );
+    let mut later = alice.engine.deletion_edit(&ch, 2).unwrap();
+    let ContextEdit::Delete { notice, .. } = &mut later else {
+        panic!("a deletion edit");
+    };
+    let later_notice = notice.clone();
+    assert_eq!(
+        authorize_commit(&old, &without(Some(later_notice)), &alice.id, &[], &[], &[]),
+        refused
+    );
+    let mut forged =
+        harmony_account::DeletionNotice::from_bytes(&deleted_by(&alice).deletion_notice.unwrap())
+            .unwrap();
+    let last = forged.signature.len() - 1;
+    forged.signature[last] ^= 1;
+    assert_eq!(
+        authorize_commit(
+            &old,
+            &without(Some(forged.to_bytes().unwrap())),
+            &alice.id,
+            &[],
+            &[],
+            &[]
+        ),
+        refused
+    );
+    // And a notice never comes without the deletion.
+    let mut sneaky = old.clone();
+    sneaky.deletion_notice = deleted_by(&alice).deletion_notice;
+    assert!(matches!(
+        authorize_commit(&old, &sneaky, &alice.id, &[], &[], &[]),
+        Err(ContextRefusal::Invalid(_))
+    ));
+}
+
+/// A member away for longer than everyone kept the deleted space still learns of
+/// the deletion (logic review L10). Bob applied the deletion and keeps the
+/// owner's notice after FORGETTING the space; Carol, who never got the deleting
+/// commit, asks him, proving she holds the space's topic key, and deletes the
+/// space herself. A stranger's question gets nothing, and Carol accepts only the
+/// owner's notice for this very space.
+#[test]
+fn a_former_member_hands_the_deletion_notice_to_a_member_who_was_away() {
+    let ch = space();
+    let (mut alice, mut bob, mut carol) = alice_bob_carol();
+    let topic_key = [42u8; 32];
+    for dev in [&mut alice, &mut bob, &mut carol] {
+        dev.engine.save_topic_key(&ch, &topic_key).unwrap();
+    }
+    let sent = alice
+        .engine
+        .send_op(&ch, post("before"), None, 90_000)
+        .unwrap();
+    deliver(&sent, &mut carol, &alice.id, 90_000);
+    assert!(!ids(&carol).is_empty());
+
+    // A notice signed by someone who is not the owner is refused by Carol.
+    let ContextEdit::Delete { notice: bobs, .. } = bob.engine.deletion_edit(&ch, 95_000).unwrap()
+    else {
+        panic!("a deletion edit");
+    };
+    assert!(matches!(
+        carol.engine.apply_deletion_notice(&ch, &bobs),
+        Err(EngineError::DeletionNotice(_))
+    ));
+    // So is the owner's notice for ANOTHER space.
+    let ContextEdit::Delete {
+        notice: elsewhere, ..
+    } = alice
+        .engine
+        .deletion_edit(&SpaceId([8; 32]), 95_000)
+        .unwrap()
+    else {
+        panic!("a deletion edit");
+    };
+    assert!(matches!(
+        carol.engine.apply_deletion_notice(&ch, &elsewhere),
+        Err(EngineError::DeletionNotice(_))
+    ));
+    assert!(carol.engine.space_deletion(&ch).is_none());
+
+    // The owner deletes; Bob applies it, then forgets the space.
+    let staged = alice.engine.delete_space(&ch, 100_000).unwrap();
+    deliver(&staged, &mut bob, &alice.id, 100_000);
+    bob.engine.tick(100_010).unwrap();
+    assert!(bob.engine.space_deletion(&ch).is_some());
+    bob.engine.leave_space(&ch).unwrap();
+    assert!(bob.engine.epoch(&ch).is_none(), "Bob forgot the space");
+
+    // Carol asks from her endpoint; Bob answers only a proof for that endpoint.
+    let carol_endpoint = [3u8; 32];
+    let proof = carol
+        .engine
+        .deletion_query_proof(&ch, &carol_endpoint)
+        .unwrap()
+        .expect("Carol can ask");
+    assert_eq!(
+        bob.engine
+            .answer_deletion_query(&ch, &[4u8; 32], &proof)
+            .unwrap(),
+        None,
+        "a proof replayed from another endpoint"
+    );
+    let stranger = blake3::keyed_hash(&[0u8; 32], &carol_endpoint);
+    assert_eq!(
+        bob.engine
+            .answer_deletion_query(&ch, &carol_endpoint, stranger.as_bytes())
+            .unwrap(),
+        None,
+        "a stranger without the topic key"
+    );
+    let notice = bob
+        .engine
+        .answer_deletion_query(&ch, &carol_endpoint, &proof)
+        .unwrap()
+        .expect("Bob kept the notice");
+
+    let applied = carol.engine.apply_deletion_notice(&ch, &notice).unwrap();
+    assert!(deleted_event(&applied));
+    let deletion = carol.engine.space_deletion(&ch).expect("deleted");
+    assert_eq!(deletion.by, alice.id);
+    assert_eq!(deletion.at_ms, 100_000);
+    assert!(ids(&carol).is_empty(), "history erased");
+    assert!(matches!(
+        carol.engine.send_op(&ch, post("hello?"), None, 110_000),
+        Err(EngineError::SpaceDeleted(_))
+    ));
+    // Once deleted she asks no more, and a second notice changes nothing.
+    assert_eq!(
+        carol
+            .engine
+            .deletion_query_proof(&ch, &carol_endpoint)
+            .unwrap(),
+        None
+    );
+    assert!(!deleted_event(
+        &carol.engine.apply_deletion_notice(&ch, &notice).unwrap()
+    ));
+    // Carol keeps the tombstone in turn, so she can tell the next one.
+    carol.engine.leave_space(&ch).unwrap();
+    let again = blake3::keyed_hash(
+        &blake3::derive_key(
+            "harmony-chat 2026-12-25 space deletion query key v1",
+            &[topic_key.as_slice(), ch.0.as_slice()].concat(),
+        ),
+        &[5u8; 32],
+    );
+    assert_eq!(
+        carol
+            .engine
+            .answer_deletion_query(&ch, &[5u8; 32], again.as_bytes())
+            .unwrap(),
+        Some(notice)
     );
 }
 

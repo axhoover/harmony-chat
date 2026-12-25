@@ -102,6 +102,14 @@ impl<S: EngineStore> Engine<S> {
         if self.deleted.contains_key(space) {
             return false;
         }
+        // A person's own entry lives only in their OWN note to self: the agreed
+        // context names exactly the author's account (R12, docs/sync-model.md).
+        if matches!(content, Content::Personal(_)) {
+            return self
+                .space_context(space)
+                .and_then(|c| c.direct)
+                .is_some_and(|d| d.accounts.as_slice() == std::slice::from_ref(author));
+        }
         // A direct conversation carries messages only (no channels, roles, ...).
         if self.is_direct(space) && !super::direct::allowed_in_direct(content) {
             return false;

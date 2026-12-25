@@ -20,8 +20,8 @@ use harmony_account::invite::InviteProof;
 use harmony_core_types::{Admission, ContextEdit, InviteKey, SpaceContext};
 
 /// How many optional fields at the end of [`SpaceContext`] a stored context
-/// may lack (`direct`, `parent`).
-const TRAILING_OPTIONAL_FIELDS: usize = 2;
+/// may lack (`direct`, `parent`, `deletion_notice`).
+const TRAILING_OPTIONAL_FIELDS: usize = 3;
 
 /// The version byte in front of an encoded [`SpaceContext`].
 pub const CONTEXT_VERSION: u8 = 1;
@@ -42,7 +42,8 @@ pub fn decode_space_context(bytes: &[u8]) -> Result<SpaceContext, EngineError> {
         Some((&CONTEXT_VERSION, body)) => postcard::from_bytes(body)
             .or_else(|e| {
                 // A context written before its LAST optional fields existed
-                // (`direct`: v0.3.0; `parent`: v0.3.2 and older) ends where they
+                // (`direct`: v0.3.0; `parent`: v0.3.2 and older;
+                // `deletion_notice`: protocol 28 and older) ends where they
                 // would start; their absence means `None` (postcard's 0x00). So
                 // existing spaces keep their stored state.
                 (1..=TRAILING_OPTIONAL_FIELDS)
@@ -111,6 +112,8 @@ pub enum ContextRefusal {
     Deleted,
     #[error("only the owner may delete the space, in their own name")]
     Delete,
+    #[error("a deletion needs the owner's signed deletion notice, matching it")]
+    DeletionNotice,
     #[error("that ban is not permitted (it needs ban-members and a higher rank, in the banner's own name)")]
     Ban,
     #[error("lifting a ban needs the ban-members permission")]
@@ -249,6 +252,22 @@ pub fn authorize_context_change(
         let owner = table.is_owner(committer) || table.owner.is_none();
         if !owner || deletion.by != *committer {
             return Err(ContextRefusal::Delete);
+        }
+        // The deleting commit carries the owner's signed notice, which members
+        // keep after forgetting the space and hand to a member who was away
+        // (logic review L10). It must name the committer and the same time and
+        // be signed by a device of that account. The notice also names the space;
+        // this rule does not know the group's id, so whoever stores or applies a
+        // notice checks that part ([`Engine::apply_deletion_notice`]).
+        let signed = new
+            .deletion_notice
+            .as_deref()
+            .and_then(|bytes| harmony_account::DeletionNotice::from_bytes(bytes).ok())
+            .is_some_and(|notice| {
+                notice.by == *committer && notice.at_ms == deletion.at_ms && notice.verify().is_ok()
+            });
+        if !signed {
+            return Err(ContextRefusal::DeletionNotice);
         }
     }
 
@@ -694,10 +713,7 @@ impl<S: EngineStore> Engine<S> {
         space: &SpaceId,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        let edit = ContextEdit::Delete(harmony_core_types::SpaceDeletion {
-            by: self.me.clone(),
-            at_ms: now_ms,
-        });
+        let edit = self.deletion_edit(space, now_ms)?;
         self.edit_space_context(space, &edit, now_ms)
     }
 
@@ -935,6 +951,9 @@ impl<S: EngineStore> Engine<S> {
                     Some(deletion) if !self.deleted.contains_key(space) => Some(deletion.clone()),
                     _ => None,
                 };
+                let notice = newly_deleted
+                    .as_ref()
+                    .and_then(|_| context.deletion_notice.clone());
                 step.events.push(EngineEvent::SpaceContextChanged {
                     space: space.clone(),
                     context: Box::new(context),
@@ -942,6 +961,15 @@ impl<S: EngineStore> Engine<S> {
                 self.context_seen.insert(space.clone(), bytes);
                 if let Some(deletion) = newly_deleted {
                     self.deleted.insert(space.clone(), deletion.clone());
+                    // Keep the owner's notice for members who come back after
+                    // everyone forgot the space (logic review L10).
+                    if let Some(notice) = &notice {
+                        if let Err(e) = self.keep_tombstone(space, notice) {
+                            step.events.push(EngineEvent::Warning(format!(
+                                "could not keep the tombstone of a deleted space: {e}"
+                            )));
+                        }
+                    }
                     step.events.push(EngineEvent::SpaceDeleted {
                         space: space.clone(),
                         deletion,

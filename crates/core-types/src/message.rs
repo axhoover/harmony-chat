@@ -112,6 +112,71 @@ pub enum Content {
     /// NEVER constructed on the send path and NEVER written to the wire:
     /// `harmony-engine` refuses to encode it.
     Unknown { kind: u32, raw: Vec<u8> },
+    /// One of the person's OWN entries, kept in their note to self so every device
+    /// of the account sees it (docs/sync-model.md, R12): per key, the entry with the
+    /// greatest `OrderKey` wins (`harmony_model::fold_personal`). Only ever sent in,
+    /// and only ever accepted from, the author's own note to self; travels in that
+    /// note's newcomer bundle and nowhere else. LAST: the variant order is the
+    /// stored encoding, and existing rows keep their indexes.
+    Personal(PersonalEntry),
+}
+
+/// One entry of a person's own state, shared by all their devices through their
+/// note to self. `value: None` clears the key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersonalEntry {
+    pub key: PersonalKey,
+    pub value: Option<PersonalValue>,
+}
+
+/// What a [`PersonalEntry`] is about: an APPEND-ONLY enum of key families (never
+/// reorder; later families such as read marks or verified people take the next
+/// variant).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum PersonalKey {
+    /// Whether the person's devices should be in this space.
+    Space(crate::SpaceId),
+}
+
+/// The value of a [`PersonalEntry`]; its variant matches the key's family
+/// ([`PersonalEntry::is_consistent`]). APPEND-ONLY like [`PersonalKey`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PersonalValue {
+    /// For [`PersonalKey::Space`].
+    Space(SpaceFollow),
+}
+
+/// Whether the person's devices should be in a space, and how a device that is not
+/// yet can get in. A device of an account that is a member needs no invite, so the
+/// contacts and the topic check are all a sibling needs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceFollow {
+    /// `true`: be in the space; `false`: the person left it (or was removed), so
+    /// their devices leave it quietly too.
+    pub joined: bool,
+    /// The space's name when written, shown while a device joins (at most
+    /// [`MAX_FOLLOW_NAME_CHARS`]).
+    pub name: String,
+    /// Members who can admit a device, each an opaque address the shell
+    /// understands (at most [`MAX_PRIVATE_CONTACTS`], each at most
+    /// [`MAX_PRIVATE_CONTACT_BYTES`], as in a private channel link).
+    pub contacts: Vec<Vec<u8>>,
+    /// The check on the space's topic key, so a device accepts a Welcome only into
+    /// the real space (as an invite link's `topic_check`).
+    pub topic_check: Option<[u8; 32]>,
+}
+
+/// The longest space name a [`SpaceFollow`] carries, in characters.
+pub const MAX_FOLLOW_NAME_CHARS: usize = 100;
+
+impl PersonalEntry {
+    /// Whether the value (if any) belongs to the key's family.
+    pub fn is_consistent(&self) -> bool {
+        match (&self.key, &self.value) {
+            (_, None) => true,
+            (PersonalKey::Space(_), Some(PersonalValue::Space(_))) => true,
+        }
+    }
 }
 
 /// A chat message (Discord-style): text with optional @-mentions, an optional
@@ -359,6 +424,8 @@ pub enum ContentError {
     BadPoll(&'static str),
     #[error("invalid vote: choices must be distinct option numbers in increasing order")]
     BadVote,
+    #[error("a personal entry has a value of another family, a bad name or bad contacts")]
+    Personal,
 }
 
 /// The rules for a poll on a post: a non-empty question, [`MIN_POLL_OPTIONS`] to
@@ -507,6 +574,26 @@ impl Content {
                 Err(ContentError::GeneralChannel)
             }
             Content::Call(_) => Ok(()),
+            Content::Personal(entry) => {
+                if !entry.is_consistent() {
+                    return Err(ContentError::Personal);
+                }
+                match &entry.value {
+                    Some(PersonalValue::Space(follow)) => {
+                        let bad_name = follow.name.chars().count() > MAX_FOLLOW_NAME_CHARS
+                            || follow.name.chars().any(char::is_control);
+                        let bad_contact = follow
+                            .contacts
+                            .iter()
+                            .any(|c| c.is_empty() || c.len() > MAX_PRIVATE_CONTACT_BYTES);
+                        if bad_name || bad_contact || follow.contacts.len() > MAX_PRIVATE_CONTACTS {
+                            return Err(ContentError::Personal);
+                        }
+                        Ok(())
+                    }
+                    None => Ok(()),
+                }
+            }
             Content::Delete { .. }
             | Content::Moderate { .. }
             | Content::Pin(_)
@@ -833,6 +920,8 @@ pub enum Signal {
     Typing(TypingBeat),
     /// Whose screen shares the sender is watching (see [`WatchBeat`]).
     Watching(WatchBeat),
+    /// Where to dial the sender's device for call media (see [`MediaReach`]).
+    Reach(MediaReach),
 }
 
 /// One member's whole ephemeral state on a space, in ONE beat: whether it is
@@ -905,6 +994,53 @@ pub struct WatchBeat {
     pub sharers: Vec<crate::IdentityId>,
     /// The sender's wall-clock millis when it emitted the beat (reorder tiebreak only).
     pub sent_ms: u64,
+}
+
+/// "Dial this device HERE for call media": a call member's device sends it on the
+/// space while it is in a call, so every other call member can open a media
+/// connection to it even when the two are not gossip neighbours and never
+/// exchanged a direct message (the only other address sources). Without it, two
+/// members of a larger space (or of a small one whose overlay happens not to link
+/// them) could sit in the same call and never hear each other.
+///
+/// It names the sender's transport endpoint and how to reach it. A sender with a
+/// home relay gives ONLY that relay's url (no IP address: the connection starts
+/// through the relay and the two endpoints then try a direct path, so only call
+/// peers that actually connect see an address); a sender without one (local
+/// mode) gives its direct addresses. Nothing here is trusted: the media
+/// connection's attestation still proves which device answered, so a wrong or
+/// forged address only costs a failed dial. A [`Signal`]: authenticated to its
+/// sending DEVICE, never logged, never relayed for catch-up. `sent_ms` is a
+/// reorder tiebreak only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaReach {
+    /// The sender's transport endpoint id (its iroh public key).
+    pub endpoint: [u8; 32],
+    /// The sender's home relay url, if it has one (at most
+    /// [`MAX_REACH_RELAY_URL_BYTES`] bytes).
+    pub relay_url: Option<String>,
+    /// Direct socket addresses, only when there is no relay (at most
+    /// [`MAX_REACH_ADDRS`]).
+    pub direct_addrs: Vec<std::net::SocketAddr>,
+    /// The sender's wall-clock millis when it emitted the beat (reorder tiebreak only).
+    pub sent_ms: u64,
+}
+
+/// The most direct addresses one [`MediaReach`] may carry.
+pub const MAX_REACH_ADDRS: usize = 8;
+
+/// The longest relay url one [`MediaReach`] may carry, in bytes.
+pub const MAX_REACH_RELAY_URL_BYTES: usize = 256;
+
+impl MediaReach {
+    /// Whether the beat is within its caps (checked on send and on receipt).
+    pub fn is_valid(&self) -> bool {
+        self.direct_addrs.len() <= MAX_REACH_ADDRS
+            && self
+                .relay_url
+                .as_ref()
+                .is_none_or(|u| !u.is_empty() && u.len() <= MAX_REACH_RELAY_URL_BYTES)
+    }
 }
 
 /// The most screen shares one [`WatchBeat`] may name. A voice room rarely has more
@@ -1030,6 +1166,38 @@ mod tests {
             Signal::Watching(back) => assert_eq!(back, beat),
             other => panic!("expected Watching, got {other:?}"),
         }
+    }
+
+    /// A [`Signal::Reach`] round-trips, and its caps hold.
+    #[test]
+    fn media_reach_round_trips_and_is_capped() {
+        let reach = MediaReach {
+            endpoint: [9; 32],
+            relay_url: Some("https://relay.example/".into()),
+            direct_addrs: vec!["127.0.0.1:4000".parse().expect("addr")],
+            sent_ms: 5,
+        };
+        assert!(reach.is_valid());
+        let bytes = postcard::to_allocvec(&Signal::Reach(reach.clone())).expect("encode");
+        match postcard::from_bytes::<Signal>(&bytes).expect("decode") {
+            Signal::Reach(back) => assert_eq!(back, reach),
+            other => panic!("expected Reach, got {other:?}"),
+        }
+        let many = MediaReach {
+            direct_addrs: vec!["127.0.0.1:1".parse().expect("addr"); MAX_REACH_ADDRS + 1],
+            ..reach.clone()
+        };
+        assert!(!many.is_valid());
+        let long = MediaReach {
+            relay_url: Some("x".repeat(MAX_REACH_RELAY_URL_BYTES + 1)),
+            ..reach.clone()
+        };
+        assert!(!long.is_valid());
+        let empty = MediaReach {
+            relay_url: Some(String::new()),
+            ..reach
+        };
+        assert!(!empty.is_valid());
     }
 
     /// #90: custom-emoji validation accepts the documented names/types/sizes and

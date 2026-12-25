@@ -94,6 +94,9 @@ pub(crate) struct CallState {
     /// detached send task: a link that cannot keep up shows here first. Drives the
     /// screen share's congestion handling ([`watch`](super::watch)).
     pub(crate) send_backlog: HashMap<DeviceId, Arc<AtomicUsize>>,
+    /// Where each call device asked to be dialed for media (its newest
+    /// `MediaReach` beat by `sent_ms`), see `loop_state/reach.rs`.
+    pub(crate) reach: crate::loop_state::reach::ReachState,
 }
 
 /// Per-call audio I/O for ONE media-active space.
@@ -909,16 +912,23 @@ impl LoopState {
             .get(space)
             .cloned()
             .unwrap_or_default();
+        let now = now_ms();
         for member in members {
             let transport = Arc::clone(&self.transport);
             let learned = learned.clone();
             let space = space.clone();
+            // The address the member itself gave (`loop_state/reach.rs`) goes first.
+            let own = self.call.reach.addr(&space, &member, now);
             self.tasks.spawn(async move {
                 // The learned book holds only peers we exchanged a direct message
                 // with; add the space's gossip neighbours, so two members who each
                 // joined through someone else can still reach each other.
-                let candidates =
+                let mut candidates =
                     with_neighbors(learned, transport.space_neighbor_addrs(&space).await);
+                if let Some(own) = own {
+                    candidates.retain(|p| p.endpoint_pubkey != own.endpoint_pubkey);
+                    candidates.insert(0, own);
+                }
                 for addr in candidates {
                     match transport.connect_media(&addr, member).await {
                         Ok(()) => return, // attested as the expected member

@@ -700,6 +700,9 @@ pub fn permission_for(content: &Content) -> Permissions {
         Content::Vote(_) => Permissions::ADD_REACTIONS,
         // Space-wide policy (what newcomers are shown) is a space setting.
         Content::Policy(_) => Permissions::MANAGE_SPACE,
+        // A person's own entry, in their own note to self (the engine refuses it
+        // anywhere else): nothing to grant.
+        Content::Personal(_) => Permissions::NONE,
         // Logging a request to join is open to any member (whoever the joiner
         // reached relays it); declining one is an admission decision.
         Content::Admission(crate::AdmissionOp::Request { .. }) => Permissions::NONE,

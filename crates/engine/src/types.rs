@@ -410,6 +410,16 @@ pub enum EngineEvent {
         watching_us: bool,
         sent_ms: u64,
     },
+    /// A member's device told us where to dial it for call media on `space` (a
+    /// [`harmony_core_types::MediaReach`], signed by that device). Emitted per beat;
+    /// the runner consumes it (dials a call device it has no media connection to)
+    /// and never forwards it to the app. Ephemeral, never logged or relayed.
+    MediaReach {
+        space: SpaceId,
+        identity: IdentityId,
+        device: DeviceId,
+        reach: harmony_core_types::MediaReach,
+    },
     /// The members currently watching OUR screen share on `space` changed (sorted
     /// accounts; empty once nobody watches). RUNNER-emitted and LOCAL, like
     /// [`Self::SpeakingChanged`]: the sharer's own tile shows how many watch.
@@ -742,6 +752,10 @@ pub enum EngineError {
     /// [`MAX_WATCHED_SHARES`](harmony_core_types::MAX_WATCHED_SHARES) sharers.
     #[error("cannot watch {0} screen shares at once")]
     TooManyWatched(usize),
+    /// A media address beat over its caps
+    /// ([`MediaReach::is_valid`](harmony_core_types::MediaReach::is_valid)).
+    #[error("media address beat over its caps")]
+    InvalidReach,
     #[error("store-and-forward error: {0}")]
     StoreForward(#[from] StoreForwardError),
     #[error("transport frame error: {0}")]
@@ -809,6 +823,9 @@ pub enum EngineError {
     /// sent to it, and it admits nobody.
     #[error("this space was deleted")]
     SpaceDeleted(SpaceId),
+    /// A deletion notice was refused or could not be made (logic review L10).
+    #[error("deletion notice: {0}")]
+    DeletionNotice(String),
     #[error("invalid profile: {0}")]
     InvalidProfile(String),
     #[error("not joined to channel {0:?}")]

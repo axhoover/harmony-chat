@@ -3603,6 +3603,7 @@ dependencies = [
  "harmony-engine",
  "harmony-identity",
  "harmony-media-io",
+ "harmony-model",
  "harmony-screen",
  "harmony-store",
  "harmony-transport",

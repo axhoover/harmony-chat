@@ -132,6 +132,7 @@ async fn join(
         note: String::new(),
         relay: None,
         topic_check: None,
+        followed: false,
     };
     h.join_space_with(ch.clone(), bootstrap, ticket).await
 }
@@ -4291,6 +4292,111 @@ async fn a_linked_device_gets_history_joins_and_speaks_as_the_account() {
     phone.shutdown().await;
 }
 
+/// Sync rule R12: a space the person creates AFTER linking reaches the linked
+/// device by itself (the bug: linking copied the space list once, so a space
+/// made later on the laptop never showed on the phone), and leaving it on the
+/// laptop takes the phone out too. The laptop records each in its note to self;
+/// the phone follows the entries.
+#[tokio::test]
+async fn a_space_made_after_linking_follows_the_person_to_the_linked_device() {
+    use harmony_runner::link::{open_link, NewDeviceLink};
+
+    init_tracing();
+    let laptop = spawn_peer("alice").await;
+    let ch = space();
+    timeout(T, found(&laptop.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+
+    let phone_link = NewDeviceLink::start(NetMode::Local, "phone".into())
+        .await
+        .expect("start link");
+    let code = phone_link.code();
+    let phone_side = tokio::spawn(phone_link.connected());
+    let request = timeout(T, open_link(NetMode::Local, &code))
+        .await
+        .expect("dial timeout")
+        .expect("dial ok");
+    let linking = phone_side.await.expect("join").expect("phone connected");
+    let receiving = tokio::spawn(linking.receive());
+    timeout(T, request.approve(&laptop.handle, Vec::new()))
+        .await
+        .expect("approve timeout")
+        .expect("approve ok");
+    let linked = receiving.await.expect("join").expect("received");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (keystore, state) = linked
+        .finish(dir.path().join("keystore.json"), PASSWORD)
+        .expect("finish keystore");
+    let mut store = RedbStore::open(dir.path().join("store.redb")).expect("store");
+    state.import_history(&mut store).expect("import");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        Arc::new(engine.keystore().attestation_signer().expect("signer")),
+    )
+    .await
+    .expect("transport");
+    let (phone, _phone_join) = Runner::spawn(engine, transport, runner_config());
+    let mut phone_events = phone.events().expect("phone events");
+    // As the app does: the spaces linking copied are joined as FOLLOWED joins,
+    // which record nothing (the laptop's entries already say so).
+    let followed = JoinTicket {
+        followed: true,
+        ..JoinTicket::default()
+    };
+    timeout(
+        T,
+        phone.join_space_with(ch.clone(), vec![state.bootstrap.clone()], followed),
+    )
+    .await
+    .expect("join timeout")
+    .expect("join ok");
+    wait_for(&mut phone_events, "phone joined", |e| is_joined(e, &ch)).await;
+
+    // A space made on the laptop now reaches the phone with no invite (the
+    // laptop, no longer alone in its account, starts its note to self for it).
+    let later = SpaceId::from_label("made later");
+    timeout(T, found(&laptop.handle, &later))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(Duration::from_secs(60), async {
+        loop {
+            match phone_events.recv().await {
+                Some(e) if is_joined(&e, &later) => return,
+                Some(_) => continue,
+                None => panic!("phone events closed"),
+            }
+        }
+    })
+    .await
+    .expect("the phone never followed the new space");
+
+    // Leaving it on the laptop takes the phone out too.
+    timeout(T, laptop.handle.leave_space(later.clone()))
+        .await
+        .expect("leave timeout")
+        .expect("leave ok");
+    wait_for(
+        &mut phone_events,
+        "phone left",
+        |e| matches!(e, EngineEvent::SpaceLeft(s) if *s == later),
+    )
+    .await;
+    assert!(!phone.spaces().await.expect("spaces").contains(&later));
+    assert!(phone.spaces().await.expect("spaces").contains(&ch));
+    phone.shutdown().await;
+}
+
 /// Wait until `events` reports the file `hash` held locally.
 async fn wait_file_available(events: &mut StateEvents, what: &str, hash: [u8; 32]) {
     wait_for(
@@ -4972,6 +5078,7 @@ async fn invites_v2_approval_mode_admits_after_approval() {
         note: "from the meetup".into(),
         relay: None,
         topic_check: None,
+        followed: false,
     };
     timeout(
         T,
@@ -5083,6 +5190,7 @@ async fn a_welcome_failing_the_invites_topic_check_is_refused() {
         note: String::new(),
         relay: None,
         topic_check: Some([0u8; 32]),
+        followed: false,
     };
     timeout(
         T,
@@ -5446,4 +5554,105 @@ async fn a_direct_conversation_rides_the_shared_space() {
     b.handle.shutdown().await;
     timeout(T, a.join).await.expect("a ended").expect("a clean");
     timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+// =============================================================================
+// Deletion notices (logic review L10)
+// =============================================================================
+
+/// A member offline for longer than the others keep a deleted space still
+/// learns that it was deleted. A and B apply the owner's deletion and forget the
+/// space (their relay retention here is 1 s); C was offline the whole time, so
+/// no member is left to serve the deleting commit. Each of them keeps the
+/// owner-signed deletion notice and hands it to C when C asks, and C deletes the
+/// space too instead of keeping it forever.
+#[tokio::test]
+async fn a_member_away_past_the_retention_still_learns_the_space_was_deleted() {
+    init_tracing();
+    let ch = space();
+    let quick = EngineConfig {
+        ttl_ms: 1_000,
+        ..engine_config()
+    };
+    let a = spawn_peer_cfg("alice", quick.clone()).await;
+    let b = spawn_peer_cfg("bob", quick).await;
+    let c = spawn_peer("carol").await;
+    let mut a_events = a.handle.events().expect("a events");
+    let mut b_events = b.handle.events().expect("b events");
+    let mut c_events = c.handle.events().expect("c events");
+    let a_addr = a.handle.local_peer_addr();
+
+    timeout(T, found(&a.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, join(&b.handle, &ch, vec![a_addr.clone()]))
+        .await
+        .expect("b join timeout")
+        .expect("b join ok");
+    wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
+    timeout(T, join(&c.handle, &ch, vec![a_addr.clone()]))
+        .await
+        .expect("c join timeout")
+        .expect("c join ok");
+    wait_for(&mut c_events, "C joined", |e| is_joined(e, &ch)).await;
+    // C has learned both of the others before it goes away.
+    timeout(T, a.handle.send_op(ch.clone(), post("hello all"), None))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_for(&mut c_events, "C got A's post", |e| is_text(e, "hello all")).await;
+    wait_for(&mut b_events, "B got A's post", |e| is_text(e, "hello all")).await;
+    drop(c_events);
+    let (_, c) = stop_peer(c).await;
+
+    // The owner deletes the space; A and B apply it, then forget it.
+    timeout(T, a.handle.delete_space(ch.clone()))
+        .await
+        .expect("delete timeout")
+        .expect("delete ok");
+    for (who, events) in [("A", &mut a_events), ("B", &mut b_events)] {
+        wait_for(
+            events,
+            &format!("{who} saw the deletion"),
+            |e| matches!(e, EngineEvent::SpaceDeleted { space, .. } if *space == ch),
+        )
+        .await;
+        wait_for(
+            events,
+            &format!("{who} forgot the space"),
+            |e| matches!(e, EngineEvent::SpaceLeft(s) if *s == ch),
+        )
+        .await;
+    }
+
+    // C comes back. Nobody holds the space any more, only the notice.
+    let c = restart_peer(c).await;
+    let mut c_events = c.handle.events().expect("c2 events");
+    // As the app does at launch: rejoin with the peers it remembers.
+    timeout(T, join(&c.handle, &ch, Vec::new()))
+        .await
+        .expect("c rejoin timeout")
+        .expect("c rejoin ok");
+    let ev = wait_for(
+        &mut c_events,
+        "C learned of the deletion",
+        |e| matches!(e, EngineEvent::SpaceDeleted { space, .. } if *space == ch),
+    )
+    .await;
+    assert!(
+        matches!(&ev, EngineEvent::SpaceDeleted { deletion, .. } if deletion.by == a.id),
+        "the deletion names the owner: {ev:?}"
+    );
+    wait_for(
+        &mut c_events,
+        "C forgot the space",
+        |e| matches!(e, EngineEvent::SpaceLeft(s) if *s == ch),
+    )
+    .await;
+
+    for peer in [a, b, c] {
+        peer.handle.shutdown().await;
+        timeout(T, peer.join).await.expect("ended").expect("clean");
+    }
 }

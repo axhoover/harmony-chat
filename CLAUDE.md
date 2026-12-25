@@ -433,7 +433,7 @@ that still binds new work:
 - **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
   content_body }`, and the RECEIVER derives its id, author and space.** `content_kind` is from
   the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
-  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `ADMISSION`=8 / `PIN`=9 / `VOTE`=10 / `POLICY`=11 / `MODERATE`=12; renumbered at protocol v12 when
+  `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `ADMISSION`=8 / `PIN`=9 / `VOTE`=10 / `POLICY`=11 / `MODERATE`=12 / `PERSONAL`=13; renumbered at protocol v12 when
   Text/File/Mention/Reply merged into ONE `Post { text, mentions, reply_to, attachments, channel }`);
   a new `Content` variant takes
   the next number and adds an arm to `encode_content` + `decode_content`, plus a row in
@@ -458,9 +458,10 @@ that still binds new work:
   Since protocol v13 there are TWO signals: `Signal::State(MemberState { online, availability,
   custom, sharing_screen, protocol, sent_ms })`, a member's WHOLE ephemeral state in one beat
   (presence, manual status, screen share and protocol version), and `Signal::Typing(TypingBeat)`;
-  protocol v27 added `Signal::Watching(WatchBeat)` (see the watchers rule below).
+  protocol v27 added `Signal::Watching(WatchBeat)` (see the watchers rule below) and protocol 29
+  `Signal::Reach(MediaReach)` (where to dial a device for a call, see the call rule below).
   They are encoded as `[SIGNAL_VERSION=1] ‖ postcard(AppEnvelope { kind, body })` with their own
-  append-only registry (`codec::signal_kinds`: `TYPING`=4 / `STATE`=5 / `WATCHING`=6; 0 to 3 were the separate
+  append-only registry (`codec::signal_kinds`: `TYPING`=4 / `STATE`=5 / `WATCHING`=6 / `REACH`=7; 0 to 3 were the separate
   presence/version/status/screen-share beats, RETIRED, never reused; an unknown kind is skipped
   quietly). `MemberState` is FROZEN so every later build can still read `protocol`: new member-state
   information rides a NEW signal kind, never a new field. The beat is sent on every heartbeat
@@ -484,7 +485,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 28) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 29) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -495,7 +496,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 15 still: direct conversations added only new rows, and `decode_space_context` reads a stored context that predates `SpaceContext.direct` or `SpaceContext.parent` as `None`; 15: the relay file buffer limits `DepotConfig::{media_mb, media_file_mb}` in the stored group context; 14: relay joins (`JoinTicket.{relay, topic_check}`, relay-routed mailbox Welcomes and pending-add routes); 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
+  any change to `Message`/`Content` (stored as postcard). (= 15 still: `Content::Personal` is the LAST variant so stored rows keep their encoding, and a stored `JoinTicket` without `followed` reads as not followed (`decode_join_ticket`); direct conversations added only new rows, and `decode_space_context` reads a stored context that predates `SpaceContext.direct` or `SpaceContext.parent` as `None`; 15: the relay file buffer limits `DepotConfig::{media_mb, media_file_mb}` in the stored group context; 14: relay joins (`JoinTicket.{relay, topic_check}`, relay-routed mailbox Welcomes and pending-add routes); 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
   `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
@@ -636,6 +637,19 @@ that still binds new work:
   earlier of `at_ms` and first sight (`pump_deleted_spaces`), so members who were offline still
   pull the deletion, then forgets it locally (`do_leave(.., notify = false)`, no `Leave` op).
   Private channels are their own spaces and are not deleted with the parent.
+  **A deletion outlives the space (sync rule R14, logic review L10).** The deleting commit
+  carries the owner's SIGNED notice (`SpaceContext::deletion_notice`, appended last; a
+  `harmony_account::DeletionNotice` signed with `Keystore::sign_deletion_notice`, made by
+  `Engine::deletion_edit`), and `authorize_context_change` refuses a deletion without a valid
+  one naming the committer and the same `at_ms` (`ContextRefusal::DeletionNotice`). Applying a
+  deletion keeps a TOMBSTONE (`MembershipSlot::Tombstone`: notice + a query key derived from
+  the topic key) that `leave_space` never deletes. The runner's `loop_state/deletion_query.rs`
+  asks remembered peers of every held space (`KxArtifact::DeletionQuery`, proof =
+  keyed-BLAKE3 of our endpoint under the query key, answered only to that authenticated
+  endpoint); `Engine::apply_deletion_notice` accepts only a notice for THIS space from a
+  still-valid device of the owner in OUR role table, from a peer we asked, then deletes and
+  forgets the space at once. Never serve a tombstone without the proof, and never accept a
+  notice that is not the owner's.
 - **COMMIT frames in the store-and-forward buffer are DURABLE (#119).** Every commit the relay
   buffers goes through `Engine::observe_commit`, which also appends it to the store's
   `RELAY_COMMITS` (`RelayMarkStore::append_relay_commit`), and every prune that drops commits
@@ -771,7 +785,8 @@ that still binds new work:
   clear) behind a daily per-route tag. First contact is a REQUEST sealed to the recipient's
   LEAF keys in a route space (`SpaceGroup::seal_direct`) and needs `SEND_DIRECT_MESSAGES`
   (bit 17) there, checked by both sides; accept creates the group and Welcomes the requester.
-  Linked devices learn conversations from SIBLING notices and are added only by a device of
+  Linked devices learn conversations from SIBLING notices (every note to self of the account is
+  joined, even a second one two devices started apart; `direct_with` names the lowest id) and are added only by a device of
   their own account. No shared space left: frames wait in the record's outbox
   (`DirectWaiting`) and go when there is one again (Alex chose this "pause", 2026-12-24).
   `RunnerHandle::spaces` leaves conversations out; they get no beats or catch-up of their own.
@@ -1125,6 +1140,26 @@ that still binds new work:
   (`verify::VerifiedBadge`) and peers' display names have check-like characters stripped at
   ingest (`verify::displayable`), so no name can imitate it. Changing the derivation makes two
   builds disagree: bump the context string.
+
+- **A person's spaces follow them to every device (sync rule R12, protocol 29).** Each device
+  records what the PERSON did in the account's note to self, as `Content::Personal(PersonalEntry
+  { key: PersonalKey::Space(id), value })` (content kind `PERSONAL`=13, no lifetime; `PersonalKey`
+  is an append-only family the person's other settings will join, D3): joined (≤ 3 contacts, the
+  topic check) when it founds a space or a join of the person's own completes, left on every
+  leave (`do_leave`); a device alone in its account writes none. The engine accepts one ONLY in a note to self whose context names the author
+  alone (`permitted`, on send, inbound and in the bundle), and it travels in that note's newcomer
+  bundle as state. `harmony_model::fold_personal`: per key, the greatest `(logical, id)` wins.
+  The runner's `loop_state/linked_spaces.rs` (level-triggered) joins, with no invite, a space an
+  entry says joined that this device is not in (a FOLLOWED join, `JoinTicket::followed`, which
+  records nothing on completion; the app's link-time joins are followed too), and quietly leaves
+  one an entry says left. Never record "joined" just because a device is in a space (a stale
+  device would undo a leave made elsewhere), and never act on a space with a write of ours waiting.
+- **A call member is dialed where it says it is (R13, protocol 29).** Each device in a call sends
+  `Signal::Reach(MediaReach { endpoint, relay_url, direct_addrs, sent_ms })` every 10 s
+  (`loop_state/reach.rs`): ONLY the relay url when it has a relay (no IP to members outside the
+  call's network path), direct addresses only without one. `media_connect_members` tries the
+  member's own fresh reach first, and every call member we hold no media connection to is
+  redialed every `REACH_REDIAL_MS`, so a failed first dial no longer leaves two members silent.
 
 ## Sync model (docs/sync-model.md, Alex 2026-12-24)
 `docs/sync-model.md` is THE reference for how state moves between devices: per kind of data,

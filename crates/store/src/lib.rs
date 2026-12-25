@@ -114,6 +114,7 @@ pub fn feed_channel(content: &Content) -> Option<ChannelId> {
         | Content::Vote(_)
         | Content::Policy(_)
         | Content::Admission(_)
+        | Content::Personal(_)
         | Content::Moderate { .. } => None,
     }
 }
@@ -131,7 +132,9 @@ pub fn is_space_meta(content: &Content) -> bool {
         | Content::Call(_)
         | Content::Pin(_)
         | Content::Policy(_)
-        | Content::Admission(_) => true,
+        | Content::Admission(_)
+        // A person's own entries (their note to self): few, read whole.
+        | Content::Personal(_) => true,
         Content::Post(_)
         | Content::Vote(_)
         | Content::Edit { .. }

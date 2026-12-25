@@ -346,6 +346,12 @@ pub enum MembershipSlot {
     /// to be added, or active), plus frames waiting for a shared space to carry
     /// them. Keyed by the conversation id, which exists before any group state.
     Direct = 4,
+    /// The engine's TOMBSTONE of a space whose owner deleted it (logic review
+    /// L10): the owner's signed deletion notice and the key that proves a
+    /// member's question about it. Written when the deletion is applied and KEPT
+    /// after the space is forgotten (leaving never deletes it), so a member who
+    /// was away too long to get the deleting commit can still learn of it.
+    Tombstone = 5,
 }
 
 impl MembershipSlot {
