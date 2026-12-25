@@ -547,9 +547,12 @@ impl<S: EngineStore> Engine<S> {
                         if message.is_expired(now_ms) {
                             return Ok(());
                         }
-                        // Stamped past any honest clock (F8): never stored and
-                        // never observed, so it cannot pin our clock.
-                        if message.time.logical > MAX_LOGICAL {
+                        // Stamped past the cap of the epoch it was sent in (an
+                        // application message decrypts only in its own epoch, which
+                        // is our current one): never stored and never observed, so
+                        // it cannot pin our clock. Every member judges it by the
+                        // same epoch, so every member drops the same ops (F8, L1).
+                        if message.time.logical > self.current_logical_cap(space) {
                             step.events.push(EngineEvent::Dropped {
                                 space: space.clone(),
                                 reason: format!(
@@ -562,7 +565,7 @@ impl<S: EngineStore> Engine<S> {
                         // arrived after the delete (catch-up reorders): never log or
                         // surface it, so erasure holds in either arrival order.
                         if self.already_deleted(space, &message)? {
-                            self.clock.observe(message.time.logical);
+                            self.observe_clock(space, message.time.logical);
                             return Ok(());
                         }
                         // An op its author was not permitted to send, judged by the
@@ -571,7 +574,7 @@ impl<S: EngineStore> Engine<S> {
                         // log or surface it. Every member holds the same role table
                         // in the same epoch, so every member drops the same ops.
                         if !self.permitted(space, &sender, &message.content) {
-                            self.clock.observe(message.time.logical);
+                            self.observe_clock(space, message.time.logical);
                             step.events.push(EngineEvent::Warning(format!(
                                 "dropped an op {sender:?} was not permitted to send"
                             )));
@@ -580,7 +583,7 @@ impl<S: EngineStore> Engine<S> {
                         self.store.append(message.clone())?;
                         self.relay
                             .observe(space, &sender, now_ms, FrameKind::App, mls);
-                        self.clock.observe(message.time.logical);
+                        self.observe_clock(space, message.time.logical);
                         // A FRESH message is itself a liveness signal: mark its
                         // sender online (so a chatty member never needs an explicit
                         // beat). A redelivered/catch-up message older than the recency

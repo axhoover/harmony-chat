@@ -6140,6 +6140,6 @@ fn an_op_from_the_far_future_is_dropped_and_does_not_pin_the_clock() {
         .expect("send");
     let mine = b.engine.history(&ch).expect("history");
     assert_eq!(mine.len(), 1);
-    assert!(mine[0].time.logical < harmony_engine::MAX_LOGICAL);
+    assert!(mine[0].time.logical < b.engine.current_logical_cap(&ch));
     let _ = sent;
 }

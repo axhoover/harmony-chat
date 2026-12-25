@@ -370,23 +370,23 @@ fn only_the_owner_may_delete_a_space() {
     };
     // An administrator who is not the owner.
     assert_eq!(
-        authorize_commit(&old, &deleted_by(&bob_id), &bob_id, &[], &[]),
+        authorize_commit(&old, &deleted_by(&bob_id), &bob_id, &[], &[], &[]),
         Err(ContextRefusal::Delete)
     );
     // The owner's deletion, committed by someone else in the owner's name.
     assert_eq!(
-        authorize_commit(&old, &deleted_by(&alice.id), &bob_id, &[], &[]),
+        authorize_commit(&old, &deleted_by(&alice.id), &bob_id, &[], &[], &[]),
         Err(ContextRefusal::Delete)
     );
     // The owner, in their own name.
     assert_eq!(
-        authorize_commit(&old, &deleted_by(&alice.id), &alice.id, &[], &[]),
+        authorize_commit(&old, &deleted_by(&alice.id), &alice.id, &[], &[], &[]),
         Ok(())
     );
     // Once deleted, nothing changes again, even undeleting by the owner.
     let gone = deleted_by(&alice.id);
     assert_eq!(
-        authorize_commit(&gone, &old, &alice.id, &[], &[]),
+        authorize_commit(&gone, &old, &alice.id, &[], &[], &[]),
         Err(ContextRefusal::Deleted)
     );
 }

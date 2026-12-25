@@ -356,7 +356,7 @@ impl<S: EngineStore> Engine<S> {
                 max: MAX_MESSAGE_CONTENT_BYTES,
             });
         }
-        let logical = self.clock.tick();
+        let logical = self.tick_clock(space);
         let id = message_id(&self.me, space, logical, &content)?;
         // We hold our own attachments' bytes already (the runner served them); never
         // fetch them.

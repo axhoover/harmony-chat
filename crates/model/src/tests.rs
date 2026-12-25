@@ -1539,27 +1539,3 @@ fn history_sharing_is_on_until_any_member_switches_it_off_for_good() {
     assert!(model.policy.share_history);
 }
 
-/// L5 (logic review, Dec 2026). Call ops name an ACCOUNT, and two devices of one
-/// account may sit in the SAME room (the runner hangs one up only when the other
-/// joins ANOTHER room). When one of them leaves, the fold takes the whole account
-/// out of the call, and the next leave by someone else "ends" a call that still
-/// has a person talking in it. Ignored: reproduces on main.
-#[test]
-#[ignore = "L5: reproduces on main"]
-fn one_device_leaving_does_not_take_its_account_out_of_the_call() {
-    let voice = ChannelId(id(40).0);
-    let list = vec![
-        create_voice(40, ALICE, 1, "lounge"),
-        call(1, ALICE, 2, CallEvent::Join(voice)), // Alice's phone
-        call(2, BOB, 3, CallEvent::Join(voice)),
-        call(3, ALICE, 4, CallEvent::Join(voice)), // Alice's laptop, same room
-        call(4, ALICE, 5, CallEvent::Leave(voice)), // the phone hangs up
-        call(5, BOB, 6, CallEvent::Leave(voice)),
-    ];
-    let calls = fold_calls(&list);
-    assert!(
-        calls.participants.contains(&who(ALICE)),
-        "Alice's laptop is still in the call"
-    );
-    assert_ne!(calls.lines.get(&id(5)), Some(&CallLine::Ended));
-}

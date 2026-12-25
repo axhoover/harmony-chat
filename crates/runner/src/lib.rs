@@ -2448,6 +2448,7 @@ impl Runner {
             call: crate::loop_state::call::CallState {
                 media_spaces: HashSet::new(),
                 rooms: HashMap::new(),
+                my_join: HashMap::new(),
                 peer_rooms: HashMap::new(),
                 media_peers: HashMap::new(),
                 media_rekey_pending: HashMap::new(),

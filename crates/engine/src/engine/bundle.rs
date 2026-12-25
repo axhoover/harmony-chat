@@ -309,12 +309,15 @@ impl<S: EngineStore> Engine<S> {
         messages.sort_by(|a, b| (a.time.logical, &a.id.0).cmp(&(b.time.logical, &b.id.0)));
         messages.dedup_by(|a, b| a.id == b.id);
         let mut count = 0usize;
+        let cap = self.current_logical_cap(space);
         for message in messages {
-            // Stamped past any honest clock (F8): skipped, and never observed.
-            if message.time.logical > MAX_LOGICAL {
+            // Stamped past the cap of the epoch the bundle is sealed in (every op
+            // in it is older, so its own cap was no higher): skipped, and never
+            // observed (F8, L1).
+            if message.time.logical > cap {
                 continue;
             }
-            self.clock.observe(message.time.logical);
+            self.observe_clock(space, message.time.logical);
             if message.is_expired(now_ms)
                 || !travels_in_bundle(&message.content)
                 || self.store.get(space, &message.id)?.is_some()

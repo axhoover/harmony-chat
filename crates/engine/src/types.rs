@@ -821,6 +821,11 @@ pub enum EngineError {
     /// The space carries no context this build can read.
     #[error("space {0:?} has no readable context")]
     NoSpaceContext(SpaceId),
+    /// The space's settings hold something a newer Harmony added. This build
+    /// shows what it can read but never rewrites them, so nothing it does not
+    /// know is lost (logic review L4).
+    #[error("this space uses settings from a newer version of Harmony: update to change them")]
+    ContextNeedsUpdate(SpaceId),
     #[error("no pending key package for channel {0:?}")]
     NotJoining(SpaceId),
     /// A relay Welcome's topic key does not match the invite's check: the

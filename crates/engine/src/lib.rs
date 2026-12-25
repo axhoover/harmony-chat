@@ -63,13 +63,13 @@ pub use config::{
     MAX_WELCOME_BYTES,
 };
 pub use engine::{
-    apply_context_edit, authorize_commit, authorize_context_change, decode_roles,
+    apply_context_edit, authorize_commit, authorize_context_change, authorize_owner, context_fully_read, decode_roles,
     decode_space_context, depot_frame_is_commit, encode_roles, encode_space_context,
     AdmissionCheck, ContextRefusal, DepotApplied, DepotFrame, DirectPolicy, DirectStatus,
     DirectSummary, Engine, EngineStore, DEPOT_COMMIT_WINDOW_MS, JOIN_ASK_RESEND_MS,
-    MAX_DIRECT_OUTBOX, MAX_DIRECT_ROUTES, MAX_LOGICAL, MAX_REQUEST_ITEMS, MAX_REQUEST_ITEM_BYTES,
+    MAX_DIRECT_OUTBOX, MAX_DIRECT_ROUTES, LOGICAL_PER_EPOCH, MAX_REQUEST_ITEMS, MAX_REQUEST_ITEM_BYTES,
     NEWCOMER_HISTORY_OPS, PROTOCOL_VERSION, REQUEST_EXPIRY_MS, REQUEST_RESEND_MS, ROLES_VERSION,
-    SIBLING_NOTICE_INTERVAL_MS,
+    SIBLING_NOTICE_INTERVAL_MS, logical_cap,
 };
 /// The relay frame tags, so a host can tell a live MLS frame from a catch-up
 /// control frame without depending on `harmony-relay`.

@@ -938,7 +938,9 @@ mod guard {
         removed: &[u8],
     ) -> Result<(), ContextRefusal> {
         let removed: Vec<IdentityId> = removed.iter().map(|n| who(*n)).collect();
-        authorize_commit(old, new, &who(by), added, &removed)
+        // The removed accounts keep another leaf here, so no roles must go
+        // (`logic_findings.rs` covers an account's last leaf).
+        authorize_commit(old, new, &who(by), added, &removed, &removed)
     }
 
     #[test]
