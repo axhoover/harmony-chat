@@ -1535,6 +1535,118 @@ async fn a_joiner_downloads_a_photo_from_before_it_joined() {
     b.handle.shutdown().await;
 }
 
+/// Several files and a caption go out as ONE post (the app's upload tray): the
+/// receiver gets a single message with the text and every attachment, and fetches
+/// each file. A batch holding an empty file sends nothing.
+#[tokio::test]
+async fn several_files_and_text_send_as_one_post() {
+    init_tracing();
+    let ch = space();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    timeout(T, found(&a.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, join(&b.handle, &ch, vec![a.handle.local_peer_addr()]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
+
+    // An empty file in the batch: refused before anything is served or sent.
+    let refused = timeout(
+        T,
+        a.handle.send_post_with_files(
+            ch.clone(),
+            harmony_core_types::Post::text("nope".to_string()),
+            vec![
+                RawFile {
+                    bytes: b"x".to_vec(),
+                    name: "a.txt".to_string(),
+                },
+                RawFile {
+                    bytes: Vec::new(),
+                    name: "empty.txt".to_string(),
+                },
+            ],
+            None,
+        ),
+    )
+    .await
+    .expect("send timeout");
+    assert!(matches!(refused, Err(RunnerError::File(_))), "{refused:?}");
+
+    let one = make_test_png(8, 8, 3);
+    let two = b"meeting notes".to_vec();
+    let hashes = [
+        *blake3::hash(&one).as_bytes(),
+        *blake3::hash(&two).as_bytes(),
+    ];
+    let id = timeout(
+        T,
+        a.handle.send_post_with_files(
+            ch.clone(),
+            harmony_core_types::Post::text("two files".to_string()),
+            vec![
+                RawFile {
+                    bytes: one,
+                    name: "photo.png".to_string(),
+                },
+                RawFile {
+                    bytes: two,
+                    name: "notes.txt".to_string(),
+                },
+            ],
+            None,
+        ),
+    )
+    .await
+    .expect("send timeout")
+    .expect("send ok")
+    .expect("the post has an id");
+
+    let got = wait_for(
+        &mut b_events,
+        "B gets the post",
+        |e| matches!(e, EngineEvent::MessageReceived(m) if m.id == id),
+    )
+    .await;
+    let EngineEvent::MessageReceived(message) = got else {
+        unreachable!("matched above")
+    };
+    let post = message.content.post().expect("a post");
+    assert_eq!(post.text, "two files");
+    let names: Vec<&str> = post.attachments.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names, ["photo.png", "notes.txt"]);
+    assert_eq!(post.attachments[0].mime, "image/png");
+    for hash in hashes {
+        if !timeout(T, b.handle.has_file(hash))
+            .await
+            .expect("has_file timeout")
+            .expect("has_file ok")
+        {
+            wait_for(
+                &mut b_events,
+                "B has the file",
+                |e| matches!(e, EngineEvent::FileAvailable { hash: h } if *h == hash),
+            )
+            .await;
+        }
+    }
+    // The refused batch never reached B.
+    let history = timeout(T, b.handle.history(ch.clone()))
+        .await
+        .expect("history timeout")
+        .expect("history ok");
+    assert!(!history
+        .iter()
+        .any(|m| m.content.post().is_some_and(|p| p.text == "nope")));
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+}
+
 /// A member whose stored topic key is missing is REFUSED on rejoin with a typed
 /// error, never silently dropped onto some other (guessable) topic.
 #[tokio::test]
@@ -4040,6 +4152,27 @@ async fn three_party_call_ui_speaking_and_local_volume() {
         a_only >= 10,
         "after muting B, C plays frames carrying only A's tone: {a_only}"
     );
+
+    // (c) C DEAFENS: the call stays up, but C plays nothing at all. Local only, like
+    //     the volume: A keeps transmitting (it is still flagged speaking above).
+    timeout(T, c.handle.set_deafened(true))
+        .await
+        .expect("set_deafened timeout")
+        .expect("set_deafened ok");
+    // A frame mixed just before the command landed may still be counted: settle first.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let deaf_from = c_played.lock().expect("lock").len();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let deaf_to = c_played.lock().expect("lock").len();
+    assert_eq!(deaf_from, deaf_to, "a deafened C plays no frames");
+
+    // Undeafen: A is heard again.
+    timeout(T, c.handle.set_deafened(false))
+        .await
+        .expect("set_deafened timeout")
+        .expect("set_deafened ok");
+    let heard = wait_for_a_only_frames(&c_played, HZ_A, HZ_B, deaf_to, 10).await;
+    assert!(heard >= 10, "after undeafening, C hears A again: {heard}");
 
     a.handle.shutdown().await;
     b.handle.shutdown().await;

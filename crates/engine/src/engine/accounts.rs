@@ -484,12 +484,23 @@ impl<S: EngineStore> Engine<S> {
         if keys.is_empty() {
             return Ok(());
         }
+        // An account that loses its last leaf here loses its roles too (L3).
+        let context = match self.removal_context_for_devices(space, &keys) {
+            Ok(context) => context,
+            // A context from a newer build: we may not rewrite it, so an updated
+            // member makes this removal (it stays a courtesy until then).
+            Err(EngineError::ContextNeedsUpdate(_)) => return Ok(()),
+            Err(e) => return Err(e),
+        };
         let commit = {
             let active = match self.spaces.get_mut(space) {
                 Some(SpaceEntry::Active(a)) => a,
                 _ => return Ok(()),
             };
-            let commit = active.group.remove_devices(&self.signer, &keys)?;
+            let commit =
+                active
+                    .group
+                    .remove_devices_updating(&self.signer, &keys, context.as_deref())?;
             // Automatic, so an oversized removal does not fail whatever step
             // triggered it; it is retried on the next epoch change. It is still
             // surfaced loudly: the devices left seated can decrypt new traffic.

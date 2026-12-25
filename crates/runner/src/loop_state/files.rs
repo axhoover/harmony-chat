@@ -144,9 +144,7 @@ impl LoopState {
     }
 
     /// Serve a staged file as a (pinned, durable) blob, then send a post attaching
-    /// only its [`FileRef`]. Blob work happens HERE (the impure
-    /// shell); the engine only ever sees the metadata. The size cap is checked up
-    /// front so we never serve an oversize blob.
+    /// only its [`FileRef`]. See [`Self::do_send_post_with_files`].
     pub(crate) async fn do_send_file<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
@@ -155,36 +153,76 @@ impl LoopState {
         file: RawFile,
         lifetime_ms: Option<u64>,
     ) -> Result<(), RunnerError> {
-        let size = file.bytes.len() as u64;
-        if size == 0 || size > harmony_core_types::MAX_FILE_BYTES {
+        let post = Post::default().in_channel(channel);
+        self.do_send_post_with_files(engine, space, post, vec![file], lifetime_ms)
+            .await
+            .map(|_| ())
+    }
+
+    /// Serve each staged file as a (pinned, durable) blob, then send ONE post that
+    /// attaches their [`FileRef`]s after any `post` already carries. Blob work
+    /// happens HERE (the impure shell); the engine only ever sees the metadata.
+    /// Every size is checked up front, so an oversize file serves nothing. Returns
+    /// the post's id (from its local echo).
+    pub(crate) async fn do_send_post_with_files<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        space: SpaceId,
+        mut post: Post,
+        files: Vec<RawFile>,
+        lifetime_ms: Option<u64>,
+    ) -> Result<Option<MessageId>, RunnerError> {
+        if files.is_empty() {
+            return Err(RunnerError::File("no files to send".into()));
+        }
+        if post.attachments.len() + files.len() > harmony_core_types::MAX_POST_ATTACHMENTS {
             return Err(RunnerError::File(format!(
-                "file is {size} bytes (must be 1..={})",
-                harmony_core_types::MAX_FILE_BYTES
+                "a post attaches at most {} files",
+                harmony_core_types::MAX_POST_ATTACHMENTS
             )));
         }
-        let mime = mime_for_name(&file.name);
-        // Serve (and pin) the bytes; the engine only ever sees the resulting ref.
-        let hash = self.transport.serve_blob(file.bytes).await?;
-        // Protect the just-served blob before the next GC could sweep it (the
-        // periodic full refresh drops it again if the send never lands).
-        self.transport.protect_blob(hash);
-        let file_ref = FileRef {
-            hash,
-            size,
-            name: file.name,
-            mime,
-        };
+        for file in &files {
+            let size = file.bytes.len() as u64;
+            if size == 0 || size > harmony_core_types::MAX_FILE_BYTES {
+                return Err(RunnerError::File(format!(
+                    "file is {size} bytes (must be 1..={})",
+                    harmony_core_types::MAX_FILE_BYTES
+                )));
+            }
+        }
+        let mut sent = Vec::with_capacity(files.len());
+        for file in files {
+            let size = file.bytes.len() as u64;
+            let mime = mime_for_name(&file.name);
+            // Serve (and pin) the bytes; the engine only ever sees the resulting ref.
+            let hash = self.transport.serve_blob(file.bytes).await?;
+            // Protect the just-served blob before the next GC could sweep it (the
+            // periodic full refresh drops it again if the send never lands).
+            self.transport.protect_blob(hash);
+            sent.push(FileRef {
+                hash,
+                size,
+                name: file.name,
+                mime,
+            });
+        }
+        post.attachments.extend(sent.iter().cloned());
         let now = now_ms();
-        let post = Content::Post(Post::file(file_ref.clone()).in_channel(channel));
-        match engine.send_op(&space, post, lifetime_ms, now) {
+        match engine.send_op(&space, Content::Post(post), lifetime_ms, now) {
             Ok(step) => {
-                // A sent file announces our liveness too (defers the next beat).
+                // A sent post announces our liveness too (defers the next beat).
                 self.signals.last_self_msg_ms.insert(space.clone(), now);
+                let id = step.events.iter().find_map(|event| match event {
+                    EngineEvent::MessageReceived(message) => Some(message.id.clone()),
+                    _ => None,
+                });
                 self.drain(step).await;
-                // Members who are offline get it from the relay's file buffer
-                // (docs/relay.md §9), if the space has one that takes its size.
-                self.depot_media_upload(&space, &file_ref);
-                Ok(())
+                // Members who are offline get them from the relay's file buffer
+                // (docs/relay.md §9), if the space has one that takes their size.
+                for file_ref in &sent {
+                    self.depot_media_upload(&space, file_ref);
+                }
+                Ok(id)
             }
             Err(e) => Err(RunnerError::Engine(e)),
         }

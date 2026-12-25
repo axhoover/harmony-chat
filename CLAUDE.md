@@ -484,7 +484,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 27) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 28) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -495,7 +495,7 @@ that still binds new work:
   stamps a new database with `SCHEMA_VERSION` in the `meta` table and refuses any other version,
   or an unversioned database that holds data, with `StoreError::SchemaMismatch`. There are NO
   migrations or backfills: **BUMP `SCHEMA_VERSION` on any change to a stored layout**, including
-  any change to `Message`/`Content` (stored as postcard). (= 15 still: direct conversations added only new rows, and `decode_space_context` reads a stored context that predates `SpaceContext.direct` as `None`; 15: the relay file buffer limits `DepotConfig::{media_mb, media_file_mb}` in the stored group context; 14: relay joins (`JoinTicket.{relay, topic_check}`, relay-routed mailbox Welcomes and pending-add routes); 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
+  any change to `Message`/`Content` (stored as postcard). (= 15 still: direct conversations added only new rows, and `decode_space_context` reads a stored context that predates `SpaceContext.direct` or `SpaceContext.parent` as `None`; 15: the relay file buffer limits `DepotConfig::{media_mb, media_file_mb}` in the stored group context; 14: relay joins (`JoinTicket.{relay, topic_check}`, relay-routed mailbox Welcomes and pending-add routes); 13: `CallEvent::{Join, Leave}(ChannelId)` and `SpaceContext::banned`; 12: the `RELAY_COMMITS` durable commit buffer; 11: `CallEvent::{JoinIn, LeaveIn}`; 10: `Content::Moderate` and `ChannelChange::Private`; 9: 32-byte `SpaceId` keys,
   `Content::Admission`, the `JoinTicket` membership slot; 8: pins, poll votes, `Post.{thread,poll}`, channel topics/arrangement and `Content::Policy`; 7: the `CHANNEL_LINES` + `SPACE_META` indexes behind lazy history windows; 6: hybrid Ed25519 + ML-DSA-44
   tables, `MESSAGE_IDS` (id → logical, so `get`/`remove` never scan), `TARGETS` (target → the edits,
   deletes and reactions that name it, `MessageLog::targeting`) and `BLOB_REFS` (blob hash → how many
@@ -608,7 +608,20 @@ that still binds new work:
   ANOTHER account (RFC 9420 §5.3.1; OpenMLS does not check it), that carries any proposal but
   Add / Remove / GroupContextExtensions, or that changes a group-context extension other than the
   space context (`SpaceGroup::verify_commit_shape`), so `added` is the ONLY way a new account
-  enters. An op stamped past `MAX_LOGICAL` (2^48) is dropped on receipt (trust-model F8).
+  enters. Each space has its OWN Lamport clock, and an op stamped past `logical_cap(e)` =
+  (e + 1) · 2^32 for the epoch e it was SENT in is dropped on receipt (live, catch-up, relay,
+  bundle) and never observed (trust-model F8, logic review L1; protocol 28). The rule depends
+  only on the op and the agreed epoch, so every member drops the same ops: never make it
+  depend on what a receiver has seen. A member who stamps an op AT the cap pins that space's
+  clocks for one epoch: our send past it waits in `pending_sends` and stages a self-update
+  (`Engine::dispatch_send`), whose epoch raises the cap (TLA+ `spec/tla/Clocks.tla`).
+  Ownership goes only to an account seated after the commit (`authorize_owner`), and a commit
+  that removes an account's LAST leaf also drops its role assignments (`without_roles_of_gone`;
+  every member refuses one that keeps them, `ContextRefusal::RolesKept`; Alex 2026-12-25:
+  roles do not survive a kick or a leave). A build refuses to EDIT a context it cannot
+  re-encode byte for byte (`context_fully_read` → `EngineError::ContextNeedsUpdate`): a newer
+  build's context fields are appended at the END of `SpaceContext`, read past by older builds,
+  and never dropped by them (Alex 2026-12-25).
 - **The owner can hand a space over or DELETE it, and neither needs anyone else online (#119).**
   Ownership moves by `RolesEdit::TransferOwnership` (owner only, a normal roles commit). A
   deletion is `ContextEdit::Delete(SpaceDeletion { by, at_ms })` (`Engine::delete_space`,
@@ -645,6 +658,17 @@ that still binds new work:
   only when one of the people who linked it holds Manage space in it, so nobody can tuck
   someone else's space under this one. Parent members can see that a private channel exists and
   who was invited, not its name or content. Never decide access from the link fold.
+  **A private channel follows its parent's membership (logic review L9, Alex 2026-12-25).** Its
+  agreed context names the parent (`SpaceContext::parent`, set by
+  `RunnerHandle::create_private_channel` → `Engine::create_space_in`, never changed:
+  `ContextRefusal::Parent`). The runner's `loop_state/private_follow.rs` (level-triggered)
+  leaves the private channels of a parent we are no longer in (handing an owned one to the
+  highest-ranked member still in the parent first), and removes from a private channel anyone
+  missing from its parent (banned there too after a parent ban): one designee among those who
+  may remove them, at once for a parent ban, after `ABSENCE_GRACE_MS` otherwise. These are
+  ordinary kicks and bans of the private channel under its OWN roles; what nobody there may
+  remove (a misbehaving owner) is reported. Members of a deleted parent leave its private
+  channels once they forget the parent.
 - **Calls live in VOICE CHANNELS; a member is in one per space (protocol v20, ENFORCED since v23;
   Alex chose Discord-style separate voice channels on 2026-12-08).** A channel has a KIND fixed
   by the op that created it: `ChannelChange::Create` makes a text channel,
@@ -677,9 +701,12 @@ that still binds new work:
   drops them), so every call op in the store arrived under MLS from its author and a bundle
   cannot forge "X moved to another room" to silence X; members in a call log their join again
   when a new account joins the space (`CallFollowUps::announce`) so the newcomer still sees the
-  call. Rooms are per ACCOUNT, not per device (an op names its author's account): when another
-  device of our account joins another room, this device hangs up
-  (`EngineEvent::CallMovedToAnotherDevice`).
+  call. Rooms are per ACCOUNT, not per device (an op names its author's account), so an
+  account is in a call on ONE device (Alex 2026-12-25, like Discord): when another device of
+  our account logs a NEWER join (any room, ours included), this device hangs up WITHOUT
+  logging a leave (`call::call_takeover`, `EngineEvent::CallMovedToAnotherDevice`); a newer
+  leave from another of our devices (it left a call it had lost to us) is answered by logging
+  our join again. Never log a leave while our account's newest call op is another device's join.
 - **A space may have ONE always-on relay folder (`SpaceContext.depot`, protocol v22, docs/relay.md).**
   It is a dumb WebDAV mailbox, never a member and never an authority: frames from it are
   processed like gossip (MLS decrypt, sender binding, roles gate). Changing it needs Manage space
@@ -961,6 +988,16 @@ that still binds new work:
   `MAX_MESSAGE_CONTENT_BYTES` (`core-types`, = 3072) with `EngineError::MessageTooLarge`, before
   any clock tick / ratchet generation / local echo. No new transport protocol (transport-level
   fragmentation was deliberately NOT taken). See DEFERRED.md #7.
+- **Files go out through the UPLOAD TRAY, as ONE post with the text (app `upload_tray.rs`).**
+  The "+" menu (several at once), a drop on the chat and a paste into the message box all STAGE
+  files above the composer (per channel, session-only, ≤ `MAX_POST_ATTACHMENTS`); `media_prep`
+  cleans each photo/video WHEN STAGED (one it cannot clean waits in `ui.unclean_uploads` for
+  "Attach anyway"). Send hands text, mentions, reply and every staged file to
+  `RunnerHandle::send_post_with_files` (sizes checked first, every blob served, ONE `send_op`;
+  `send_file` is its one-file case). A caption too long to fit beside the refs goes as its own
+  post first (`fits_in_one_post`, an over-estimate). WebKitGTK gives a pasted picture no data, so
+  on Linux the paste listener asks Rust to read it from the native clipboard (arboard
+  `image-data`, Linux-only feature).
 - **Per-channel UNREAD persists APP-SIDE via a last-read watermark (#74).** Unread is a pure UI
   concern, so the durable marker is a per-channel last-read Lamport LOGICAL clock in
   `Settings.last_read` (NOT a protocol surface — no engine/runner/store/wire change). The rail badge
@@ -1037,6 +1074,9 @@ that still binds new work:
   **tables** (`Block::Table { aligns, head, rows }` + per-column `Align`) and read-only **task
   lists** (`Inline::TaskMarker(bool)` → a disabled checkbox); footnotes stay deferred (#18). Any
   new markdown feature MUST keep the transform TOTAL and the view element-only.
+  Discord-style `||spoilers||` are `Inline::Spoiler` (paired per inline level by
+  `apply_spoilers`; the hidden content is `inert` until clicked), and every one-line preview
+  (notification, reply quote, inbox, screen-reader announcement) goes through `hide_spoilers`.
 - **Channel gossip topics are KEYED by a per-channel random secret (#105).** `transport::space_topic`
   = `BLAKE3-keyed(TopicKey, "harmony-space-topic:v3\0" ‖ space id)` — never derive a topic from
   the id alone. The founder's runner mints the 32-byte `TopicKey` (OS RNG) on create; it is persisted via
@@ -1216,6 +1256,11 @@ MUST preserve:
     speaker, `~2.0` = boost. Applied AT THE MIX (`mix_gained`) so it scales how loud a sender is
     to THIS listener only. The app persists it per-identity-hex in `Settings.volumes` and seeds
     it via `set_volume` on call start.
+  - **Deafen** is RUNNER-OWNED as well (`RunnerHandle::set_deafened` → `CallState.deafened`): the
+    mix pump plays nothing while it is set and still hands SILENCE to `analyze_render`, so AEC's
+    render timeline never stalls. The app's user panel (Mute / Deafen beside Settings,
+    Ctrl/Cmd+Shift+D) also mutes the mic on deafen and restores the earlier mute on undeafen;
+    unmuting while deafened undeafens too (Discord's rule).
   - **Active-speaker detection** is computed RUNNER-SIDE on the PRE-gain decoded energy (so "is
     talking" reflects reality even if you turned that person down to 0): a pure debounced VAD
     (`speaking_next`, ~500 RMS threshold + ~250 ms silent-hold) flips a per-sender state and the

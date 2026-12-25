@@ -38,6 +38,7 @@ mod invite;
 mod ios_keyboard;
 mod keyboard;
 mod layout;
+mod msg_menu;
 mod nav;
 mod notify;
 mod onboarding;
@@ -53,6 +54,7 @@ mod status;
 mod touch;
 mod typing;
 mod updates;
+mod upload_tray;
 mod verify;
 
 use std::collections::{HashMap, HashSet};
@@ -62,10 +64,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use dioxus::desktop::{use_asset_handler, Config, WindowBuilder};
 use dioxus::prelude::*;
 
+use dioxus::html::HasFileData;
 use harmony_core_types::{
     ChannelChange, ChannelId, Content, EmojiChange, EmojiRef, FileRef, IdentityId, Message,
     MessageId, Post, PresenceState, Reaction, ReactionOp, SpaceId, MAX_FILE_BYTES,
-    MAX_POST_TEXT_BYTES,
+    MAX_POST_ATTACHMENTS, MAX_POST_TEXT_BYTES,
 };
 use harmony_engine::{Engine, EngineConfig, EngineEvent};
 use harmony_identity::Keystore;
@@ -83,7 +86,7 @@ use settings::{CallIndicatorStyle, Settings, DEFAULT_VOLUME_PERCENT, MAX_VOLUME_
 /// failure, falls back to the webview API so macOS still copies. Call from an event
 /// handler (the fallback's `spawn` needs a reactive scope).
 #[cfg(not(target_os = "ios"))]
-fn copy_to_clipboard(text: String) {
+pub(crate) fn copy_to_clipboard(text: String) {
     match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(&text)) {
         Ok(()) => {}
         Err(e) => {
@@ -96,7 +99,7 @@ fn copy_to_clipboard(text: String) {
 /// iOS: `arboard` has no iOS backend, and WKWebView's clipboard API works when called
 /// from a tap, which is where every copy starts.
 #[cfg(target_os = "ios")]
-fn copy_to_clipboard(text: String) {
+pub(crate) fn copy_to_clipboard(text: String) {
     copy_with_webview(text);
 }
 
@@ -329,6 +332,10 @@ fn App() -> Element {
         profile_card: use_signal(|| None),
         space_menu: use_signal(|| None),
         user_menu: use_signal(|| None),
+        drafts: use_signal(HashMap::new),
+        uploads: use_signal(HashMap::new),
+        unclean_uploads: use_signal(Vec::new),
+        image_viewer: use_signal(|| None),
         invite: use_signal(|| None),
         space_settings: use_signal(|| None),
         roles_modal: use_signal(|| None),
@@ -338,6 +345,7 @@ fn App() -> Element {
         domains: use_signal(HashMap::new),
         domain_checked: use_signal(HashMap::new),
         react_picker: use_signal(|| None),
+        msg_menu: use_signal(|| None),
         replying_to: use_signal(|| None),
         community: use_signal(community::Panels::default),
         editing: use_signal(|| None),
@@ -355,6 +363,8 @@ fn App() -> Element {
         speaking: use_signal(HashMap::new),
         rtt: use_signal(HashMap::new),
         muted: use_signal(|| false),
+        deafened: use_signal(|| false),
+        muted_before_deafen: use_signal(|| false),
         self_test: use_signal(|| false),
         sharing: use_signal(HashSet::new),
         share_picker: use_signal(|| None),
@@ -503,6 +513,8 @@ fn App() -> Element {
     // posts app actions back by name; this future stays alive holding the eval, so
     // the listener keeps firing.
     use_future(move || async move {
+        // Notes the selection and link under a right-click in the messages (`msg_menu`).
+        let _ = document::eval(msg_menu::CONTEXT_PROBE_JS);
         let mut eval = document::eval(keyboard::GLOBAL_KEYS_JS);
         while let Ok(name) = eval.recv::<String>().await {
             if let Some(action) = keyboard::Action::parse(&name) {
@@ -1365,7 +1377,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     let handle = session.handle.clone();
                     spawn(async move { refresh_file_held(ui, &handle, icon.hash).await });
                 }
-                ui.contexts.write().insert(space, context);
+                ui.contexts.write().insert(space, *context);
             }
             EngineEvent::DepotStatusChanged { space, status } => {
                 ui.depot_status.write().insert(space, status);
@@ -1687,7 +1699,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 helpers::clear_call_ui(ui, &space);
                 show_notice(
                     ui,
-                    "This call ended here: another of your devices joined a call in a different channel."
+                    "This call moved to another of your devices: it joined a call there."
                         .to_string(),
                 );
             }
@@ -2650,8 +2662,14 @@ fn Shell() -> Element {
         if ui.user_menu.read().is_some() {
             UserMenuOverlay {}
         }
+        if ui.msg_menu.read().is_some() {
+            msg_menu::MsgMenuOverlay {}
+        }
         if ui.react_picker.read().is_some() {
             ReactPickerOverlay {}
+        }
+        if ui.image_viewer.read().is_some() {
+            ImageViewer {}
         }
         if *ui.mention_inbox.read() {
             inbox::Inbox {}
@@ -4918,7 +4936,7 @@ fn line_body_snippet(body: &LineBody) -> String {
 fn post_snippet(text: &str, attachments: &[FileRef]) -> String {
     match attachments.first() {
         Some(file) if text.trim().is_empty() => format!("📄 {}", file.name),
-        _ => text.to_string(),
+        _ => render::markdown::hide_spoilers(text),
     }
 }
 
@@ -5140,6 +5158,8 @@ fn Feed() -> Element {
     let last_seen = use_hook(|| std::rc::Rc::new(std::cell::RefCell::new(None)));
     // Groups by people we blocked that the reader chose to show (by group key).
     let mut revealed = use_signal(HashSet::<String>::new);
+    // Files are being dragged over the chat (the drop overlay shows).
+    let mut drop_hover = use_signal(|| false);
     use_effect(move || {
         let space = selected.read().clone();
         let channel = space
@@ -5272,8 +5292,44 @@ fn Feed() -> Element {
     };
     // A voice channel is named without the `#` its header icon replaces.
     let shown_name = channel_label(&channel_name, voice);
+    // Files dragged over the chat: the drop overlay, and where a drop goes.
+    let drop_target = (space.clone(), channel);
+    let can_drop = !dm_request;
     rsx! {
         main { class: "feed-wrap",
+            // Files dropped anywhere on the chat go to the upload tray above the message
+            // box. Only a drag that carries files shows the overlay; dropping text into
+            // the message box keeps working.
+            ondragover: move |e| {
+                if !can_drop {
+                    return;
+                }
+                e.prevent_default();
+                if !e.files().is_empty() && !*drop_hover.peek() {
+                    drop_hover.set(true);
+                }
+            },
+            ondrop: move |e| {
+                drop_hover.set(false);
+                let files = e.files();
+                if !can_drop || files.is_empty() {
+                    return;
+                }
+                e.prevent_default();
+                upload_tray::take_in_drop(ui, drop_target.clone(), files);
+            },
+            if drop_hover() {
+                div {
+                    class: "drop-overlay",
+                    "aria-hidden": "true",
+                    ondragleave: move |_| drop_hover.set(false),
+                    div { class: "drop-overlay-card",
+                        Icon { name: IconName::Upload, size: 32 }
+                        span { class: "drop-overlay-title", "Drop to attach" }
+                        span { class: "drop-overlay-hint", "Up to {MAX_POST_ATTACHMENTS} files in one message" }
+                    }
+                }
+            }
             if in_call {
                 CallView { space: space.clone() }
             }
@@ -5455,7 +5511,7 @@ fn Feed() -> Element {
                 if dm.is_some() {
                     direct::RequestNote { space: space.clone() }
                 }
-                Composer { space }
+                Composer { space, channel }
             }
         }
     }
@@ -5710,10 +5766,38 @@ fn MsgLine(
     let reply_ch = space.clone();
     let reply_id = id.clone();
     let reply_snippet = truncate_snippet(&line_body_snippet(&body), REPLY_SNIPPET_MAX);
+    // The right-click menu (`msg_menu`): the toolbar's actions plus Copy text, for a
+    // settled line that is not being edited.
+    let menu_for = (!editing_here && send.is_none()).then(|| msg_menu::MsgMenu {
+        space: space.clone(),
+        id: id.clone(),
+        x: 0.0,
+        y: 0.0,
+        author_name: author.clone(),
+        snippet: reply_snippet.clone(),
+        text: revise.text.clone(),
+        own: revise.own,
+        can_edit: revise.own && revise.editable,
+        can_delete: revise.own || can_moderate,
+        can_pin: may_manage_messages,
+        pinned: extras.pinned,
+        threadable: extras.threadable,
+        selection: String::new(),
+        link: String::new(),
+    });
     rsx! {
         // Focusable by script (tabindex -1): the message list's arrow keys move
-        // between lines (see `keyboard`), and R / E / + / Delete act on the focused one.
+        // between lines (see `keyboard`), and R / E / + / Delete act on the focused one;
+        // Shift+F10 or the Menu key opens the right-click menu.
         div { id: "{anchor}", class: "{line_class}", tabindex: "-1",
+            oncontextmenu: move |e| {
+                let Some(menu) = menu_for.clone() else {
+                    return;
+                };
+                e.prevent_default();
+                let p = e.client_coordinates();
+                msg_menu::open(ui, msg_menu::MsgMenu { x: p.x, y: p.y, ..menu });
+            },
             // Screen readers: a continuation line names its author and time (the
             // visual group header is only on the first line).
             if continued {
@@ -6445,8 +6529,14 @@ fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
         if file.is_image() && file.size <= file_asset::MAX_UNRANGED_READ_BYTES && !preview_failed()
         {
             let src = file_asset::file_src(&hash, &file.mime, file.size);
+            let open = file.clone();
             return rsx! {
-                a { class: "file-link", href: "{src}", download: "{file.name}", title: "{file.name}",
+                button {
+                    class: "file-link",
+                    title: "{file.name}",
+                    "aria-label": "Open image {file.name}",
+                    "aria-haspopup": "dialog",
+                    onclick: move |_| ui.image_viewer.clone().set(Some(open.clone())),
                     img {
                         class: "file-image",
                         src: "{src}",
@@ -6584,43 +6674,27 @@ fn edit_last_message(ui: Ui) -> Option<EditDraft> {
     })
 }
 
-/// A picked file that could not be fully cleaned of hidden details, with where it was
-/// going, waiting for the person to choose Send anyway or Don't send.
-#[derive(Debug)]
-struct UncleanUpload {
-    file: RawFile,
-    reason: String,
-    space: SpaceId,
-    channel: ChannelId,
-    lifetime: Option<u64>,
-}
-
-/// Hand a prepared attachment to the runner; a failure shows a notice.
-async fn send_attachment(
-    ui: Ui,
-    session: Session,
-    space: SpaceId,
-    channel: ChannelId,
-    raw: RawFile,
-    lifetime: Option<u64>,
-) {
-    if raw.bytes.is_empty() {
-        return;
+/// Take the oldest staged file waiting for "Attach anyway" off the queue.
+fn drop_first_unclean(ui: Ui) -> Option<upload_tray::UncleanUpload> {
+    let mut pending = ui.unclean_uploads;
+    if pending.peek().is_empty() {
+        return None;
     }
-    if let Err(e) = session
-        .handle
-        .send_file(space, channel, raw, lifetime)
-        .await
-    {
-        tracing::warn!("send_file failed: {e}");
-        show_notice(ui, "Couldn't send that file.".to_string());
-    }
+    let first = pending.write().remove(0);
+    Some(first)
 }
 
 #[component]
-fn Composer(space: SpaceId) -> Element {
+fn Composer(space: SpaceId, channel: ChannelId) -> Element {
     let ui = use_context::<Ui>();
-    let mut draft = use_signal(String::new);
+    // The text being written, kept PER CHANNEL (Discord-style): switching channels
+    // stashes it in `ui.drafts` and brings back the other channel's. The component
+    // stays mounted across a switch (so a focused message box keeps its focus); the
+    // effect below swaps the text when the channel changes.
+    let mut draft_for = use_signal(|| (space.clone(), channel));
+    let saved = ui.drafts.peek().get(&(space.clone(), channel)).cloned();
+    let (saved_text, saved_mentions) = saved.map(|d| (d.text, d.mentions)).unwrap_or_default();
+    let mut draft = use_signal(move || saved_text);
     // Composer autocomplete state, local to this composer. ONE menu serves both the
     // `@` (members) and `:` (emoji) triggers. `menu_open` is only ever true with ≥1
     // candidate (an empty filter closes it), so the keyboard handler can assume a
@@ -6629,7 +6703,7 @@ fn Composer(space: SpaceId) -> Element {
     let mut menu_open = use_signal(|| false);
     let mut candidates = use_signal(Vec::<AcItem>::new);
     let mut selected_idx = use_signal(|| 0usize);
-    let mut inserted_mentions = use_signal(Vec::<(String, IdentityId)>::new);
+    let mut inserted_mentions = use_signal(move || saved_mentions);
     // The textarea caret as a BYTE index into the draft (#87), kept in sync with the
     // webview's `selectionStart` (converted from UTF-16) on input/keyup/click/select.
     // Feeds the caret-aware autocomplete so a trigger fires AROUND the caret, not only
@@ -6637,6 +6711,34 @@ fn Composer(space: SpaceId) -> Element {
     let mut caret_pos = use_signal(|| 0usize);
     // The "+" menu (upload a file, create a poll).
     let mut plus_open = use_signal(|| false);
+    // Another channel (or space) came into view: show its saved draft.
+    use_effect(use_reactive!(|space, channel| {
+        let key = (space, channel);
+        if *draft_for.peek() == key {
+            return;
+        }
+        let saved = ui.drafts.peek().get(&key).cloned().unwrap_or_default();
+        draft_for.set(key);
+        menu_open.set(false);
+        plus_open.set(false);
+        inserted_mentions.set(saved.mentions);
+        caret_pos.set(saved.text.len());
+        draft.set(saved.text);
+    }));
+    // Keep the shown channel's draft saved as it changes (an empty one is dropped).
+    use_effect(move || {
+        let text = draft();
+        let mentions = inserted_mentions();
+        let key = draft_for.peek().clone();
+        let mut drafts = ui.drafts;
+        if text.is_empty() {
+            if drafts.peek().contains_key(&key) {
+                drafts.write().remove(&key);
+            }
+        } else {
+            drafts.write().insert(key, ChannelDraft { text, mentions });
+        }
+    });
     // The roster source for autocomplete (the composer's own space). One clone per
     // async consumer (the typing path moves one in; the caret listener the other).
     let roster_space = space.clone();
@@ -6716,9 +6818,6 @@ fn Composer(space: SpaceId) -> Element {
 
     let send = use_callback(move |_: ()| {
         let text = draft.peek().trim().to_string();
-        if text.is_empty() {
-            return;
-        }
         let Some(session) = ui.session.peek().clone() else {
             return;
         };
@@ -6726,129 +6825,178 @@ fn Composer(space: SpaceId) -> Element {
             return;
         };
         let channel = channel_in_view_now(ui, &space);
+        let key = (space.clone(), channel);
+        if text.is_empty() && !upload_tray::has_files(ui, &key) {
+            return;
+        }
         // Apply the user's auto-deletion preference to every message they send.
         let lifetime = ui.settings.peek().message_lifetime_ms;
         // The active reply target, only if it belongs to THIS space (a stale draft
-        // from another space is ignored). `Some` routes the send through `send_reply`.
+        // from another space is ignored).
         let reply = ui.replying_to.peek().clone().filter(|r| r.space == space);
-
-        // #7: a message too large to broadcast inline (the engine hard-rejects it
-        // with `MessageTooLarge`, since gossip caps frames at ~4 KiB) rides the
-        // proven blob rail instead — sent as a `message.txt` attachment via the SAME
-        // `send_file` path the 📎 button uses. UTF-8 byte length is a close proxy for
-        // the content's postcard size (a plain string adds only a variant tag + a
-        // length varint), so we catch the over-cap paste here before it reaches the
-        // engine. A mention-heavy message that is somehow still over-cap degrades to
-        // a plain .txt (its structured mentions are NOT carried) — a rare, acceptable
-        // edge. The receiver renders it via the existing file download card.
-        if text.len() > MAX_POST_TEXT_BYTES {
-            let raw = RawFile {
-                bytes: text.into_bytes(),
-                name: "message.txt".to_string(),
-            };
-            draft.set(String::new());
-            inserted_mentions.write().clear();
-            menu_open.set(false);
-            // The .txt fallback cannot carry the reply context (it is a plain file), so
-            // clear the draft reply too — a rare, acceptable edge like the lost mentions.
-            ui.replying_to.clone().set(None);
-            spawn(async move {
-                if let Err(e) = session
-                    .handle
-                    .send_file(space, channel, raw, lifetime)
-                    .await
-                {
-                    tracing::warn!("send_file (large message) failed: {e}");
-                    show_notice(ui, "Couldn't send that long message.".to_string());
-                } else {
-                    show_notice(ui, "Long message sent as a file.".to_string());
-                }
-            });
-            return;
-        }
-
         // The ids to attach: those whose `@DisplayName` survives in the final draft.
         let inserted = inserted_mentions.peek().clone();
         let mentions = resolve_mentions(&text, &inserted);
+        let mut files = upload_tray::take(ui, &key);
         draft.set(String::new());
         inserted_mentions.write().clear();
         menu_open.set(false);
         ui.replying_to.clone().set(None);
+
+        // #7: a message too large to broadcast inline (the engine hard-rejects it
+        // with `MessageTooLarge`, since gossip caps frames at ~4 KiB) rides the
+        // proven blob rail instead, as a `message.txt` attachment. UTF-8 byte length
+        // is a close proxy for the content's postcard size. Its structured mentions and
+        // reply are NOT carried (a rare, acceptable edge); the receiver renders it via
+        // the file download card.
+        let (text, mentions, reply, long_text) = if text.len() > MAX_POST_TEXT_BYTES {
+            let raw = RawFile {
+                bytes: text.into_bytes(),
+                name: "message.txt".to_string(),
+            };
+            (String::new(), Vec::new(), None, Some(raw))
+        } else {
+            (text, mentions, reply, None)
+        };
         spawn(async move {
-            // One post: the text, the @-mentions captured from the autocomplete,
-            // and the quoted reply target if the user is replying.
+            let long = long_text.is_some();
+            if let Some(raw) = long_text {
+                if files.len() < MAX_POST_ATTACHMENTS {
+                    files.insert(0, raw);
+                } else {
+                    // A full tray: the long text goes as its own file post first.
+                    let result = session
+                        .handle
+                        .send_file(space.clone(), channel, raw, lifetime)
+                        .await;
+                    if let Err(e) = result {
+                        tracing::warn!("send_file (large message) failed: {e}");
+                        show_notice(ui, "Couldn't send that long message.".to_string());
+                        return;
+                    }
+                }
+            }
             let mut post = Post::text(text).with_mentions(mentions).in_channel(channel);
             if let Some(reply) = reply {
                 post = post.replying_to(reply.id);
             }
-            let result = session
+            if files.is_empty() {
+                // One post: the text, the @-mentions captured from the autocomplete,
+                // and the quoted reply target if the user is replying.
+                let result = session
+                    .handle
+                    .send_op(space, Content::Post(post), lifetime)
+                    .await;
+                if let Err(e) = result {
+                    tracing::warn!("send failed: {e}");
+                }
+                return;
+            }
+            // Text and files as ONE post when it fits; otherwise the text (with its
+            // reply) first, then the files.
+            let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+            if !post.text.is_empty()
+                && !upload_tray::fits_in_one_post(post.text.len(), post.mentions.len(), &names)
+            {
+                let result = session
+                    .handle
+                    .send_op(space.clone(), Content::Post(post), lifetime)
+                    .await;
+                if let Err(e) = result {
+                    tracing::warn!("send failed: {e}");
+                    show_notice(ui, "Couldn't send that message.".to_string());
+                    return;
+                }
+                post = Post::default().in_channel(channel);
+            }
+            let count = files.len();
+            match session
                 .handle
-                .send_op(space, Content::Post(post), lifetime)
-                .await;
-            if let Err(e) = result {
-                tracing::warn!("send failed: {e}");
+                .send_post_with_files(space, post, files, lifetime)
+                .await
+            {
+                Ok(_) if long => show_notice(ui, "Long message sent as a file.".to_string()),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!("send_post_with_files failed: {e}");
+                    show_notice(
+                        ui,
+                        if count == 1 {
+                            "Couldn't send that file.".to_string()
+                        } else {
+                            "Couldn't send those files.".to_string()
+                        },
+                    );
+                }
             }
         });
     });
 
-    // Open a native picker, read the chosen file, and send it as an attachment. The
-    // runner serves the bytes as a blob and broadcasts only the metadata; the user's
-    // auto-deletion preference rides with it. Errors become a log line, never a panic.
-    // A picked photo or video that could not be fully cleaned, waiting for Send anyway /
-    // Cancel (see `media_prep`).
-    let mut unclean_upload: Signal<Option<UncleanUpload>> = use_signal(|| None);
+    // The "+" menu's Upload: a native picker (several files at once) whose picks go
+    // to the upload tray, cleaned of hidden details first (see `upload_tray`).
     let attach = use_callback(move |_: ()| {
-        let Some(session) = ui.session.peek().clone() else {
-            return;
-        };
         let Some(space) = ui.selected.peek().clone() else {
             return;
         };
         let channel = channel_in_view_now(ui, &space);
-        let lifetime = ui.settings.peek().message_lifetime_ms;
+        let key = (space, channel);
         spawn(async move {
-            let Some(file) = crate::file_dialog::AsyncFileDialog::new()
-                .set_title("Attach a file")
-                .pick_file()
+            let Some(picked) = crate::file_dialog::AsyncFileDialog::new()
+                .set_title("Attach files")
+                .pick_files()
                 .await
             else {
                 return; // user cancelled
             };
-            let name = file.file_name();
-            let bytes = file.read().await;
-            // Fail gracefully on an oversize file BEFORE serving it: a friendly toast
-            // with the limit, no upload attempted. (The runner/engine re-check as a
-            // backstop.)
-            let len = bytes.len() as u64;
-            if len > MAX_FILE_BYTES {
+            let staged = ui.uploads.peek().get(&key).map_or(0, Vec::len);
+            let fit = upload_tray::room_for(staged, picked.len());
+            if fit < picked.len() {
                 show_notice(
                     ui,
-                    format!(
-                        "“{name}” is too large ({}). Max upload size is {}.",
-                        profile::human_size(len),
-                        profile::human_size(MAX_FILE_BYTES),
-                    ),
+                    format!("One message can carry up to {MAX_POST_ATTACHMENTS} files."),
                 );
-                return;
             }
-            // Remove location and other hidden details from photos and videos (and turn
-            // HEIC into JPEG where the OS can) before anything leaves this device. One
-            // that can't be fully cleaned waits for the person's say-so below.
-            match media_prep::prepare(bytes, name).await {
-                media_prep::Prepared::Ready(raw) => {
-                    send_attachment(ui, session, space, channel, raw, lifetime).await;
+            for file in picked.into_iter().take(fit) {
+                let name = file.file_name();
+                // Check the size BEFORE reading, so a huge pick never fills memory.
+                if let Ok(meta) = std::fs::metadata(file.path()) {
+                    if meta.len() > MAX_FILE_BYTES {
+                        show_notice(ui, upload_tray::too_large_notice(&name, meta.len()));
+                        continue;
+                    }
                 }
-                media_prep::Prepared::NeedsConsent { file, reason } => {
-                    unclean_upload.set(Some(UncleanUpload {
-                        file,
-                        reason,
-                        space,
-                        channel,
-                        lifetime,
-                    }));
-                }
+                let bytes = file.read().await;
+                upload_tray::take_in(ui, key.clone(), name, bytes).await;
             }
         });
+    });
+
+    // Files pasted into the message box (a screenshot, a copied picture or file) go to
+    // the upload tray; a plain-text paste is left to the textarea.
+    use_future(move || async move {
+        let mut eval = document::eval(&upload_tray::paste_listener_js());
+        while let Ok(file) = eval.recv::<upload_tray::PastedFile>().await {
+            // The space in view NOW: the message box stays mounted across switches.
+            let Some(space) = ui.selected.peek().clone() else {
+                continue;
+            };
+            let channel = channel_in_view_now(ui, &space);
+            let key = (space, channel);
+            if file.probe {
+                dioxus::core::spawn_forever(async move {
+                    if let Some((name, bytes)) = upload_tray::read_clipboard_image().await {
+                        upload_tray::take_in(ui, key, name, bytes).await;
+                    }
+                });
+                continue;
+            }
+            match upload_tray::decode_paste(file) {
+                Ok((name, bytes)) => {
+                    dioxus::core::spawn_forever(upload_tray::take_in(ui, key, name, bytes));
+                }
+                Err(notice) => show_notice(ui, notice),
+            }
+        }
     });
 
     // Grow the textarea with its content (newline count), capped so it never eats
@@ -6906,7 +7054,12 @@ fn Composer(space: SpaceId) -> Element {
 
     rsx! {
         div { class: "composer",
-            if let Some(pending) = unclean_upload.read().as_ref() {
+            if let Some((pending_name, pending_reason)) = ui
+                .unclean_uploads
+                .read()
+                .first()
+                .map(|p| (p.file.name.clone(), p.reason.clone()))
+            {
                 div {
                     class: "upload-confirm",
                     id: "upload-confirm",
@@ -6915,50 +7068,43 @@ fn Composer(space: SpaceId) -> Element {
                     "aria-describedby": "upload-confirm-reason",
                     onkeydown: move |e| {
                         if a11y::is_escape(&e) {
-                            unclean_upload.set(None);
+                            drop_first_unclean(ui);
                         }
                     },
                     a11y::FocusScope { id: "upload-confirm", kind: a11y::ScopeKind::Dialog }
                     p { id: "upload-confirm-title", class: "upload-confirm-title",
-                        "Send “{pending.file.name}” with its hidden details?"
+                        "Attach “{pending_name}” with its hidden details?"
                     }
                     p { id: "upload-confirm-reason", class: "upload-confirm-reason",
-                        "{pending.reason}"
+                        "{pending_reason}"
                     }
                     div { class: "upload-confirm-actions",
                         button {
                             class: "msg-action danger",
                             onclick: move |_| {
-                                let Some(pending) = unclean_upload.take() else {
-                                    return;
-                                };
-                                let Some(session) = ui.session.peek().clone() else {
-                                    return;
-                                };
-                                spawn(async move {
-                                    send_attachment(
+                                if let Some(pending) = drop_first_unclean(ui) {
+                                    upload_tray::stage(
                                         ui,
-                                        session,
-                                        pending.space,
-                                        pending.channel,
+                                        (pending.space, pending.channel),
                                         pending.file,
-                                        pending.lifetime,
-                                    )
-                                    .await;
-                                });
+                                    );
+                                }
                             },
-                            "Send anyway"
+                            "Attach anyway"
                         }
                         // Focus starts on the safe choice.
                         button {
                             class: "msg-action ghost",
                             autofocus: true,
-                            onclick: move |_| unclean_upload.set(None),
-                            "Don't send"
+                            onclick: move |_| {
+                                drop_first_unclean(ui);
+                            },
+                            "Don't attach"
                         }
                     }
                 }
             }
+            upload_tray::UploadTray { space: space.clone(), channel }
             // Quoted-reply banner: "Replying to <author>: <snippet>  ✕". Floated above
             // the input like the sync pill; ✕ cancels. Never blocks input.
             if let Some(reply) = replying.clone() {
@@ -7061,7 +7207,7 @@ fn Composer(space: SpaceId) -> Element {
                                 attach.call(());
                             },
                             Icon { name: IconName::Upload, size: 18 }
-                            "Upload a file"
+                            "Upload files"
                         }
                         if !in_dm {
                         button {
@@ -7545,6 +7691,50 @@ fn AddSpaceModal() -> Element {
 // ============================================================================
 // Click-to-view peer profile card
 // ============================================================================
+
+/// A picture from a message at full size (Discord-style), over a dimmed window:
+/// Save… streams it to disk like the file card; a click outside the picture,
+/// Close or Escape closes it, and focus returns to the picture in the feed.
+#[component]
+fn ImageViewer() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(file) = ui.image_viewer.read().clone() else {
+        return rsx! {};
+    };
+    let src = file_asset::file_src(&file.hash, &file.mime, file.size);
+    let size = profile::human_size(file.size);
+    let close = move |_| ui.image_viewer.clone().set(None);
+    let (save_hash, save_name, save_size) = (file.hash, file.name.clone(), file.size);
+    rsx! {
+        div { class: "modal-scrim image-viewer-scrim", onclick: close,
+            div {
+                class: "image-viewer",
+                id: "image-viewer",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-label": "{file.name}",
+                onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e| {
+                    if a11y::is_escape(&e) {
+                        ui.image_viewer.clone().set(None);
+                    }
+                },
+                a11y::FocusScope { id: "image-viewer", kind: a11y::ScopeKind::Dialog }
+                img { class: "image-viewer-img", src: "{src}", alt: "{file.name}" }
+                div { class: "image-viewer-bar",
+                    span { class: "image-viewer-name", title: "{file.name}", "{file.name}" }
+                    span { class: "image-viewer-size", "{size}" }
+                    button {
+                        class: "btn-ghost",
+                        onclick: move |_| save_file_to_disk(ui, save_hash, save_name.clone(), save_size),
+                        "Save…"
+                    }
+                    button { class: "btn-ghost", title: "Close (Esc)", onclick: close, "Close" }
+                }
+            }
+        }
+    }
+}
 
 /// The click-to-view profile card. Renders from the live `profiles` map, so it
 /// fills in/updates in place as `ProfileUpdated` / `AvatarUpdated` arrive; shows a
@@ -8333,8 +8523,9 @@ fn channel_label(name: &str, voice: bool) -> String {
 
 /// Focus the composer textarea, caret at the end, on the next animation frame (after
 /// Dioxus commits whatever the caller just changed, such as the reply banner).
-fn focus_composer() {
-    spawn(async move {
+pub(crate) fn focus_composer() {
+    // Not tied to the caller's component, which may be a menu that has just closed.
+    dioxus::core::spawn_forever(async move {
         let js = format!(
             "requestAnimationFrame(() => {{ \
                const el = document.getElementById('{COMPOSER_INPUT_ID}'); \

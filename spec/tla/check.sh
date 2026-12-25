@@ -27,6 +27,9 @@ CHECKS=(
   "MCCommits  MCCommits_gossip    fails F8: gossip min-hash forks on a late commit (DEFERRED.md #6)"
   "MCCommits  MCCommits_mixed     fails F9: relay-only and gossip members pick different winners"
   "MCCommits  MCCommits_folder    holds D2: the relay folder as commit sequencer agrees"
+  "MCClocks   MCClocks_fixed      fails L1: one op at a fixed cap pins clocks; later ops are dropped by others"
+  "MCClocks   MCClocks_window     fails L1: a cap relative to what each receiver saw splits members"
+  "MCClocks   MCClocks_epoch      holds R7: a cap per sending epoch, and a commit past a pinned clock"
 )
 
 status=0

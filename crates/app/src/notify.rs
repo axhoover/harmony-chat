@@ -99,7 +99,10 @@ pub(crate) fn notification_text(
         return (title, "New message".to_string());
     }
     let body = match content {
-        Content::Post(post) if !post.text.trim().is_empty() => truncate(post.text.trim(), 200),
+        Content::Post(post) if !post.text.trim().is_empty() => truncate(
+            &crate::render::markdown::hide_spoilers(post.text.trim()),
+            200,
+        ),
         Content::Post(post) if post.attachments.len() == 1 => "Sent a file".to_string(),
         Content::Post(post) if !post.attachments.is_empty() => {
             format!("Sent {} files", post.attachments.len())

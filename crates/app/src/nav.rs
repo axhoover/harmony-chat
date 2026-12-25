@@ -99,6 +99,24 @@ pub(crate) fn SpaceAvatar(space: SpaceId, class: String) -> Element {
     }
 }
 
+/// The joined spaces the rail lists, in its order: every space but a private
+/// channel listed under its parent (`family`: child → parent). Ctrl/Cmd+2..9 count
+/// along this list. Pure.
+pub(crate) fn rail_spaces(
+    all: &[SpaceId],
+    family: &std::collections::HashMap<SpaceId, SpaceId>,
+) -> Vec<SpaceId> {
+    all.iter()
+        .filter(|s| !family.contains_key(*s))
+        .cloned()
+        .collect()
+}
+
+/// The `aria-keyshortcuts` value of the rail entry that Ctrl/Cmd+`digit` opens.
+pub(crate) fn number_shortcut(digit: usize) -> String {
+    format!("Control+{digit} Meta+{digit}")
+}
+
 /// The space icon rail.
 #[component]
 pub(crate) fn SpaceRail() -> Element {
@@ -106,11 +124,7 @@ pub(crate) fn SpaceRail() -> Element {
     // A private channel is listed under its parent space, not in the rail.
     let family = crate::private_channels::family_now(ui);
     let all_spaces = ui.spaces.read().clone();
-    let spaces: Vec<SpaceId> = all_spaces
-        .iter()
-        .filter(|s| !family.contains_key(*s))
-        .cloned()
-        .collect();
+    let spaces = rail_spaces(&all_spaces, &family);
     let joining: Vec<SpaceId> = ui
         .joining
         .read()
@@ -155,6 +169,7 @@ pub(crate) fn SpaceRail() -> Element {
                 title: "Direct messages",
                 aria_label: "{home_label}",
                 aria_current: if in_dm { "page" } else { "false" },
+                "aria-keyshortcuts": "{number_shortcut(1)}",
                 onclick: move |_| ui.selected.clone().set(None),
                 Icon { name: IconName::MessageSquare, size: 22 }
                 if dm_badge > 0 && !in_dm {
@@ -192,9 +207,15 @@ pub(crate) fn SpaceRail() -> Element {
                         }
                     }
                 }
-                for space in spaces.iter() {
+                for (position, space) in spaces.iter().enumerate() {
                     {
                         let is_selected = selected_top.as_ref() == Some(space);
+                        // Ctrl/Cmd+2..9 open the first eight spaces (1 is Direct messages).
+                        let shortcuts = if position < 8 {
+                            format!("Alt+ArrowUp Alt+ArrowDown {}", number_shortcut(position + 2))
+                        } else {
+                            "Alt+ArrowUp Alt+ArrowDown".to_string()
+                        };
                         let model = models.get(space);
                         // The channel in view reads as zero, but only while this
                         // space itself (not one of its private channels) is open.
@@ -284,7 +305,7 @@ pub(crate) fn SpaceRail() -> Element {
                                 aria_label: "{label}",
                                 aria_current: if is_selected { "page" } else { "false" },
                                 "aria-haspopup": "menu",
-                                "aria-keyshortcuts": "Alt+ArrowUp Alt+ArrowDown",
+                                "aria-keyshortcuts": "{shortcuts}",
                                 // Drag to reorder; Alt+Up / Alt+Down does the same from the
                                 // keyboard (WCAG 2.5.7: dragging has a keyboard path).
                                 draggable: true,
@@ -591,6 +612,8 @@ fn UserPanel() -> Element {
         custom
     };
     let me = session.me.clone();
+    let muted = *ui.muted.read();
+    let deafened = *ui.deafened.read();
     rsx! {
         div { class: "user-panel",
             button {
@@ -607,7 +630,26 @@ fn UserPanel() -> Element {
                 }
             }
             button {
-                class: "user-panel-settings",
+                class: if muted { "user-panel-tool active" } else { "user-panel-tool" },
+                title: if muted { "Unmute (Ctrl/Cmd+Shift+M)" } else { "Mute (Ctrl/Cmd+Shift+M)" },
+                // A toggle: a stable name plus its pressed state.
+                "aria-label": "Mute microphone",
+                "aria-pressed": if muted { "true" } else { "false" },
+                "aria-keyshortcuts": "Control+Shift+M Meta+Shift+M",
+                onclick: move |_| toggle_mute(ui),
+                Icon { name: if muted { IconName::MicOff } else { IconName::Mic }, size: 18 }
+            }
+            button {
+                class: if deafened { "user-panel-tool active" } else { "user-panel-tool" },
+                title: if deafened { "Undeafen (Ctrl/Cmd+Shift+D)" } else { "Deafen (Ctrl/Cmd+Shift+D)" },
+                "aria-label": "Deafen",
+                "aria-pressed": if deafened { "true" } else { "false" },
+                "aria-keyshortcuts": "Control+Shift+D Meta+Shift+D",
+                onclick: move |_| toggle_deafen(ui),
+                Icon { name: if deafened { IconName::HeadphonesOff } else { IconName::Headphones }, size: 18 }
+            }
+            button {
+                class: "user-panel-settings user-panel-tool",
                 title: "Settings",
                 aria_label: "Settings",
                 onclick: move |_| ui.show_settings.clone().set(true),
@@ -620,6 +662,18 @@ fn UserPanel() -> Element {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rail_and_its_number_keys_skip_private_channels() {
+        let a = SpaceId::from_label("a");
+        let child = SpaceId::from_label("child");
+        let b = SpaceId::from_label("b");
+        let family = std::collections::HashMap::from([(child.clone(), a.clone())]);
+        let rail = rail_spaces(&[a.clone(), child, b.clone()], &family);
+        // Ctrl/Cmd+2 is the first entry, Ctrl/Cmd+3 the second.
+        assert_eq!(rail, vec![a, b]);
+        assert_eq!(number_shortcut(2), "Control+2 Meta+2");
+    }
 
     #[test]
     fn initials_take_two_words_or_two_letters() {

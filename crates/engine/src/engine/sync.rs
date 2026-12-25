@@ -135,6 +135,26 @@ impl<S: EngineStore> Engine<S> {
                 .push(message);
             return Ok(());
         }
+        // Stamped past this epoch's cap (L1): someone pinned the space's clock at
+        // the cap, and every member would drop the op now. Wait for the next
+        // epoch, which raises the cap, and make one: a self-update (if a commit
+        // races it, the tie-break picks one and either advances the epoch). The
+        // flush at the epoch advance re-runs this send under the new cap.
+        if message.time.logical > self.current_logical_cap(space) {
+            self.pending_sends
+                .entry(space.clone())
+                .or_default()
+                .push(message);
+            match self.self_update(space, now_ms) {
+                Ok(update) => step.append(update),
+                // The send stays queued; the next epoch advance flushes it.
+                Err(e) => step.events.push(EngineEvent::Warning(format!(
+                    "a message waits for the next epoch (its clock reached the cap), \
+                     and the self-update to start one failed: {e}"
+                ))),
+            }
+            return Ok(());
+        }
 
         // A queued send goes out at a LATER epoch than it was checked in, and the
         // roles may have changed meanwhile. Receivers judge it by the epoch it is

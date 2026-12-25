@@ -119,13 +119,24 @@ const PRESENCE_STALE_MS: u64 = 11 * 60_000;
 /// long gone); only fresh traffic implies the sender is here now.
 const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 
-/// The largest Lamport time an op may carry (docs/trust-model.md F8). An honest
-/// clock only ever moves one step per op seen or sent, so it never comes near
-/// 2^48; an op stamped beyond it is dropped on receipt (live, catch-up, relay or
-/// history bundle) and never observed, so nobody can saturate every member's
-/// clock at `u64::MAX`, where all later ops would tie and a forged op would win
-/// every "newest wins" fold for good.
-pub const MAX_LOGICAL: u64 = 1 << 48;
+/// How far each epoch raises the largest Lamport time an op may carry
+/// ([`logical_cap`]). An honest clock moves one step per op seen or sent, so no
+/// space comes near 2^32 ops in one epoch.
+pub const LOGICAL_PER_EPOCH: u64 = 1 << 32;
+
+/// The largest Lamport time an op sent in `epoch` may carry (docs/trust-model.md
+/// F8, logic review L1): `(epoch + 1) * 2^32`, saturating.
+///
+/// An op stamped beyond the cap of the epoch it was SENT in is dropped on receipt
+/// (live, catch-up, relay or history bundle) and never observed. The rule depends
+/// only on the op and the agreed epoch, so every member accepts and drops the same
+/// ops whatever it saw before. A member who stamps an op AT the cap pins clocks
+/// there only until the next commit: our own send past the cap waits and stages a
+/// self-update ([`Engine::dispatch_send`]), whose epoch raises the cap again. Each
+/// space keeps its own clock, so one space's ops never push another's past its cap.
+pub const fn logical_cap(epoch: u64) -> u64 {
+    epoch.saturating_add(1).saturating_mul(LOGICAL_PER_EPOCH)
+}
 
 /// This build's wire-protocol generation — the value advertised in every
 /// [`MemberState`] beat and compared against inbound ones to detect skew
@@ -182,7 +193,11 @@ pub const MAX_LOGICAL: u64 = 1 << 48;
 /// 27: the watching signal (`signal_kinds::WATCHING`, [`WatchBeat`]): a sharer sends
 /// its screen frames only to the devices that say they watch it, so a peer that
 /// never sends the beat sees no share.
-pub const PROTOCOL_VERSION: u32 = 27;
+/// 28: the logic review (2026-12-25): an op is dropped above the cap of the epoch it
+/// was sent in ([`logical_cap`], each space its own clock), a commit that removes an
+/// account's last leaf drops its roles, ownership goes only to a seated account,
+/// and `SpaceContext::parent` ties a private channel to its parent.
+pub const PROTOCOL_VERSION: u32 = 28;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -607,7 +622,9 @@ pub struct Engine<S> {
     /// Per-space dedup for our account-record announce: the hash of the record
     /// last announced and the roster it reached (mirrors [`AnnounceMark`]).
     account_announced: HashMap<SpaceId, ([u8; 32], HashSet<IdentityId>)>,
-    clock: LamportClock,
+    /// One Lamport clock per space ([`logical_cap`]): an op seen in one space
+    /// never moves another space's clock.
+    clocks: HashMap<SpaceId, LamportClock>,
     relay: Relay,
     store: S,
     spaces: HashMap<SpaceId, SpaceEntry>,
@@ -783,7 +800,7 @@ impl<S: EngineStore> Engine<S> {
         // who missed one can still pull it from us.
         relay.load_commits(&store)?;
 
-        let mut clock = LamportClock::new();
+        let mut clocks: HashMap<SpaceId, LamportClock> = HashMap::new();
         let mut spaces = HashMap::new();
         let departing = departures::load_all(&store)?;
         let direct = direct::load_records(&store)?;
@@ -834,7 +851,7 @@ impl<S: EngineStore> Engine<S> {
                 }
             }
             if let Some(logical) = store.max_logical(&space)? {
-                clock.observe(logical);
+                clocks.entry(space.clone()).or_default().observe(logical);
             }
             // Derive call keys for the revived epoch. Best-effort: there is no
             // `EngineStep` to surface a Warning into during construction, and the
@@ -872,7 +889,7 @@ impl<S: EngineStore> Engine<S> {
             accounts,
             admitted_credentials: HashSet::new(),
             account_announced: HashMap::new(),
-            clock,
+            clocks,
             relay,
             store,
             spaces,
@@ -1015,6 +1032,25 @@ impl<S: EngineStore> Engine<S> {
             Some(SpaceEntry::Active(a)) => Some(a.group.epoch()),
             _ => None,
         }
+    }
+
+    /// The largest Lamport time an op of `space` may carry in its CURRENT epoch
+    /// ([`logical_cap`]; epoch 0 for a space without an active group).
+    pub fn current_logical_cap(&self, space: &SpaceId) -> u64 {
+        logical_cap(self.epoch(space).unwrap_or(0))
+    }
+
+    /// Tick `space`'s Lamport clock for an op we originate there.
+    pub(super) fn tick_clock(&mut self, space: &SpaceId) -> u64 {
+        self.clocks.entry(space.clone()).or_default().tick()
+    }
+
+    /// Merge a Lamport time seen on an op of `space` into that space's clock.
+    pub(super) fn observe_clock(&mut self, space: &SpaceId, logical: u64) {
+        self.clocks
+            .entry(space.clone())
+            .or_default()
+            .observe(logical);
     }
 
     /// Whether a locally-issued commit is currently in flight for `space`.
@@ -1467,8 +1503,8 @@ mod signals;
 mod space_context;
 pub use roles::{decode_roles, encode_roles, ROLES_VERSION};
 pub use space_context::{
-    apply_context_edit, authorize_commit, authorize_context_change, decode_space_context,
-    encode_space_context, AdmissionCheck, ContextRefusal,
+    apply_context_edit, authorize_commit, authorize_context_change, authorize_owner,
+    context_fully_read, decode_space_context, encode_space_context, AdmissionCheck, ContextRefusal,
 };
 mod sync;
 mod testing;

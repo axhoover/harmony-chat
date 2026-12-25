@@ -90,6 +90,14 @@ pub struct SpaceContext {
     /// leaf. Fixed at creation; a direct context never changes, admits nobody by
     /// invite, and holds no roles, invites, approvals, bans or relay.
     pub direct: Option<DirectParties>,
+    /// Set when this space is a PRIVATE CHANNEL of another space (the PARENT):
+    /// fixed at creation and never changed. Members of a private channel follow
+    /// the parent's membership (logic review L9): a member banned or removed
+    /// from the parent, or who left it, leaves the private channel too. Only this
+    /// agreed field ties the two, never a folded link (a history bundle can feed
+    /// links). New context information goes in a new field at the END of this
+    /// struct (see `context_fully_read` in the engine).
+    pub parent: Option<crate::SpaceId>,
 }
 
 /// The accounts of a direct conversation: two people, or one account talking

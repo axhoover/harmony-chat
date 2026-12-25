@@ -318,6 +318,8 @@ pub struct CommitChange<'a> {
     pub added: &'a [AddedLeaf],
     /// The account of each leaf the commit removes.
     pub removed: &'a [IdentityId],
+    /// Every account that holds a leaf once the commit is merged (each once).
+    pub seated: &'a [IdentityId],
 }
 
 /// A leaf a commit adds ([`CommitChange::added`]).
@@ -943,6 +945,48 @@ impl SpaceGroup {
         self.remove_leaves(signer, &leaves)
     }
 
+    /// [`Self::remove_devices`] that also installs `context` as the new space
+    /// context in the SAME commit when it is `Some` (an account that leaves for
+    /// good loses its roles atomically with its last leaf).
+    pub fn remove_devices_updating(
+        &mut self,
+        signer: &DeviceSigner,
+        device_keys: &[SignatureKey],
+        context: Option<&[u8]>,
+    ) -> Result<Vec<u8>, CryptoError> {
+        let Some(context) = context else {
+            return self.remove_devices(signer, device_keys);
+        };
+        let leaves: Vec<LeafNodeIndex> = self
+            .devices()
+            .into_iter()
+            .filter(|(_, d)| device_keys.contains(&d.device_key))
+            .map(|(i, _)| LeafNodeIndex::new(i))
+            .collect();
+        if leaves.is_empty() {
+            return Err(CryptoError::NotAMember(self.space.clone()));
+        }
+        let extensions = self.extensions_with_context(context)?;
+        let bundle = self
+            .group
+            .commit_builder()
+            .propose_removals(leaves)
+            .propose_group_context_extensions(extensions)
+            .map_err(CryptoError::mls)?
+            .load_psks(self.provider.storage())
+            .map_err(CryptoError::mls)?
+            .build(self.provider.rand(), self.provider.crypto(), signer, |_| {
+                true
+            })
+            .map_err(CryptoError::mls)?
+            .stage_commit(&self.provider)
+            .map_err(CryptoError::mls)?;
+        bundle
+            .into_commit()
+            .tls_serialize_detached()
+            .map_err(CryptoError::mls)
+    }
+
     /// Remove DEVICES by key (a revoked or retired device), in ONE commit.
     /// Unknown keys are skipped; nothing to remove is [`CryptoError::NotAMember`].
     pub fn remove_devices(
@@ -1256,7 +1300,9 @@ impl SpaceGroup {
                         });
                     }
                     let mut removed = Vec::new();
+                    let mut removed_leaves = BTreeSet::new();
                     for remove in staged.remove_proposals() {
+                        removed_leaves.insert(remove.remove_proposal().removed().u32());
                         let member = self
                             .group
                             .member_at(remove.remove_proposal().removed())
@@ -1266,12 +1312,22 @@ impl SpaceGroup {
                                 .identity,
                         );
                     }
+                    let seated: Vec<IdentityId> = self
+                        .devices()
+                        .into_iter()
+                        .filter(|(leaf, _)| !removed_leaves.contains(leaf))
+                        .map(|(_, device)| device.identity)
+                        .chain(added.iter().map(|leaf| leaf.account.clone()))
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
                     guard(&CommitChange {
                         old_context: self.space_context(),
                         new_context,
                         committer: &originator,
                         added: &added,
                         removed: &removed,
+                        seated: &seated,
                     })
                     .map_err(CryptoError::ContextRefused)?;
                 }
