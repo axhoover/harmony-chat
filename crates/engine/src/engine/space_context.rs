@@ -45,14 +45,13 @@ pub fn decode_space_context(bytes: &[u8]) -> Result<SpaceContext, EngineError> {
                 // (`direct`: v0.3.0; `parent`: v0.3.2 and older) ends where they
                 // would start; their absence means `None` (postcard's 0x00). So
                 // existing spaces keep their stored state.
-                let mut padded = body.to_vec();
-                for _ in 0..TRAILING_OPTIONAL_FIELDS {
-                    padded.push(0);
-                    if let Ok(context) = postcard::from_bytes(&padded) {
-                        return Ok(context);
-                    }
-                }
-                Err(e)
+                (1..=TRAILING_OPTIONAL_FIELDS)
+                    .find_map(|missing| {
+                        let mut padded = body.to_vec();
+                        padded.resize(body.len() + missing, 0);
+                        postcard::from_bytes(&padded).ok()
+                    })
+                    .ok_or(e)
             })
             .map_err(|e| EngineError::Serialization(format!("space context: {e}"))),
         Some((v, _)) => Err(EngineError::Serialization(format!(
@@ -938,7 +937,7 @@ impl<S: EngineStore> Engine<S> {
                 };
                 step.events.push(EngineEvent::SpaceContextChanged {
                     space: space.clone(),
-                    context,
+                    context: Box::new(context),
                 });
                 self.context_seen.insert(space.clone(), bytes);
                 if let Some(deletion) = newly_deleted {

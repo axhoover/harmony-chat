@@ -1,0 +1,266 @@
+# The sync model: what must converge, how, and under which conditions
+
+This is the reference for how state moves between devices in harmony-chat and which rule
+decides each conflict. It states, per kind of data, an obligation (a property every device
+must reach), the carriers that can deliver the data, and the rule that merges it, and it
+lists the configurations the rules must survive. The TLA+ modules in
+[`spec/tla`](../spec/tla) check the rules that are easy to get wrong.
+
+**Keep it current.** Every change that adds or changes a carrier, a kind of replicated
+state, a merge rule, an acknowledgement, a download or a fetch must update this file in
+the same PR: the inventory row, the follow-up table, the configuration dimensions if a new
+one appears, and the TLA+ module if it touches one of the modeled rules (CLAUDE.md, "Sync
+model"). CI runs the model checker on every PR (`.github/workflows/ci.yml`, job `tla`).
+
+Status at the time of writing (2026-12-24): rules R1, R2 (per device, implicit), R4 and R6
+are built; decisions D1 to D6 are adopted (Alex, 2026-12-24) and D6 is built; the rest are
+listed under [Adopted, not yet built](#adopted-not-yet-built).
+
+## 1. System model and notation
+
+### Actors
+
+- 𝒜 is the set of accounts. D(a) is the set of live devices of account a, as certified by
+  its account record, and 𝒟 is the union of all D(a). acct : 𝒟 → 𝒜 maps a device to its
+  account.
+- 𝒮 is the set of spaces. A direct conversation is a space whose context names its
+  accounts; a note to self is the one-account case.
+- e ∈ ℕ is an epoch of a space. R(s, e) ⊆ 𝒟 is the set of leaves (devices) of space s in
+  epoch e, and ctx(s, e) is the agreed space context (meta, invites, roles, bans, relay,
+  deletion).
+
+Authorship is per account. Leaves, media keys, acknowledgements and soft state are per
+device.
+
+### Local state of a device d
+
+| Component | What it holds | Replication model |
+|---|---|---|
+| G_d(s) | MLS group state: epoch, tree, ctx(s, e) | Agreement: one linear chain of commits per space |
+| L_d(s) | The op log: a set of ops | Delivery: grow-only set, minus erased and expired ops |
+| B_d | Blob store: a set of BLAKE3 hashes | Availability: fetched on demand by hash |
+| P_d | Record cache: profiles, account records | Register per account with a total order |
+| Σ_d | Soft state: presence, status, typing, screen share, watchers | Ephemeral, newest beat per device wins, refreshed by heartbeat |
+| U_d | App settings: read marks, verified marks, volumes, notification levels | Device file; person settings to be synced (D3) |
+
+### Ops and views
+
+An op is o = (a, s, c, ℓ, k, b): author account, space, channel, Lamport logical time,
+content kind and body. It is encrypted in exactly one epoch e(o). Its id is a hash over the
+wire bytes (CLAUDE.md, "Every logged message rides `KIND_CHAT`"), and ops are totally
+ordered by key(o) = (ℓ, id(o)).
+
+What a person sees is a fold V_d = F(L_d) in `harmony-model`. F depends only on the set of
+ops, not on their arrival order (`every_fold_is_independent_of_arrival_order`).
+
+### Carriers
+
+A carrier is any path by which state moves between devices.
+
+| Carrier | Moves | Authenticated by | Retention |
+|---|---|---|---|
+| Gossip, live | commits, ops, profile and account records | MLS sender of epoch e(o) | none |
+| Peer buffer and catch-up | the same frames, replayed | MLS | 3 days or 64 MiB in memory; commits durable |
+| Relay folder (depot) | the same frames, sealed | MLS inside the seal | until every roster device acked, 30 days, size cap |
+| Newcomer state bundle | space-state ops plus the newest 500 ops | the admitting member only | one-shot, at join |
+| Link history | the whole log | the linking device | one-shot, at link |
+| Direct-message route | conversation frames | the conversation's group, carried by route spaces | 14 days, 8 MiB per space |
+| Signal lane | member state, typing, watching | leaf signature, epoch e or e − 1 | none (repeated) |
+| Blob fetch | file, avatar, emoji and icon bytes | BLAKE3 hash | while referenced |
+| Relay file buffer | file bytes in sealed chunks | BLAKE3 hash | budget, oldest first |
+| Profile pull | one profile record | account signature | none |
+
+## 2. Properties
+
+- **P1 Agreement.** For every s, e and every d, d′ ∈ R(s, e): G_d(s, e) = G_d′(s, e).
+- **P2 Authorization.** Every o ∈ L_d was permitted under ctx(s, e(o)).
+- **P3 Delivery.** If o is live, d ∈ R(s, e(o)) and d did not author o, then eventually
+  o ∈ L_d, under the fairness condition Φ (section 5).
+- **P4 Convergence.** If L_d and L_d′ differ only in erased or expired ops, then
+  F(L_d) = F(L_d′).
+- **P5 Availability.** Let W_d be the set of files referenced by a live op in L_d, allowed
+  by the download policy π, and not in B_d. Under Φ_blob, eventually W_d = ∅.
+- **P6 Record convergence.** Two devices that hold the same set of records for account a
+  show the same profile for a.
+- **P7 Soft-state convergence.** Within one heartbeat, every device shows, for account a,
+  the same function of the newest beat of each device in D(a).
+- **P8 Person-level coherence.** The settings that describe the person converge across
+  D(a) (which ones: D3).
+- **P9 Honest marks.** A delivery mark is a monotone function of evidence the device has
+  observed, and it eventually reflects that evidence whichever carrier produced it.
+
+**The principle.** State every obligation as a predicate over the device's own state and
+let one reconciler drive it to true, instead of attaching it to the arrival of data on one
+carrier (level-triggered reconciliation, the anti-entropy idea of Demers et al. 1987). A
+side effect hung off one carrier ("download this file when a live message arrives") is
+missed in every configuration where the data comes by another.
+
+## 3. Inventory of replicated state
+
+| Datum | Who may write | Carriers | Merge rule | Status |
+|---|---|---|---|---|
+| Commits and space context | committer, checked by every member (`authorize_commit`, `authorize_context_change`) | gossip, peer buffer (durable), relay folder, Welcome | one chain; two-way race by BLAKE3 min-hash (`relay::winner`); relay folder: min-hash within its window | 3 or more racing commits and a late lower hash fork (F8, DEFERRED #6); two winner rules in mixed mode (F9, D2) |
+| Chat ops: posts, polls, votes, pins | author account, gated by roles at e(o) | gossip, peer buffer, relay folder, bundle, link history, DM route | grow-only set; fold by key(o) | lost if decrypted after the next commit (F3, D1); lost after 3 days without a relay (F10, D4) |
+| Edits, deletes, moderation | target's author, or a higher-ranked moderator | as chat ops | newest edit by key wins; delete permanent, in either order | sound (permutation-tested) |
+| Reactions | reactor | as chat ops | newest op per (target, emoji, reactor) | sound |
+| Space-state ops: channels, emoji, pins, policy | per permission | as chat ops, always in the bundle | per-kind folds | sound |
+| Call ops | author account | as chat ops, never in a bundle | newest op per author | sound; per account by design |
+| Profile record | any device of the account, signed | gossip, peer buffer, relay folder, profile pull | max of (version, H(record)) (R6) | **fixed** (F6) |
+| Account record | account root | gossip, peer buffer, link | KERI log merge; a fork raises `AccountForked` | not examined in depth |
+| File bytes, custom emoji images | sender serves, any holder re-serves | blob fetch, relay file buffer | content-addressed; the download reconciler (R1) | **fixed** (F1) |
+| Avatar bytes | the account | blob fetch | content-addressed; fetched on profile arrival | edge-triggered still (R1 to cover it next) |
+| Space icon | Manage space | blob fetch, relay file buffer | content-addressed; level-triggered with retries | sound |
+| Member state: presence, status, screen share, protocol | each device | signal lane | per device, newest `sent_ms`; account view is a join (R4) | **fixed** (F4) |
+| Typing, watching | each device | signal lane | per beat / per device | sound |
+| Peer buffer acknowledgements | each device, implicitly by its sends | peer buffer | lowest mark across the roster's DEVICES (R2) | **fixed** per device (F2); implicit acks keep a narrow gap (F2b) |
+| Relay acknowledgements | each device | relay folder ack files | per device | sound |
+| Join requests, Welcome mailbox | joiner, admitter | direct, relay join folder | durable retry until delivered or 7 days | DEFERRED #8 |
+| Read marks, verified marks, declined invitations, volumes, notification levels | the person | none (device file) | none | per device only (F7, D3) |
+| Delivery marks | local | none | set once per send outcome | not revised by later evidence (F5, D5) |
+
+## 4. Which carrier triggers which follow-up
+
+The same op can arrive by six carriers. A follow-up that is driven from the log (the
+"any carrier" column) cannot miss one.
+
+| Follow-up | How it is triggered | Covers |
+|---|---|---|
+| Download a file or custom emoji image | `loop_state/file_wants.rs`: every step's `MessageReceived` (all carriers pass `drain`; the bundle path notes its files before it drops the per-message events), plus a full rescan at start, on `SpaceJoined` / `HistoryShared`, and every 10 minutes | any carrier |
+| Download from the relay file buffer | `pump_depot_media`, scans live messages | any carrier |
+| Fetch a space icon | `pump_space_icons`, from the agreed context | any carrier |
+| Fetch avatar bytes | `auto_fetch_avatars` on gossip and catch-up steps | gossip, catch-up only |
+| Reply with our own beat | `reply_to_new_presence` on gossip; heartbeat | gossip, heartbeat |
+
+**The download reconciler (rule R1).** The want set is a predicate over local state: every
+file a live, valid op of an active space references, that the policy π allows and that we
+do not hold. Each wanted file is tried one provider at a time with a growing pause (15 s
+doubling to 15 minutes): the relay's file buffer if it holds the file, else each learned
+peer of every space that references it and of every space its authors are in, in turn.
+At most 4 downloads run at once. Nothing is persisted: the set is recomputed from the log.
+
+**The download policy π (decision D6).** A pure function of the file and the network, never
+of the carrier (`auto_downloads`): images (attachments and custom emoji) up to 16 MiB on any
+network; any other file up to 25 MiB on an unmetered network; everything else on click.
+iOS counts as metered until the runner can tell Wi-Fi from cellular.
+
+## 5. Configuration space and fairness
+
+A configuration is one value on each dimension below. Every obligation must hold in every
+configuration that meets its fairness condition.
+
+| # | Dimension | Values |
+|---|---|---|
+| 1 | Relation of sender to receiver | same device; sibling device of the same account; another account |
+| 2 | Online overlap of a holder and the receiver | now; later, within the buffer's 3 days; later, after 3 days; never |
+| 3 | Relay folder | none; working; failing; replaced by a new link; relay-only mode on some members |
+| 4 | Receiver's membership at e(o) | member; joined later (newcomer); sibling linked later; removed; left; banned |
+| 5 | Carrier that delivers first | gossip; catch-up; relay folder; bundle; link history; DM route |
+| 6 | Concurrent commits at one epoch | 0; 1; 2; 3 or more; during a partition |
+| 7 | Op concurrent with a commit | no; yes, receiver applies the commit first; yes, op first |
+| 8 | Restart or crash | none; mid-commit; mid-batch; mid-fetch; mid-upload |
+| 9 | Platform lifecycle | desktop, always running; iPhone, suspended in the background |
+| 10 | Network path | same LAN; internet, direct; internet, via n0 relays |
+| 11 | Clock skew between devices | none; minutes; hours |
+
+A new feature that adds a value to a dimension (a new carrier, a new membership state)
+adds it here and checks every obligation against it.
+
+**Fairness.** Delivery cannot be promised unconditionally without a server:
+
+- **Φ for ops.** Some device that holds o is online at the same time as d within the
+  retention of a carrier that can still serve o, or a working relay folder holds o.
+- **Φ_blob for files.** The devices that hold f (or the relay file buffer) and d are
+  reachable together infinitely often while f is wanted.
+- **Agreement** needs no fairness for safety in the two-way race, and is not guaranteed for
+  three or more concurrent commits or a late lower hash (DEFERRED #6).
+
+## 6. Findings and rules
+
+| # | Finding | Breaks | Rule | Status |
+|---|---|---|---|---|
+| F1 | Files fetched only on live arrival, from one peer, once | P5 | R1 + D6 | **fixed**: one download reconciler |
+| F2 | Peer buffer acknowledged per account, so a sibling's sends let frames be pruned before the other device got them | P3 | R2 | **fixed**: per device |
+| F2b | Acknowledgements are implicit (a device's send acknowledges everything buffered), so a device that sends before its catch-up finished acknowledges ops it never got | P3 | R2, explicit | open: explicit cursors with D5 (the model shows the gap) |
+| F3 | No past-epoch keys: an op decrypted after the next commit is lost, its sender sees Sent | P3, P9 | D1 | adopted |
+| F4 | Member state keyed per account: two devices overwrite each other | P7 | R4 | **fixed** |
+| F5 | Delivery mark set once, never revised | P9 | D5 | adopted |
+| F6 | Profile versions tie across devices and stay divergent | P6 | R6 | **fixed** |
+| F7 | Person-level settings stay on one device | P8 | D3 | adopted |
+| F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | research | DEFERRED #6 |
+| F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | adopted |
+| F10 | No repair of history older than the peer buffer | P3 | D4 | adopted |
+
+### Rules in force
+
+- **R1 Downloads.** Section 4.
+- **R2 Acknowledgements per device.** `harmony_relay::Relay` keeps one mark per device
+  (`acked: SpaceId → DeviceId → seq`) and prunes against the roster's devices. A device's
+  own sends advance its mark; a foreign commit buffered for its stager is buffered without
+  advancing anyone's mark (`observe_unacked`).
+- **R4 Soft state per device.** Presence, manual status and screen share are kept per
+  (space, account, device). The account is online, and sharing, if any device is. Its
+  shown status comes from its online devices: Do not disturb over Active over Away, ties by
+  the lowest device id (`account_status_view`). Events still flip per account.
+- **R6 Profiles.** Records are ordered by (version, H(signing bytes)) and the maximum is
+  kept, so concurrent edits from two devices converge on one record everywhere. The store
+  accepts an equal version; the engine's order decides.
+
+### Adopted, not yet built
+
+- **D1 Past-epoch keys.** Keep the previous 1 to 2 epochs' secrets for at most 10 minutes,
+  so an op sent during a commit still decrypts; later, the sender resends ops of a closed
+  epoch that no other device acknowledged.
+- **D2 The relay folder sequences commits.** When a space has a working relay, no member
+  merges a commit until the folder's window has closed on it; gossip only speeds delivery.
+- **D3 Person settings follow the person.** Read marks, verified marks, declined
+  invitations, notification levels, mutes and per-person volume ride the note-to-self
+  conversation as ops: a max-register per read watermark, a last-writer-wins register per
+  toggle keyed by (logical time, device), and a set with tombstones for verified marks,
+  cleared on `AccountForked` and on root rotation. Theme, text size, audio devices,
+  auto-watch and pane widths stay on the device.
+- **D4 History gaps.** A per-device sequence number on each op so a receiver detects gaps
+  and says so; repair from any member's log, marked "shared by X", next.
+- **D5 Delivery marks.** Three states: Saved, Handed on (a neighbour, the relay, catch-up or
+  a bundle took it), Received by another device (from explicit acknowledgements, which also
+  close F2b).
+
+## 7. The TLA+ model
+
+[`spec/tla`](../spec/tla) has three modules. Each is checked at small bounds by TLC, in
+several configurations: the configuration of the rule in force must hold, and the old or
+unsafe rule must still fail, which shows the model can tell them apart.
+`spec/tla/check.sh` runs them all and compares each outcome with the expected one.
+
+| Module | Property | Configurations (expected outcome) | Bounds |
+|---|---|---|---|
+| `Delivery` | NoLoss (P3, safety form): an op sent is held everywhere or still buffered somewhere | acks per account (fails, F2); implicit per device (fails, F2b); explicit (holds, R2) | 2 accounts, 3 devices, 3 ops |
+| `Blobs` | Available (P5, liveness under Φ_blob) | edge-triggered (fails, F1); level-triggered (holds, R1) | 3 devices, 2 files |
+| `Commits` | Agreement (P1) for one epoch | gossip (fails, F8); mixed relay-only and gossip (fails, F9); relay folder as sequencer (holds, D2) | 3 members, 3 commits |
+
+What the model does not cover: MLS itself, the fold rules (tested by permutation in
+`harmony-model`), age-based retention (the documented fairness limit), and anything below
+the bounds. A finding in the model is a statement about the rule; the code is held to the
+rule by its tests.
+
+**When to change the model.** A change to an acknowledgement, a prune rule, a download or
+fetch trigger, a commit winner rule or a new carrier for one of these updates the module
+first, with a configuration for the old behaviour if the change fixes a bug.
+
+## 8. References
+
+- A. Demers et al., *Epidemic Algorithms for Replicated Database Maintenance*, PODC 1987.
+- M. Shapiro, N. Preguiça, C. Baquero, M. Zawirski, *Conflict-free Replicated Data Types*,
+  SSS 2011.
+- V. Gomes, M. Kleppmann, D. Mulligan, A. Beresford, *Verifying Strong Eventual Consistency
+  in Distributed Systems*, OOPSLA 2017, [arXiv:1707.01747](https://arxiv.org/abs/1707.01747).
+- M. Kleppmann, H. Howard, *Byzantine Eventual Consistency and the Fundamental Limits of
+  Peer-to-Peer Databases*, [arXiv:2012.00472](https://arxiv.org/abs/2012.00472).
+- M. Weidner, M. Kleppmann, D. Hugenroth, A. Beresford, *Key Agreement for Decentralized
+  Secure Group Messaging with Strong Security Guarantees*, CCS 2021,
+  [eprint 2020/1281](https://eprint.iacr.org/2020/1281).
+- K. Kohbrok, *Decentralized Messaging Layer Security*,
+  [draft-kohbrok-mls-dmls](https://datatracker.ietf.org/doc/draft-kohbrok-mls-dmls/).
+- L. Lamport, *Specifying Systems*, Addison-Wesley 2002, and the
+  [TLA+ tools](https://github.com/tlaplus/tlaplus).
+- The full study, with the derivation of each finding:
+  [Harmony sync model: data flows, configurations and conflict rules](https://claude.ai/artifact/Rh1FiAUxygAMShJ5CEZk1r).

@@ -369,9 +369,10 @@ impl AccountStore for MemoryStore {
 
 impl ProfileStore for MemoryStore {
     fn upsert_profile(&mut self, record: ProfileRecord) -> Result<(), StoreError> {
-        // Last-writer-wins: keep the existing record unless the new one is newer.
+        // Never go back a version; an equal version is the engine's tie-break
+        // (docs/sync-model.md, F6), already decided by the caller.
         match self.profiles.get(&record.identity.0) {
-            Some(current) if record.version <= current.version => {}
+            Some(current) if record.version < current.version => {}
             _ => {
                 self.profiles.insert(record.identity.0, record);
             }

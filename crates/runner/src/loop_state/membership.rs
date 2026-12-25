@@ -312,6 +312,8 @@ impl LoopState {
         if let Some(bundle) = state {
             match engine.apply_state_bundle(&space, &bundle, now_ms()) {
                 Ok(mut shared) => {
+                    // Their files are wanted all the same (sync model rule R1).
+                    self.note_wanted_files(&shared.events);
                     shared
                         .events
                         .retain(|e| !matches!(e, EngineEvent::MessageReceived(_)));

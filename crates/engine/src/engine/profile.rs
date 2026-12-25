@@ -139,11 +139,14 @@ impl<S: EngineStore> Engine<S> {
         if let Err(e) = record.validate() {
             return ProfileVerdict::Reject(e.to_string());
         }
-        let cached = self
-            .profile(&record.identity)
-            .map(|p| p.version)
-            .unwrap_or(0);
-        if record.version <= cached {
+        // Records are totally ordered by (version, content hash) and the greatest
+        // wins, so two devices of one account that both wrote version N converge
+        // on the same record whatever order they arrive in (docs/sync-model.md, F6).
+        let newer = match self.profile(&record.identity) {
+            Some(cached) => profile_order_key(record) > profile_order_key(&cached),
+            None => record.version > 0,
+        };
+        if !newer {
             return ProfileVerdict::Stale;
         }
         ProfileVerdict::Accept
@@ -342,8 +345,13 @@ impl<S: EngineStore> Engine<S> {
             active.group.encrypt_app(&self.signer, &plaintext)?
         };
         // Buffer for catch-up (reliable joiner delivery) and broadcast live.
-        self.relay
-            .observe(space, &self.me, now_ms, FrameKind::App, mls.clone());
+        self.relay.observe(
+            space,
+            &self.device_id(),
+            now_ms,
+            FrameKind::App,
+            mls.clone(),
+        );
         // A profile announce is an app frame too: `encrypt_app` advanced the sender
         // ratchet, so persist it or a restart rewinds it (same rule as `send_op`).
         self.persist_group(space)?;
@@ -360,6 +368,16 @@ impl<S: EngineStore> Engine<S> {
 }
 
 /// Build a [`EngineEvent::ProfileUpdated`] from an accepted record.
+/// The total order on profile records of one account: version first, then the
+/// BLAKE3 hash of the signed content, so a tie between two devices' edits is
+/// broken the same way on every peer (docs/sync-model.md, F6).
+pub(super) fn profile_order_key(record: &ProfileRecord) -> (u64, [u8; 32]) {
+    (
+        record.version,
+        *blake3::hash(&record.signing_bytes()).as_bytes(),
+    )
+}
+
 pub(super) fn profile_updated_event(record: &ProfileRecord) -> EngineEvent {
     EngineEvent::ProfileUpdated {
         identity: record.identity.clone(),

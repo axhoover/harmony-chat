@@ -444,7 +444,8 @@ pub enum EngineEvent {
     /// `context`: after we create or join a space, and after any commit changes it.
     SpaceContextChanged {
         space: SpaceId,
-        context: harmony_core_types::SpaceContext,
+        /// Boxed: a context is far larger than any other event.
+        context: Box<harmony_core_types::SpaceContext>,
     },
     /// RUNNER-emitted: the health of `space`'s relay (its depot, `docs/relay.md`),
     /// on every CHANGE (flip-only, like `SyncStateChanged`).

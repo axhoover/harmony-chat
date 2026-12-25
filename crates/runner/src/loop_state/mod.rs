@@ -15,6 +15,9 @@
 //! - [`screen`] (`ScreenState`): screen-share workers and their segments.
 //! - `profiles` and `files`: profile view-models, avatar and file fetches, the blob
 //!   GC keep-set (their little state stays on `LoopState`).
+//! - [`file_wants`] (`FileWantState`): the download reconciler, which fetches
+//!   every file a live message references that the policy allows, whatever
+//!   carried the message (sync model rule R1).
 //! - [`space_icons`] (`SpaceIconState`): setting a space's picture and fetching
 //!   the pictures other members set.
 //!
@@ -51,6 +54,7 @@ pub(crate) mod depot;
 pub(crate) mod depot_join;
 pub(crate) mod depot_media;
 pub(crate) mod direct;
+pub(crate) mod file_wants;
 mod files;
 pub(crate) mod invites;
 pub(crate) mod membership;
@@ -113,6 +117,8 @@ pub(crate) struct LoopState {
     pub(crate) depot: depot::DepotState,
     /// Space icons: our fetch tries for the pictures we do not hold yet.
     pub(crate) space_icons: space_icons::SpaceIconState,
+    /// The download reconciler: files we want and our tries at them.
+    pub(crate) file_wants: file_wants::FileWantState,
     /// Direct conversations: which spaces are conversations, and their effects
     /// waiting to be routed through shared spaces (`docs/direct-messages.md`).
     pub(crate) direct: direct::DirectState,
@@ -790,9 +796,6 @@ impl LoopState {
                 // An in-space profile announce caches the avatar ref but does not
                 // fetch bytes; pull them now so the avatar appears without a click.
                 self.auto_fetch_avatars(engine, &step);
-                // A file message just arrived live: fetch its bytes from the author
-                // (the sender is presumably online — exactly when to auto-pull).
-                self.auto_fetch_files(engine, &step, files::Arrival::Live);
                 // A peer that just came online (via a beat OR a fresh message) should
                 // learn us back: reply with our own beat (debounced).
                 self.reply_to_new_presence(engine, &step).await;
@@ -924,8 +927,6 @@ impl LoopState {
                         // A replayed batch may carry profile announces; fetch their
                         // avatars too (the ref-only announce never pulls bytes).
                         self.auto_fetch_avatars(engine, &applied.step);
-                        // Photos posted while we were away show without a click.
-                        self.auto_fetch_files(engine, &applied.step, files::Arrival::CatchUp);
                         self.drain(applied.step).await;
                         // The responder has more: pull the next window from it.
                         if let Some(request) = applied.follow_up {
@@ -1045,10 +1046,12 @@ impl LoopState {
                 // Just this hash: a full recompute decodes the whole message log.
                 self.transport.protect_blob(hash);
                 self.space_icon_fetched(hash);
+                self.file_fetch_ended(hash, true);
                 let step = engine.on_file_fetched(hash);
                 self.drain(step).await;
             }
             Internal::FileFetchFailed { hash, reason } => {
+                self.file_fetch_ended(hash, false);
                 let step = engine.on_file_fetch_failed(hash, reason);
                 self.drain(step).await;
             }
@@ -1133,6 +1136,8 @@ impl LoopState {
         if let Some(wanted) = self.space_icons_due(engine) {
             self.pump_space_icons(wanted).await;
         }
+        // Files a live message references that we do not hold (rule R1).
+        self.pump_file_wants(engine).await;
         // Joins through the relay folder (docs/relay.md §8): a pending join looks
         // for its Welcome; members answer requests left there.
         self.pump_depot_joins(engine);
@@ -1210,6 +1215,8 @@ impl LoopState {
         // idempotent (replays apply in seq order, the missed commit before the app
         // frames encrypted to it).
         self.direct.note_events(&step.events);
+        // Every carrier's messages pass here: collect the files they reference.
+        self.note_wanted_files(&step.events);
         for event in &step.events {
             match event {
                 // A conversation has no overlay to catch up on: what it missed
@@ -1495,30 +1502,6 @@ mod tests {
             throttle.should_report(t0 + Duration::from_millis(401), 1_000, 1_000),
             "the final report is never throttled"
         );
-    }
-
-    /// A live file is always pulled; a catch-up replay pulls only images up to
-    /// the cap, so a large or non-image file from history stays click-to-fetch.
-    #[test]
-    fn catch_up_auto_fetches_only_small_images() {
-        let file = |mime: &str, size: u64| FileRef {
-            hash: [7; 32],
-            size,
-            name: "f".into(),
-            mime: mime.into(),
-        };
-        let photo = file("image/jpeg", 3 * 1024 * 1024);
-        let huge = file("image/png", CATCH_UP_AUTO_FETCH_MAX_BYTES + 1);
-        let video = file("video/mp4", 1024);
-        let doc = file("application/pdf", 1024);
-        for f in [&photo, &huge, &video, &doc] {
-            assert!(Arrival::Live.auto_fetches(f), "live pulls {}", f.mime);
-        }
-        assert!(Arrival::CatchUp.auto_fetches(&photo));
-        assert!(Arrival::CatchUp.auto_fetches(&file("image/webp", CATCH_UP_AUTO_FETCH_MAX_BYTES)));
-        assert!(!Arrival::CatchUp.auto_fetches(&huge));
-        assert!(!Arrival::CatchUp.auto_fetches(&video));
-        assert!(!Arrival::CatchUp.auto_fetches(&doc));
     }
 
     /// Voice rooms: a member's newest call op (by `(logical, id)`, whatever the

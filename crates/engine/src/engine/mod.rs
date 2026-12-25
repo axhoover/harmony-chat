@@ -302,6 +302,46 @@ struct MemberStatus {
     sent_ms: u64,
 }
 
+/// One account's manual status on a space: each device's newest beat, plus the
+/// value last shown (so [`EngineEvent::StatusChanged`] stays flip-only when the
+/// view is recomputed after any device's beat or presence change).
+#[derive(Clone, Default)]
+struct AccountStatus {
+    devices: BTreeMap<DeviceId, MemberStatus>,
+    shown: Option<(PresenceState, String)>,
+}
+
+/// The status an account shows, from its devices' beats (docs/sync-model.md, F4):
+/// only devices that are online count, unless none is; among those, Do not
+/// disturb wins over Active, which wins over Away (a person busy anywhere is
+/// busy; a person active anywhere is not away); a tie goes to the lowest
+/// [`DeviceId`], so every peer picks the same device whatever order beats came in.
+/// Each device's screen-share state of one account: `(sharing, sent_ms)` of its
+/// newest beat (docs/sync-model.md, rule R4).
+type DeviceShares = BTreeMap<DeviceId, (bool, u64)>;
+
+fn account_status_view(
+    devices: &BTreeMap<DeviceId, MemberStatus>,
+    online: impl Fn(&DeviceId) -> bool,
+) -> Option<(PresenceState, String)> {
+    let rank = |state: PresenceState| match state {
+        PresenceState::Dnd => 2,
+        PresenceState::Active => 1,
+        PresenceState::Away => 0,
+    };
+    let any_online = devices.keys().any(&online);
+    let mut best: Option<&MemberStatus> = None;
+    for (device, status) in devices {
+        if any_online && !online(device) {
+            continue;
+        }
+        if best.is_none_or(|b| rank(status.state) > rank(b.state)) {
+            best = Some(status);
+        }
+    }
+    best.map(|s| (s.state, s.custom.clone()))
+}
+
 /// A locally-issued, staged-but-unmerged commit awaiting finalization.
 ///
 /// DURABLE (DEFERRED.md #6c): every save of the space's group state also saves
@@ -596,18 +636,25 @@ pub struct Engine<S> {
     /// Per-space, per-member presence (last heartbeat). In-memory only and
     /// ephemeral: a restart starts empty and re-learns presence from live beats.
     /// Never persisted, never buffered for catch-up (see [`MemberState`]).
-    presence: HashMap<SpaceId, HashMap<IdentityId, MemberPresence>>,
+    ///
+    /// Kept per DEVICE and shown per account as a join (any device online means
+    /// the account is online): docs/sync-model.md, F4. Keyed per account, a
+    /// phone's goodbye marked its owner offline while the laptop was online.
+    presence: HashMap<SpaceId, HashMap<IdentityId, BTreeMap<DeviceId, MemberPresence>>>,
     /// Per-space, per-member MANUAL status (from [`MemberState`] beats): the presentation
     /// overlay (Active/Away/Dnd + custom). In-memory only and ephemeral, exactly like
     /// [`Self::presence`]: never persisted, logged, or relay-observed. Reorder-guarded
     /// by the beat's `sent_ms`; drives the FLIP-ONLY [`EngineEvent::StatusChanged`].
-    status: HashMap<SpaceId, HashMap<IdentityId, MemberStatus>>,
+    /// Per device, like [`Self::presence`]; the account's shown status is
+    /// [`account_status_view`] over its devices.
+    status: HashMap<SpaceId, HashMap<IdentityId, AccountStatus>>,
     /// Per-space, per-member last-applied screen-share state (from
     /// [`MemberState`] beats, ours included): `(sharing, sent_ms)`. In-memory only and
     /// ephemeral, exactly like [`Self::status`]: never persisted, logged, or
     /// relay-observed. Reorder-guarded by `sent_ms`; drives
     /// [`EngineEvent::ScreenShareChanged`] (DEFERRED.md #85a).
-    screen_share: HashMap<SpaceId, HashMap<IdentityId, (bool, u64)>>,
+    /// Per device; the account shares while ANY of its devices does.
+    screen_share: HashMap<SpaceId, HashMap<IdentityId, DeviceShares>>,
     /// Per-space, per-member last-advertised wire-protocol version (from inbound
     /// [`MemberState`] beats; Compat-M3, DEFERRED.md #93). The recorded value derives the
     /// "is this peer AHEAD of us?" boolean, so [`EngineEvent::PeerVersionAhead`] stays
@@ -1151,6 +1198,41 @@ impl<S: EngineStore> Engine<S> {
         hashes
     }
 
+    /// Whether this engine knows we hold the bytes of blob `hash` (we sent it, or
+    /// a fetch completed this run). The host's blob store is the authority across
+    /// restarts; this is the in-memory view.
+    pub fn holds_file(&self, hash: &[u8; 32]) -> bool {
+        self.available_files.contains(hash)
+    }
+
+    /// The [`FileRef`]s, with their authors, that live messages of `space`
+    /// reference among `hashes` (attachments and custom-emoji images; only ops
+    /// that pass [`Content::validate`]). Decodes the space's history, so the host
+    /// calls it only for a space with a file it lacks (sync model rule R1, the
+    /// download reconciler's rescan).
+    pub fn file_refs_in(
+        &self,
+        space: &SpaceId,
+        hashes: &HashSet<[u8; 32]>,
+    ) -> Vec<(IdentityId, harmony_core_types::FileRef)> {
+        let mut out: Vec<(IdentityId, harmony_core_types::FileRef)> = Vec::new();
+        for message in self.store.history(space).unwrap_or_default() {
+            if message.content.validate().is_err() {
+                continue;
+            }
+            for file in message.content.file_refs() {
+                if hashes.contains(&file.hash)
+                    && !out
+                        .iter()
+                        .any(|(author, f)| f.hash == file.hash && *author == message.author)
+                {
+                    out.push((message.author.clone(), file.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// `space`'s icon, as its agreed context names it (`SpaceMeta::icon`). Only
     /// the reference: the bytes are a blob the host fetches from members.
     pub fn space_icon(&self, space: &SpaceId) -> Option<harmony_core_types::FileRef> {
@@ -1422,4 +1504,50 @@ fn broadcast_live(space: &SpaceId, mls: &[u8]) -> EngineStep {
     let mut step = EngineStep::default();
     step.push(Outbound::broadcast(space.clone(), frame_live(mls)));
     step
+}
+
+#[cfg(test)]
+mod status_view_tests {
+    use super::*;
+
+    fn status(state: PresenceState, custom: &str) -> MemberStatus {
+        MemberStatus {
+            state,
+            custom: custom.into(),
+            sent_ms: 1,
+        }
+    }
+
+    /// Sync model rule R4: an account's shown status comes from its ONLINE
+    /// devices (all of them when none is online), Do not disturb over Active over
+    /// Away, ties to the lowest device, whatever order the beats came in.
+    #[test]
+    fn the_account_status_is_a_join_of_its_online_devices() {
+        let (mac, phone) = (DeviceId([1; 16]), DeviceId([2; 16]));
+        let mut devices = BTreeMap::new();
+        devices.insert(mac, status(PresenceState::Away, "mac"));
+        devices.insert(phone, status(PresenceState::Dnd, "phone"));
+        // Both online: Do not disturb anywhere wins.
+        assert_eq!(
+            account_status_view(&devices, |_| true),
+            Some((PresenceState::Dnd, "phone".into()))
+        );
+        // The phone went offline: its stale choice no longer counts.
+        assert_eq!(
+            account_status_view(&devices, |d| *d == mac),
+            Some((PresenceState::Away, "mac".into()))
+        );
+        // Nobody online: still a deterministic answer from every device.
+        assert_eq!(
+            account_status_view(&devices, |_| false),
+            Some((PresenceState::Dnd, "phone".into()))
+        );
+        // A tie goes to the lowest device id.
+        devices.insert(phone, status(PresenceState::Away, "phone"));
+        assert_eq!(
+            account_status_view(&devices, |_| true),
+            Some((PresenceState::Away, "mac".into()))
+        );
+        assert_eq!(account_status_view(&BTreeMap::new(), |_| true), None);
+    }
 }
