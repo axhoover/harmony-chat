@@ -59,7 +59,9 @@ impl<S: EngineStore> Engine<S> {
                 account: device.identity.clone(),
                 already_member: active.group.is_member(&device.identity),
             }];
-            if super::space_context::authorize_commit(&old, &new, &self.me, &added, &[]).is_err() {
+            if super::space_context::authorize_commit(&old, &new, &self.me, &added, &[], &[])
+                .is_err()
+            {
                 return Err(EngineError::NotPermitted {
                     needed: harmony_core_types::Permissions::ADMIT_MEMBERS,
                 });
@@ -116,6 +118,8 @@ impl<S: EngineStore> Engine<S> {
                 needed: harmony_core_types::Permissions::KICK_MEMBERS,
             });
         }
+        // The member loses its roles in the same commit (L3).
+        let context = self.removal_context(space, std::slice::from_ref(identity))?;
         let commit = {
             let active = match self.spaces.get_mut(space) {
                 Some(SpaceEntry::Active(a)) => a,
@@ -124,7 +128,17 @@ impl<S: EngineStore> Engine<S> {
             if commit_blocked(active) {
                 return Err(EngineError::CommitInFlight(space.clone()));
             }
-            let commit = active.group.remove_member(&self.signer, identity)?;
+            let keys: Vec<SignatureKey> = active
+                .group
+                .devices()
+                .into_iter()
+                .filter(|(_, d)| &d.identity == identity)
+                .map(|(_, d)| d.device_key)
+                .collect();
+            let commit =
+                active
+                    .group
+                    .remove_devices_updating(&self.signer, &keys, context.as_deref())?;
             check_commit_size(space, active, &self.config, &commit, None)?;
             active.pending = Some(PendingCommit {
                 commit_bytes: commit.clone(),

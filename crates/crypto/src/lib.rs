@@ -50,7 +50,7 @@ pub use direct::{open_carried_body, OpenedDirect, MAX_DIRECT_PAYLOAD, MAX_DIRECT
 pub use error::CryptoError;
 pub use group::{
     frame_meta, AddedLeaf, CommitChange, ContextGuard, FrameMeta, Incoming, PendingMember,
-    SpaceGroup, SPACE_CONTEXT_EXTENSION,
+    SpaceGroup, PAST_EPOCH_KEEP_MS, SPACE_CONTEXT_EXTENSION,
 };
 pub use harmony_account::{DeviceCredential, VerifiedDevice};
 pub use newcomer::{NEWCOMER_EXPORTER_LABEL, NEWCOMER_SEALED_LEN};

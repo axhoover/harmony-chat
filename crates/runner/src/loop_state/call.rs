@@ -10,6 +10,10 @@ pub(crate) struct CallState {
     pub(crate) media_spaces: HashSet<SpaceId>,
     /// The voice ROOM (the channel whose call) we are in, per media-active space.
     pub(crate) rooms: HashMap<SpaceId, ChannelId>,
+    /// The order key `(logical, id)` of the join THIS device logged for its call,
+    /// per space. Our account's newest call op tells whether another of our
+    /// devices took the call over since ([`call_takeover`]).
+    pub(crate) my_join: HashMap<SpaceId, (u64, MessageId)>,
     /// Which room each member of a space is in, from the newest logged
     /// [`Content::Call`] op of each author (see [`note_call_op`]): the op's order
     /// key, and `Some(room)` after a join or `None` after a leave. Media from a
@@ -90,6 +94,9 @@ pub(crate) struct CallState {
     /// detached send task: a link that cannot keep up shows here first. Drives the
     /// screen share's congestion handling ([`watch`](super::watch)).
     pub(crate) send_backlog: HashMap<DeviceId, Arc<AtomicUsize>>,
+    /// Where each call device asked to be dialed for media (its newest
+    /// `MediaReach` beat by `sent_ms`), see `loop_state/reach.rs`.
+    pub(crate) reach: crate::loop_state::reach::ReachState,
 }
 
 /// Per-call audio I/O for ONE media-active space.
@@ -263,6 +270,38 @@ pub(crate) fn in_other_room(
         .and_then(|rooms| rooms.get(sender))
         .and_then(|(_, _, room)| *room)
         .is_some_and(|room| room != mine)
+}
+
+/// What our ACCOUNT's newest call op means for the call THIS device is in, given
+/// the join this device logged (`mine`). PURE.
+///
+/// A call op names an account, not a device, so one account is in at most one
+/// call of a space, on one device (logic review L5, Alex 2026-12-25: like
+/// Discord, joining on a second device hangs up the first):
+/// - a NEWER join by another of our devices (any room, this one included): it
+///   took the call; hang up here without logging a leave (that would take the
+///   account out of the call the other device is in);
+/// - a NEWER leave by another of our devices (it left a call it had already
+///   lost to us, before it saw our join): log our join again, so everyone sees
+///   us in the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CallTakeover {
+    Ours,
+    TakenOver,
+    Reannounce,
+}
+
+pub(crate) fn call_takeover(newest: Option<&PeerRoom>, mine: &(u64, MessageId)) -> CallTakeover {
+    match newest {
+        Some((logical, id, room)) if (*logical, &id.0) > (mine.0, &mine.1 .0) => {
+            if room.is_some() {
+                CallTakeover::TakenOver
+            } else {
+                CallTakeover::Reannounce
+            }
+        }
+        _ => CallTakeover::Ours,
+    }
 }
 
 /// Whether the roster gained an ACCOUNT (not just another device of a known one, and
@@ -549,12 +588,42 @@ impl LoopState {
         engine: &mut Engine<S>,
         space: SpaceId,
     ) {
+        self.end_call(engine, space, true).await;
+    }
+
+    /// [`Self::do_end_call`]; `log_leave` false when another of our devices took
+    /// the call over. Even when true, the leave is logged only while our account's
+    /// newest call op is still OUR join: if another device's join is newer, the
+    /// account is in the call there and a leave from us would take it out.
+    pub(crate) async fn end_call<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        space: SpaceId,
+        log_leave: bool,
+    ) {
         // Stop watching shares there (the sharers stop sending to us at once).
         self.stop_watching(engine, &space).await;
+        let join = self.call.my_join.remove(&space);
         if self.call.media_spaces.remove(&space) {
+            let me = engine.identity().clone();
+            let still_ours = join.is_none_or(|join| {
+                call_takeover(
+                    self.call
+                        .peer_rooms
+                        .get(&space)
+                        .and_then(|rooms| rooms.get(&me)),
+                    &join,
+                ) != CallTakeover::TakenOver
+            });
             // Broadcast the Leave BEFORE tearing down (the space is still joined here,
             // and on `do_leave` the MLS leave happens after this returns).
-            if let Some(room) = self.call.rooms.get(&space).copied() {
+            if let Some(room) = self
+                .call
+                .rooms
+                .get(&space)
+                .copied()
+                .filter(|_| log_leave && still_ours)
+            {
                 self.emit_call_event(engine, &space, CallEvent::Leave(room))
                     .await;
             }
@@ -602,7 +671,22 @@ impl LoopState {
         kind: CallEvent,
     ) {
         match engine.send_op(space, Content::Call(kind), None, now_ms()) {
-            Ok(step) => self.drain(step).await,
+            Ok(step) => {
+                // Remember our own join's order key (its local echo).
+                if kind.is_join() {
+                    if let Some(join) = step.events.iter().find_map(|e| match e {
+                        EngineEvent::MessageReceived(m)
+                            if m.space == *space && matches!(m.content, Content::Call(_)) =>
+                        {
+                            Some((m.time.logical, m.id.clone()))
+                        }
+                        _ => None,
+                    }) {
+                        self.call.my_join.insert(space.clone(), join);
+                    }
+                }
+                self.drain(step).await
+            }
             Err(e) => {
                 tracing::warn!(error = %e, ?space, ?kind, "could not broadcast call event")
             }
@@ -828,16 +912,23 @@ impl LoopState {
             .get(space)
             .cloned()
             .unwrap_or_default();
+        let now = now_ms();
         for member in members {
             let transport = Arc::clone(&self.transport);
             let learned = learned.clone();
             let space = space.clone();
+            // The address the member itself gave (`loop_state/reach.rs`) goes first.
+            let own = self.call.reach.addr(&space, &member, now);
             self.tasks.spawn(async move {
                 // The learned book holds only peers we exchanged a direct message
                 // with; add the space's gossip neighbours, so two members who each
                 // joined through someone else can still reach each other.
-                let candidates =
+                let mut candidates =
                     with_neighbors(learned, transport.space_neighbor_addrs(&space).await);
+                if let Some(own) = own {
+                    candidates.retain(|p| p.endpoint_pubkey != own.endpoint_pubkey);
+                    candidates.insert(0, own);
+                }
                 for addr in candidates {
                     match transport.connect_media(&addr, member).await {
                         Ok(()) => return, // attested as the expected member
@@ -915,11 +1006,19 @@ impl LoopState {
             if let Some(rooms) = self.call.peer_rooms.get_mut(&space) {
                 // Forget the rooms of accounts that are no longer members.
                 rooms.retain(|who, _| *who == me || current.values().any(|owner| owner == who));
-                // Our account's newest call op joins ANOTHER room than the one this
-                // device is in: another of our devices took the call there.
-                let mine = self.call.rooms.get(&space).copied();
-                if mine.is_some_and(|mine| in_other_room(Some(rooms), &me, mine)) {
-                    follow_ups.taken_over.push(space.clone());
+                // Our account's newest call op is another device's: it took the
+                // call (hang up here), or it left a call it had lost to us (say
+                // again that we are in ours). See [`call_takeover`].
+                if let Some(join) = self.call.my_join.get(&space) {
+                    match call_takeover(rooms.get(&me), join) {
+                        CallTakeover::TakenOver => follow_ups.taken_over.push(space.clone()),
+                        CallTakeover::Reannounce => {
+                            if !follow_ups.announce.contains(&space) {
+                                follow_ups.announce.push(space.clone());
+                            }
+                        }
+                        CallTakeover::Ours => {}
+                    }
                 }
             }
             let departed: Vec<(DeviceId, IdentityId)> = previous
@@ -978,7 +1077,8 @@ impl LoopState {
         follow_ups: CallFollowUps,
     ) {
         for space in follow_ups.taken_over {
-            self.do_end_call(engine, space.clone()).await;
+            // No leave: the account is still in the call, on the other device.
+            self.end_call(engine, space.clone(), false).await;
             self.drain_events(vec![EngineEvent::CallMovedToAnotherDevice { space }]);
         }
         for space in follow_ups.announce {
@@ -1489,4 +1589,52 @@ pub(crate) fn with_neighbors(
         }
     }
     learned
+}
+
+#[cfg(test)]
+mod takeover_tests {
+    //! One account, one call (logic review L5): which device keeps it.
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+
+    fn key(n: u8, logical: u64) -> (u64, MessageId) {
+        (logical, MessageId([n; 32]))
+    }
+
+    #[test]
+    fn a_newer_join_from_another_device_takes_the_call_even_in_the_same_room() {
+        let room = ChannelId([4; 32]);
+        let mine = key(1, 10);
+        // Our own join is the newest: the call is ours.
+        let ours: PeerRoom = (10, MessageId([1; 32]), Some(room));
+        assert_eq!(call_takeover(Some(&ours), &mine), CallTakeover::Ours);
+        // Another device joined the SAME room later: hang up here.
+        let same: PeerRoom = (12, MessageId([2; 32]), Some(room));
+        assert_eq!(call_takeover(Some(&same), &mine), CallTakeover::TakenOver);
+        // ... or another room.
+        let other: PeerRoom = (12, MessageId([2; 32]), Some(ChannelId([5; 32])));
+        assert_eq!(call_takeover(Some(&other), &mine), CallTakeover::TakenOver);
+        // An OLDER op of another device changes nothing.
+        let older: PeerRoom = (9, MessageId([2; 32]), Some(room));
+        assert_eq!(call_takeover(Some(&older), &mine), CallTakeover::Ours);
+        // Same logical time: the greater id wins, exactly as the fold orders ops.
+        let tie_low: PeerRoom = (10, MessageId([0; 32]), Some(room));
+        assert_eq!(call_takeover(Some(&tie_low), &mine), CallTakeover::Ours);
+        let tie_high: PeerRoom = (10, MessageId([9; 32]), Some(room));
+        assert_eq!(
+            call_takeover(Some(&tie_high), &mine),
+            CallTakeover::TakenOver
+        );
+    }
+
+    #[test]
+    fn a_late_leave_from_a_device_that_lost_the_call_is_answered_with_our_join() {
+        let mine = key(1, 10);
+        let late_leave: PeerRoom = (11, MessageId([2; 32]), None);
+        assert_eq!(
+            call_takeover(Some(&late_leave), &mine),
+            CallTakeover::Reannounce
+        );
+        assert_eq!(call_takeover(None, &mine), CallTakeover::Ours);
+    }
 }

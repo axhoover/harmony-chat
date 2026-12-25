@@ -19,6 +19,10 @@ use super::*;
 use harmony_account::invite::InviteProof;
 use harmony_core_types::{Admission, ContextEdit, InviteKey, SpaceContext};
 
+/// How many optional fields at the end of [`SpaceContext`] a stored context
+/// may lack (`direct`, `parent`, `deletion_notice`).
+const TRAILING_OPTIONAL_FIELDS: usize = 3;
+
 /// The version byte in front of an encoded [`SpaceContext`].
 pub const CONTEXT_VERSION: u8 = 1;
 
@@ -37,12 +41,18 @@ pub fn decode_space_context(bytes: &[u8]) -> Result<SpaceContext, EngineError> {
     match bytes.split_first() {
         Some((&CONTEXT_VERSION, body)) => postcard::from_bytes(body)
             .or_else(|e| {
-                // A context written before `direct` existed (v0.3.0, protocol 25)
-                // ends where that field would start; its absence means `None`
-                // (postcard's 0x00). So existing spaces keep their stored state.
-                let mut padded = body.to_vec();
-                padded.push(0);
-                postcard::from_bytes(&padded).map_err(|_| e)
+                // A context written before its LAST optional fields existed
+                // (`direct`: v0.3.0; `parent`: v0.3.2 and older;
+                // `deletion_notice`: protocol 28 and older) ends where they
+                // would start; their absence means `None` (postcard's 0x00). So
+                // existing spaces keep their stored state.
+                (1..=TRAILING_OPTIONAL_FIELDS)
+                    .find_map(|missing| {
+                        let mut padded = body.to_vec();
+                        padded.resize(body.len() + missing, 0);
+                        postcard::from_bytes(&padded).ok()
+                    })
+                    .ok_or(e)
             })
             .map_err(|e| EngineError::Serialization(format!("space context: {e}"))),
         Some((v, _)) => Err(EngineError::Serialization(format!(
@@ -50,6 +60,27 @@ pub fn decode_space_context(bytes: &[u8]) -> Result<SpaceContext, EngineError> {
         ))),
         None => Err(EngineError::Serialization("empty space context".into())),
     }
+}
+
+/// Whether this build reads ALL of an encoded context, so an edit it makes keeps
+/// everything in it (logic review L4). A newer build adds context information
+/// only as new fields at the END of [`SpaceContext`]; postcard ignores trailing
+/// bytes, so an older build still READS what it knows (name, roles, bans, ...)
+/// but must never write the context back without the part it skipped. The one
+/// tolerated difference is a context written before its last optional fields
+/// existed (shorter by one zero byte per missing field; see
+/// [`decode_space_context`]).
+pub fn context_fully_read(bytes: &[u8]) -> bool {
+    let Ok(context) = decode_space_context(bytes) else {
+        return false;
+    };
+    let Ok(again) = encode_space_context(&context) else {
+        return false;
+    };
+    again.len() >= bytes.len()
+        && again.len() - bytes.len() <= TRAILING_OPTIONAL_FIELDS
+        && again.starts_with(bytes)
+        && again[bytes.len()..].iter().all(|b| *b == 0)
 }
 
 /// Why a context change is refused.
@@ -81,6 +112,8 @@ pub enum ContextRefusal {
     Deleted,
     #[error("only the owner may delete the space, in their own name")]
     Delete,
+    #[error("a deletion needs the owner's signed deletion notice, matching it")]
+    DeletionNotice,
     #[error("that ban is not permitted (it needs ban-members and a higher rank, in the banner's own name)")]
     Ban,
     #[error("lifting a ban needs the ban-members permission")]
@@ -89,6 +122,76 @@ pub enum ContextRefusal {
     BannedAdd,
     #[error("a direct conversation's context never changes, and only its two accounts' devices may join it")]
     Direct,
+    #[error("ownership can only go to a member of the space")]
+    OwnerNotMember,
+    #[error("a member who leaves the space keeps no role in it")]
+    RolesKept,
+    #[error("a private channel's parent space never changes")]
+    Parent,
+}
+
+/// The accounts in `removed` that hold no leaf after the commit (each once).
+fn gone_accounts<'a>(removed: &'a [IdentityId], seated: &[IdentityId]) -> Vec<&'a IdentityId> {
+    let mut gone: Vec<&IdentityId> = removed.iter().filter(|a| !seated.contains(a)).collect();
+    gone.sort();
+    gone.dedup();
+    gone
+}
+
+/// `context` with every role of the accounts a commit removes for good taken
+/// away (the accounts in `removed` that are not in `seated`). Unchanged for a
+/// direct conversation, a deleted space (its context is final), a table this
+/// build cannot read, or when none of them held a role.
+pub fn without_roles_of_gone(
+    context: &SpaceContext,
+    removed: &[IdentityId],
+    seated: &[IdentityId],
+) -> Result<SpaceContext, ContextRefusal> {
+    let gone = gone_accounts(removed, seated);
+    if gone.is_empty() || context.direct.is_some() || context.deleted.is_some() {
+        return Ok(context.clone());
+    }
+    let Ok(table) = super::roles::decode_roles(&context.roles) else {
+        return Ok(context.clone());
+    };
+    let next = gone
+        .iter()
+        .fold(table.clone(), |t, account| t.without_member(account));
+    if next == table {
+        return Ok(context.clone());
+    }
+    Ok(SpaceContext {
+        roles: super::roles::encode_roles(&next).map_err(|_| ContextRefusal::RolesUnreadable)?,
+        ..context.clone()
+    })
+}
+
+/// Whether the owner `new` names holds a leaf once the commit is merged
+/// (`seated`: every account with a leaf afterwards). Ownership handed to an
+/// account outside the space (it left, was removed, or the giver's view was
+/// stale) would leave the space with nobody who can delete it, hand it on or do
+/// what only the owner may, for good. Deterministic: `seated` is agreed state.
+/// A context whose owner does not change, or whose roles are unreadable (refused
+/// elsewhere), passes.
+pub fn authorize_owner(
+    old: &SpaceContext,
+    new: &SpaceContext,
+    seated: &[IdentityId],
+) -> Result<(), ContextRefusal> {
+    if new.roles == old.roles {
+        return Ok(());
+    }
+    let owner_of = |ctx: &SpaceContext| {
+        super::roles::decode_roles(&ctx.roles)
+            .ok()
+            .and_then(|table| table.owner)
+    };
+    match owner_of(new) {
+        Some(owner) if owner_of(old).as_ref() != Some(&owner) && !seated.contains(&owner) => {
+            Err(ContextRefusal::OwnerNotMember)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Whether `committer` may change the space context from `old` to `new`, judged by
@@ -133,6 +236,10 @@ pub fn authorize_context_change(
     if old.deleted.is_some() && new != old {
         return Err(ContextRefusal::Deleted);
     }
+    // A private channel's parent is fixed when it is created.
+    if new.parent != old.parent {
+        return Err(ContextRefusal::Parent);
+    }
     new.validate()
         .map_err(|e| ContextRefusal::Invalid(e.to_string()))?;
     // An old table we cannot read is sealed: nobody may change anything.
@@ -145,6 +252,22 @@ pub fn authorize_context_change(
         let owner = table.is_owner(committer) || table.owner.is_none();
         if !owner || deletion.by != *committer {
             return Err(ContextRefusal::Delete);
+        }
+        // The deleting commit carries the owner's signed notice, which members
+        // keep after forgetting the space and hand to a member who was away
+        // (logic review L10). It must name the committer and the same time and
+        // be signed by a device of that account. The notice also names the space;
+        // this rule does not know the group's id, so whoever stores or applies a
+        // notice checks that part ([`Engine::apply_deletion_notice`]).
+        let signed = new
+            .deletion_notice
+            .as_deref()
+            .and_then(|bytes| harmony_account::DeletionNotice::from_bytes(bytes).ok())
+            .is_some_and(|notice| {
+                notice.by == *committer && notice.at_ms == deletion.at_ms && notice.verify().is_ok()
+            });
+        if !signed {
+            return Err(ContextRefusal::DeletionNotice);
         }
     }
 
@@ -262,10 +385,26 @@ pub fn authorize_commit(
     committer: &IdentityId,
     added: &[harmony_crypto::AddedLeaf],
     removed: &[IdentityId],
+    seated: &[IdentityId],
 ) -> Result<(), ContextRefusal> {
     use harmony_core_types::Permissions;
-    if new != old {
-        authorize_context_change(old, new, committer)?;
+    // An account whose LAST leaf this commit removes (kicked, left, banned) loses
+    // its roles in the same commit, so rejoining never brings them back (logic
+    // review L3). Dropping them needs no permission of its own: the removal
+    // itself was authorized below. So the change is judged from the context
+    // with those roles already gone, and a commit that keeps any is refused.
+    let stripped = without_roles_of_gone(old, removed, seated)?;
+    if new != &stripped {
+        authorize_context_change(&stripped, new, committer)?;
+    }
+    if let Ok(table) = super::roles::decode_roles(&new.roles) {
+        let gone = gone_accounts(removed, seated);
+        if old.direct.is_none()
+            && old.deleted.is_none()
+            && table.members.iter().any(|m| gone.contains(&&m.account))
+        {
+            return Err(ContextRefusal::RolesKept);
+        }
     }
     if let Some(parties) = &old.direct {
         let outsider = |account: &IdentityId| !parties.includes(account);
@@ -380,8 +519,16 @@ pub(super) fn context_guard(change: &harmony_crypto::CommitChange<'_>) -> Result
         .old_context
         .and_then(|bytes| decode_space_context(bytes).ok())
         .unwrap_or_default();
-    authorize_commit(&old, &new, change.committer, change.added, change.removed)
-        .map_err(|e| e.to_string())
+    authorize_commit(
+        &old,
+        &new,
+        change.committer,
+        change.added,
+        change.removed,
+        change.seated,
+    )
+    .and_then(|()| authorize_owner(&old, &new, change.seated))
+    .map_err(|e| e.to_string())
 }
 
 /// The result of [`Engine::admission`]: whose device asks, and what to do with it.
@@ -396,6 +543,26 @@ pub struct AdmissionCheck {
 }
 
 impl<S: EngineStore> Engine<S> {
+    /// Whether we may rewrite `space`'s context: it exists and this build reads
+    /// all of it ([`context_fully_read`]); otherwise
+    /// [`EngineError::ContextNeedsUpdate`] (or [`EngineError::NoSpaceContext`]).
+    pub fn check_context_editable(&self, space: &SpaceId) -> Result<(), EngineError> {
+        let bytes = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(active)) => active.group.space_context(),
+            _ => return Err(EngineError::NotJoined(space.clone())),
+        };
+        match bytes {
+            None => Err(EngineError::NoSpaceContext(space.clone())),
+            Some(bytes) if decode_space_context(bytes).is_err() => {
+                Err(EngineError::NoSpaceContext(space.clone()))
+            }
+            Some(bytes) if !context_fully_read(bytes) => {
+                Err(EngineError::ContextNeedsUpdate(space.clone()))
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
     /// `space`'s current context, if we are a member and it is readable.
     pub fn space_context(&self, space: &SpaceId) -> Option<SpaceContext> {
         match self.spaces.get(space) {
@@ -438,6 +605,7 @@ impl<S: EngineStore> Engine<S> {
         edit: &ContextEdit,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        self.check_context_editable(space)?;
         let current = self
             .space_context(space)
             .ok_or_else(|| EngineError::NoSpaceContext(space.clone()))?;
@@ -445,8 +613,13 @@ impl<S: EngineStore> Engine<S> {
         // Every banned account that still has a leaf leaves in the same commit
         // (normally just the one this edit bans).
         let evicted = self.banned_with_leaves(space, &next);
+        let seated = self.seated_after(space, &evicted);
+        // Those accounts lose their roles in the same commit (L3).
+        let next = without_roles_of_gone(&next, &evicted, &seated)
+            .map_err(|e| EngineError::InvalidSpaceContext(e.to_string()))?;
         // The rule our peers apply to this commit.
-        authorize_commit(&current, &next, &self.me, &[], &evicted)
+        authorize_commit(&current, &next, &self.me, &[], &evicted, &seated)
+            .and_then(|()| authorize_owner(&current, &next, &self.staying_members(space, &evicted)))
             .map_err(|e| EngineError::InvalidSpaceContext(e.to_string()))?;
         let encoded = encode_space_context(&next)?;
         let commit = {
@@ -540,10 +713,7 @@ impl<S: EngineStore> Engine<S> {
         space: &SpaceId,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
-        let edit = ContextEdit::Delete(harmony_core_types::SpaceDeletion {
-            by: self.me.clone(),
-            at_ms: now_ms,
-        });
+        let edit = self.deletion_edit(space, now_ms)?;
         self.edit_space_context(space, &edit, now_ms)
     }
 
@@ -648,8 +818,92 @@ impl<S: EngineStore> Engine<S> {
         now_ms: u64,
     ) -> Result<(), EngineError> {
         let next = apply_context_edit(context, edit, now_ms)?;
-        authorize_commit(context, &next, &self.me, &[], &[])
+        authorize_commit(context, &next, &self.me, &[], &[], &[])
             .map_err(|e| EngineError::InvalidSpaceContext(e.to_string()))
+    }
+
+    /// The encoded context a commit removing the devices in `devices` (by key or,
+    /// via [`Self::removal_context`], by account) must install, if it changes:
+    /// every account that loses its LAST leaf loses its roles too (L3). `None`
+    /// when nothing changes.
+    pub(super) fn removal_context_for_devices(
+        &self,
+        space: &SpaceId,
+        devices: &[SignatureKey],
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let roster = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => a.group.devices(),
+            _ => return Err(EngineError::NotJoined(space.clone())),
+        };
+        let (out, stay): (Vec<_>, Vec<_>) = roster
+            .into_iter()
+            .partition(|(_, d)| devices.contains(&d.device_key));
+        let removed: Vec<IdentityId> = out.into_iter().map(|(_, d)| d.identity).collect();
+        let seated: Vec<IdentityId> = stay.into_iter().map(|(_, d)| d.identity).collect();
+        let Some(current) = self.space_context(space) else {
+            return Ok(None);
+        };
+        let next = without_roles_of_gone(&current, &removed, &seated)
+            .map_err(|e| EngineError::InvalidSpaceContext(e.to_string()))?;
+        if next == current {
+            return Ok(None);
+        }
+        self.check_context_editable(space)?;
+        Ok(Some(encode_space_context(&next)?))
+    }
+
+    /// [`Self::removal_context_for_devices`] for every device of `accounts`.
+    pub(super) fn removal_context(
+        &self,
+        space: &SpaceId,
+        accounts: &[IdentityId],
+    ) -> Result<Option<Vec<u8>>, EngineError> {
+        let keys: Vec<SignatureKey> = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => a
+                .group
+                .devices()
+                .into_iter()
+                .filter(|(_, d)| accounts.contains(&d.identity))
+                .map(|(_, d)| d.device_key)
+                .collect(),
+            _ => return Err(EngineError::NotJoined(space.clone())),
+        };
+        self.removal_context_for_devices(space, &keys)
+    }
+
+    /// The accounts of `space` that hold a leaf once every leaf of `removed` is
+    /// gone: the agreed roster our peers check a commit against.
+    pub(super) fn seated_after(&self, space: &SpaceId, removed: &[IdentityId]) -> Vec<IdentityId> {
+        match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => a
+                .group
+                .members()
+                .into_iter()
+                .filter(|account| !removed.contains(account))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The accounts of `space` that keep a leaf: every account with a device that
+    /// is not departing (a `Leave` we saw), less `evicted`. Our own view, so we
+    /// never hand ownership to someone we know is on the way out, even though our
+    /// peers can only check the agreed roster ([`authorize_owner`]).
+    fn staying_members(&self, space: &SpaceId, evicted: &[IdentityId]) -> Vec<IdentityId> {
+        let departing = self.departing_devices(space);
+        match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => a
+                .group
+                .devices()
+                .into_iter()
+                .filter(|(_, d)| !departing.contains(&d.device_key))
+                .map(|(_, d)| d.identity)
+                .filter(|account| !evicted.contains(account))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            _ => Vec::new(),
+        }
     }
 
     /// [`Self::add_member_routed`] for a joiner [`Self::admission`] admitted
@@ -697,13 +951,25 @@ impl<S: EngineStore> Engine<S> {
                     Some(deletion) if !self.deleted.contains_key(space) => Some(deletion.clone()),
                     _ => None,
                 };
+                let notice = newly_deleted
+                    .as_ref()
+                    .and_then(|_| context.deletion_notice.clone());
                 step.events.push(EngineEvent::SpaceContextChanged {
                     space: space.clone(),
-                    context,
+                    context: Box::new(context),
                 });
                 self.context_seen.insert(space.clone(), bytes);
                 if let Some(deletion) = newly_deleted {
                     self.deleted.insert(space.clone(), deletion.clone());
+                    // Keep the owner's notice for members who come back after
+                    // everyone forgot the space (logic review L10).
+                    if let Some(notice) = &notice {
+                        if let Err(e) = self.keep_tombstone(space, notice) {
+                            step.events.push(EngineEvent::Warning(format!(
+                                "could not keep the tombstone of a deleted space: {e}"
+                            )));
+                        }
+                    }
                     step.events.push(EngineEvent::SpaceDeleted {
                         space: space.clone(),
                         deletion,

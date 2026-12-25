@@ -431,3 +431,41 @@ fn post_finalize_stale_commit_is_dropped() {
     // The group still works: A <-> C round-trip on the finalized epoch.
     assert_roundtrip(&mut group_a, &a, &mut group_c, b"still converged");
 }
+
+/// D2 (docs/sync-model.md): when the relay folder sequences commits, a member
+/// adopts the folder's winner even if its own pending commit has the LOWER
+/// hash, so it converges with every other folder reader (the min-hash rule
+/// would have kept its own and forked).
+#[test]
+fn a_sequenced_winner_is_adopted_even_against_a_lower_hash() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let mut groups = build_group(&[&a, &b, &c]);
+    let commit_a = groups[0].self_update(&a.signer).expect("a commits");
+    let commit_b = groups[1].self_update(&b.signer).expect("b commits");
+    // Make the folder's winner the HIGHER hash of the two, the case the hash
+    // rule gets wrong.
+    let (_low, high, low_is_a) =
+        if harmony_relay::CommitId::of(&commit_a) < harmony_relay::CommitId::of(&commit_b) {
+            (commit_a, commit_b, true)
+        } else {
+            (commit_b, commit_a, false)
+        };
+    let (low_group, high_group) = if low_is_a { (0, 1) } else { (1, 0) };
+    // The low committer reads the folder's winner (`high`) and yields.
+    let outcome = harmony_relay::adopt_sequenced(&mut groups[low_group], &high).expect("adopt");
+    assert_eq!(outcome, Outcome::LocalLost);
+    // The high committer sees its own commit chosen and merges it.
+    groups[high_group].merge_pending().expect("merge");
+    // A passive member adopts the same winner.
+    assert_eq!(
+        harmony_relay::adopt_sequenced(&mut groups[2], &high).expect("adopt"),
+        Outcome::NoConflict
+    );
+    let epoch = groups[0].epoch();
+    assert!(groups.iter().all(|g| g.epoch() == epoch));
+    let (first, rest) = groups.split_at_mut(1);
+    assert_roundtrip(&mut first[0], &a, &mut rest[0], b"one chain");
+    assert_roundtrip(&mut rest[1], &c, &mut first[0], b"one chain");
+}

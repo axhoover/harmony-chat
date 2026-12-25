@@ -12,9 +12,9 @@ the same PR: the inventory row, the follow-up table, the configuration dimension
 one appears, and the TLA+ module if it touches one of the modeled rules (CLAUDE.md, "Sync
 model"). CI runs the model checker on every PR (`.github/workflows/ci.yml`, job `tla`).
 
-Status at the time of writing (2026-12-24): rules R1, R2 (per device, implicit), R4 and R6
-are built; decisions D1 to D6 are adopted (Alex, 2026-12-24) and D6 is built; the rest are
-listed under [Adopted, not yet built](#adopted-not-yet-built).
+Status (2026-12-25): rules R1, R2 (per device, implicit), R4 and R6 are built; decisions D1
+to D6 are adopted (Alex, 2026-12-24) and D1, D2 and D6 are built; the rest are listed under
+[Adopted, not yet built](#adopted-not-yet-built).
 
 ## 1. System model and notation
 
@@ -65,10 +65,11 @@ A carrier is any path by which state moves between devices.
 | Newcomer state bundle | space-state ops plus the newest 500 ops | the admitting member only | one-shot, at join |
 | Link history | the whole log | the linking device | one-shot, at link |
 | Direct-message route | conversation frames | the conversation's group, carried by route spaces | 14 days, 8 MiB per space |
-| Signal lane | member state, typing, watching | leaf signature, epoch e or e − 1 | none (repeated) |
+| Signal lane | member state, typing, watching, media reach | leaf signature, epoch e or e − 1 | none (repeated) |
 | Blob fetch | file, avatar, emoji and icon bytes | BLAKE3 hash | while referenced |
 | Relay file buffer | file bytes in sealed chunks | BLAKE3 hash | budget, oldest first |
 | Profile pull | one profile record | account signature | none |
+| Deletion query | the owner's signed deletion notice of a forgotten space | owner's device signature; asked with a topic-key proof | forever (tombstone) |
 
 ## 2. Properties
 
@@ -99,12 +100,15 @@ missed in every configuration where the data comes by another.
 
 | Datum | Who may write | Carriers | Merge rule | Status |
 |---|---|---|---|---|
-| Commits and space context | committer, checked by every member (`authorize_commit`, `authorize_context_change`) | gossip, peer buffer (durable), relay folder, Welcome | one chain; two-way race by BLAKE3 min-hash (`relay::winner`); relay folder: min-hash within its window | 3 or more racing commits and a late lower hash fork (F8, DEFERRED #6); two winner rules in mixed mode (F9, D2) |
-| Chat ops: posts, polls, votes, pins | author account, gated by roles at e(o) | gossip, peer buffer, relay folder, bundle, link history, DM route | grow-only set; fold by key(o) | lost if decrypted after the next commit (F3, D1); lost after 3 days without a relay (F10, D4) |
+| Commits and space context | committer, checked by every member (`authorize_commit`, `authorize_context_change`) | gossip, peer buffer (durable), relay folder, Welcome | one chain; while the relay works its folder alone decides: min-hash within its window (D2); otherwise two-way race by BLAKE3 min-hash (`relay::winner`) | 3 or more racing commits and a late lower hash fork without a relay (F8, DEFERRED #6); members that cannot reach a working relay still follow gossip (F9 residual) |
+| Chat ops: posts, polls, votes, pins | author account, gated by roles at e(o) | gossip, peer buffer, relay folder, bundle, link history, DM route | grow-only set; fold by key(o) | lost if decrypted more than one epoch, or more than 10 minutes, after its epoch ended (F3, D1); lost after 3 days without a relay (F10, D4) |
 | Edits, deletes, moderation | target's author, or a higher-ranked moderator | as chat ops | newest edit by key wins; delete permanent, in either order | sound (permutation-tested) |
 | Reactions | reactor | as chat ops | newest op per (target, emoji, reactor) | sound |
 | Space-state ops: channels, emoji, pins, policy | per permission | as chat ops, always in the bundle | per-kind folds | sound |
-| Call ops | author account | as chat ops, never in a bundle | newest op per author | sound; per account by design |
+| Lamport time of an op | the author's clock for that space | with the op | per space; an op stamped above `logical_cap(e)` of its sending epoch e is dropped by every member (R7) | **fixed** (L1) |
+| Call ops | author account | as chat ops, never in a bundle | newest op per author; ONE device of an account is in a call of a space (R8) | **fixed** (L5) |
+| Role assignments | Manage roles, judged per epoch | commits (space context) | the context of the agreed epoch; an account's roles go in the commit that removes its last leaf (R9) | **fixed** (L3) |
+| Private-channel membership | the private channel's members, under its own roles | commits of the private channel | follows the parent named in its agreed context (R10) | **fixed** (L9) |
 | Profile record | any device of the account, signed | gossip, peer buffer, relay folder, profile pull | max of (version, H(record)) (R6) | **fixed** (F6) |
 | Account record | account root | gossip, peer buffer, link | KERI log merge; a fork raises `AccountForked` | not examined in depth |
 | File bytes, custom emoji images | sender serves, any holder re-serves | blob fetch, relay file buffer | content-addressed; the download reconciler (R1) | **fixed** (F1) |
@@ -115,7 +119,10 @@ missed in every configuration where the data comes by another.
 | Peer buffer acknowledgements | each device, implicitly by its sends | peer buffer | lowest mark across the roster's DEVICES (R2) | **fixed** per device (F2); implicit acks keep a narrow gap (F2b) |
 | Relay acknowledgements | each device | relay folder ack files | per device | sound |
 | Join requests, Welcome mailbox | joiner, admitter | direct, relay join folder | durable retry until delivered or 7 days | DEFERRED #8 |
-| Read marks, verified marks, declined invitations, volumes, notification levels | the person | none (device file) | none | per device only (F7, D3) |
+| The person's spaces (joined or left) | the person, from any of their devices | note-to-self ops (`Content::Personal`): its DM routes, relay, bundle | per space, the greatest key(o) wins (R12) | **fixed** (L11) |
+| Where to dial a device for a call (media reach) | each device in a call | signal lane | per device, newest `sent_ms`; forgotten after 35 s (R13) | **fixed** (L12) |
+| A space's deletion, after every member forgot the space | the owner, signed | the deleting commit's context, then tombstones via deletion queries | final; applied only from the owner the asker knows (R14) | **fixed** (L10) |
+| Read marks, verified marks, declined invitations, volumes, notification levels | the person | none (device file) | none | per device only (F7, D3); the carrier is R12's |
 | Delivery marks | local | none | set once per send outcome | not revised by later evidence (F5, D5) |
 
 ## 4. Which carrier triggers which follow-up
@@ -130,6 +137,9 @@ The same op can arrive by six carriers. A follow-up that is driven from the log 
 | Fetch a space icon | `pump_space_icons`, from the agreed context | any carrier |
 | Fetch avatar bytes | `auto_fetch_avatars` on gossip and catch-up steps | gossip, catch-up only |
 | Reply with our own beat | `reply_to_new_presence` on gossip; heartbeat | gossip, heartbeat |
+| Join or leave a space the person joined or left on another device | `loop_state/linked_spaces.rs`: the fold of the note to self, at start, every 15 s, and at once when a personal entry lands | any carrier of the note to self |
+| Dial a call member | `loop_state/reach.rs`: on a roster change, on every reach beat, and every 10 s for a call member we have no media connection to | signal lane, learned peers, gossip neighbours |
+| Learn that a space was deleted while away | `loop_state/deletion_query.rs`: every space we hold, 3 s after we first see it, then every 6 hours, asks up to 8 remembered peers | deletion query (a former member's tombstone) |
 
 **The download reconciler (rule R1).** The want set is a predicate over local state: every
 file a live, valid op of an active space references, that the policy π allows and that we
@@ -151,9 +161,10 @@ configuration that meets its fairness condition.
 | # | Dimension | Values |
 |---|---|---|
 | 1 | Relation of sender to receiver | same device; sibling device of the same account; another account |
-| 2 | Online overlap of a holder and the receiver | now; later, within the buffer's 3 days; later, after 3 days; never |
+| 2 | Online overlap of a holder and the receiver | now; later, within the buffer's 3 days; later, after 3 days; never; only with a former member who forgot the space (R14) |
 | 3 | Relay folder | none; working; failing; replaced by a new link; relay-only mode on some members |
-| 4 | Receiver's membership at e(o) | member; joined later (newcomer); sibling linked later; removed; left; banned |
+| 4 | Receiver's membership at e(o) | member; joined later (newcomer); sibling linked later; sibling that joined or left the space on another device of the account (R12); removed; left; banned; removed, left or banned in the PARENT of a private channel |
+| 4b | Builds in one space | one version; an older build that reads only part of the space context (it never rewrites it, R11) |
 | 5 | Carrier that delivers first | gossip; catch-up; relay folder; bundle; link history; DM route |
 | 6 | Concurrent commits at one epoch | 0; 1; 2; 3 or more; during a partition |
 | 7 | Op concurrent with a commit | no; yes, receiver applies the commit first; yes, op first |
@@ -181,14 +192,24 @@ adds it here and checks every obligation against it.
 | F1 | Files fetched only on live arrival, from one peer, once | P5 | R1 + D6 | **fixed**: one download reconciler |
 | F2 | Peer buffer acknowledged per account, so a sibling's sends let frames be pruned before the other device got them | P3 | R2 | **fixed**: per device |
 | F2b | Acknowledgements are implicit (a device's send acknowledges everything buffered), so a device that sends before its catch-up finished acknowledges ops it never got | P3 | R2, explicit | open: explicit cursors with D5 (the model shows the gap) |
-| F3 | No past-epoch keys: an op decrypted after the next commit is lost, its sender sees Sent | P3, P9 | D1 | adopted |
+| F3 | No past-epoch keys: an op decrypted after the next commit is lost, its sender sees Sent | P3, P9 | D1 | **fixed** for the previous epoch, 10 minutes; older stays lost (D4 repairs) |
 | F4 | Member state keyed per account: two devices overwrite each other | P7 | R4 | **fixed** |
 | F5 | Delivery mark set once, never revised | P9 | D5 | adopted |
 | F6 | Profile versions tie across devices and stay divergent | P6 | R6 | **fixed** |
 | F7 | Person-level settings stay on one device | P8 | D3 | adopted |
 | F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | research | DEFERRED #6 |
-| F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | adopted |
+| F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | **fixed** while every member reaches the relay; a member that cannot still follows gossip |
 | F10 | No repair of history older than the peer buffer | P3 | D4 | adopted |
+| L1 | One op stamped at the fixed Lamport cap pinned every receiver's engine-wide clock; their later ops were dropped by everyone, in every space | P3 | R7 | **fixed** |
+| L2 | A read mark over Lamport time misses ops that arrive late with a low time (offline posts) | P8 | D3 (per-device receipt order) | adopted, sync thread |
+| L3 | Roles survived a kick or a leave, so rejoining restored them | P2 | R9 | **fixed** |
+| L4 | An older build dropped context fields it did not know when it edited the context | P1 | R11 | **fixed** |
+| L5 | Call ops name an account: one device leaving took the person out of a call another device was in | P4 | R8 | **fixed** |
+| L8 | Ownership could go to an account with no leaf: nobody could delete or hand on the space | P2 | `authorize_owner` | **fixed** |
+| L9 | Bans, kicks and leaves of the parent did not reach its private channels | P2 | R10 | **fixed** (honest clients; see R10) |
+| L10 | A member offline for longer than the others kept a deleted space never learned of the deletion: nobody who held the space was left to serve the commit | P2, P3 | R14 | **fixed** |
+| L11 | Linking copied the account's spaces once: spaces and private channels created, joined or left later stayed on one device | P8 | R12 | **fixed** |
+| L12 | A call member was dialed only at learned peers and current gossip neighbours, once: a device that was neither (a linked device, a member outside a 5-peer gossip view) never got voice to or from some members | P7 | R13 | **fixed** |
 
 ### Rules in force
 
@@ -201,18 +222,108 @@ adds it here and checks every obligation against it.
   (space, account, device). The account is online, and sharing, if any device is. Its
   shown status comes from its online devices: Do not disturb over Active over Away, ties by
   the lowest device id (`account_status_view`). Events still flip per account.
+- **D1 Past-epoch keys (built).** When a commit is merged, `crypto::SpaceGroup` keeps a copy
+  of the group as it was (memory only, never persisted: kept in OpenMLS's own store it
+  would add every leaf of that epoch, about 38 KB each, to every message's write). An
+  application message of that epoch opens with the copy and is bound to its sender's leaf
+  IN THAT EPOCH; the engine judges the op by THAT epoch's role table
+  (`Engine::permitted_at`), so a member that decrypts it before a roles commit and one that
+  decrypts it after give the same verdict. A ban silences the previous epoch too
+  (`banned_since`). The engine drops the copy `PAST_EPOCH_KEEP_MS` (10 minutes) after it
+  first saw the new epoch, and a restart drops it. Residual: an op that arrives later than
+  that is still lost and members can differ on it (D4 detects and repairs).
+- **D2 The relay folder sequences commits (built).** While a space's relay works
+  (`DepotLink::healthy`), the runner tells the engine (`Engine::set_commit_sequencer`).
+  Then a commit is applied only from the folder (`apply_depot_frames`: min-hash among the
+  commits stored within `DEPOT_COMMIT_WINDOW_MS` of the epoch's first, by the server's
+  clock); gossip and catch-up commits are ignored; our own commit is not finalized by the
+  settle timer but when the folder picks it (the runner hands our uploaded commits back
+  with their stored time, since a reader never fetches its own files); and a foreign
+  winner from the folder is adopted even against our own lower hash
+  (`relay::adopt_sequenced`). A relay that fails hands commits back to the gossip rule,
+  so nobody is stuck behind it. Residuals: a member that cannot reach a working relay
+  follows gossip and can fork from the folder's readers (the `Commits` "mixed"
+  configuration); a restart while our commit waits for the folder re-uploads it, and the
+  copy's later stored time can differ from the time the others use. Commits take up to
+  the window plus a poll (about 20 to 35 seconds) to apply.
 - **R6 Profiles.** Records are ordered by (version, H(signing bytes)) and the maximum is
   kept, so concurrent edits from two devices converge on one record everywhere. The store
   accepts an equal version; the engine's order decides.
 
+- **R7 Clocks.** One Lamport clock per space. An op stamped above
+  `logical_cap(e) = (e + 1) · 2^32` for the epoch e it was SENT in is dropped on receipt
+  (live, catch-up, relay, bundle) and never observed. A previous-epoch op (D1) is judged by
+  the cap of ITS epoch, never the receiver's current one. The rule depends only on the op and
+  the agreed epoch, so every member decides alike (a cap relative to what each receiver has
+  seen would not). A forger can pin a space's clocks at the cap for one epoch: an honest send
+  past it waits and stages a self-update, and the next epoch raises the cap
+  (`Engine::dispatch_send`). TLA+ module `Clocks`.
+- **R8 One device per call.** A call op names an account; the device whose join is not the
+  account's newest call op hangs up WITHOUT logging a leave (`call_takeover`). A late leave
+  from a device that lost the call is answered by logging our join again.
+- **R9 Roles leave with the member.** A commit that removes an account's last leaf drops its
+  role assignments in the same commit (`without_roles_of_gone`); every member refuses one
+  that keeps them (`ContextRefusal::RolesKept`). Dropping them needs no Manage roles.
+- **R10 Private channels follow the parent.** A private channel's agreed context names its
+  parent (`SpaceContext::parent`, fixed at creation; never the folded link). Level-triggered
+  in the runner (`loop_state/private_follow.rs`): a device no longer in the parent hands
+  any private channel it owns to the highest-ranked member still in the parent, then leaves
+  it; a member missing from the parent is removed there (banned there too if the parent
+  banned them) by ONE designee among the members who may remove them, at once for a parent
+  ban and after a 10-minute grace otherwise (our view of the parent may lag). It is a normal
+  kick or ban of the private channel, checked by every member under its own roles; what no
+  member there may remove (a misbehaving owner) is reported, not forced.
+- **R11 Older builds never rewrite the context.** New context information is appended as new
+  fields at the END of `SpaceContext`. A build reads what it knows and refuses to edit a
+  context it cannot re-encode byte for byte (`context_fully_read`,
+  `EngineError::ContextNeedsUpdate`); its automatic removals wait for an updated member.
+
+- **R12 The person's spaces follow them.** Each device records what the PERSON did in the
+  account's note to self as a logged `Content::Personal(PersonalEntry)` keyed by
+  `PersonalKey::Space`: joined (up to 3 contacts and the topic check) when it founds a space
+  or a join of the person's own completes, left on every leave (its own, a removal, a ban, a
+  forgotten deleted space, a private channel following its parent). The engine accepts such
+  an entry only in a note to self whose context names the author alone (send, inbound,
+  bundle); it travels in that conversation's newcomer bundle, so a device added later gets
+  every entry. Per space the entry with the greatest key(o) wins (`fold_personal`, in the
+  permutation test). `loop_state/linked_spaces.rs` closes the gap: an entry says joined and
+  this device is neither in the space nor joining it, so it joins with no invite (a new
+  device of a member account needs none), as a FOLLOWED join that records nothing on
+  completion; an entry says left and this device is in the space, so it leaves quietly. A
+  device never records "joined" for being in a space, so a stale device cannot undo a leave
+  made elsewhere, and a space with a write of ours still waiting is left alone. A device alone
+  in its account writes nothing (linking hands a new device the space list). Two notes to
+  self made before either device saw the other are both joined (a sibling notice for a note
+  to self is followed even when we hold one) and both read; writes go to the lowest id.
+  Residual: concurrent writes in two such notes are ordered by their separate clocks.
+- **R13 Calls dial where the member says it is.** Each device in a call beats its media
+  address on the signal lane (`Signal::Reach`, every 10 s while in a call; a relay url only
+  when it has a relay, direct addresses only without one, so no IP reaches members outside a
+  relayless network). Every call member we hold no media connection to is redialed at its
+  newest fresh address every 10 s, so one failed dial no longer leaves a pair silent.
+- **R14 Deletion outlives the space.** The deleting commit's context carries the owner's
+  signed notice (`SpaceContext::deletion_notice`, a `harmony_account::DeletionNotice`:
+  space, owner account, time, the signing device's credential and its hybrid signature),
+  and every member refuses a deletion without a valid one that names the committer and the
+  same time. Applying the deletion keeps a TOMBSTONE (`MembershipSlot::Tombstone`: the
+  notice and a query key derived from the topic key) that leaving never deletes. Each device
+  asks the remembered peers of every space it holds whether it was deleted
+  (`KxArtifact::DeletionQuery`, with `keyed_hash(query_key, own endpoint)`, so only members
+  learn the answer and a proof cannot be replayed from another endpoint); a peer with a
+  tombstone answers with the notice. The asker applies it only from a peer it asked, only
+  if it names this space and a still-valid device of the space's owner AS THE ASKER KNOWS
+  IT signed it, then deletes the space as the commit would have and forgets it at once,
+  keeping the tombstone in turn. Residuals: a member who missed an ownership transfer
+  cannot check the new owner's notice (it keeps the space until it leaves by hand), and an
+  owner, or a former owner towards members who missed the transfer, can make a member
+  drop the space locally while the others keep it (the owner could kick that member
+  anyway; it is visible to the member as "deleted by" the owner).
+
 ### Adopted, not yet built
 
-- **D1 Past-epoch keys.** Keep the previous 1 to 2 epochs' secrets for at most 10 minutes,
-  so an op sent during a commit still decrypts; later, the sender resends ops of a closed
-  epoch that no other device acknowledged.
-- **D2 The relay folder sequences commits.** When a space has a working relay, no member
-  merges a commit until the folder's window has closed on it; gossip only speeds delivery.
-- **D3 Person settings follow the person.** Read marks, verified marks, declined
+- **D1, next step.** The sender resends ops of a closed epoch that no other device
+  acknowledged (needs the explicit acknowledgements of D5).
+- **D3 Person settings follow the person.** (Its carrier is built: R12.) Read marks, verified marks, declined
   invitations, notification levels, mutes and per-person volume ride the note-to-self
   conversation as ops: a max-register per read watermark, a last-writer-wins register per
   toggle keyed by (logical time, device), and a set with tombstones for verified marks,
@@ -222,11 +333,13 @@ adds it here and checks every obligation against it.
   and says so; repair from any member's log, marked "shared by X", next.
 - **D5 Delivery marks.** Three states: Saved, Handed on (a neighbour, the relay, catch-up or
   a bundle took it), Received by another device (from explicit acknowledgements, which also
-  close F2b).
+  close F2b). Planned together with D4: a holder's buffer cannot name frames by its own
+  sequence numbers to a device that got them live, so the acknowledgement is stated in
+  D4's terms ("I hold device X's ops through n"), which every carrier can report.
 
 ## 7. The TLA+ model
 
-[`spec/tla`](../spec/tla) has three modules. Each is checked at small bounds by TLC, in
+[`spec/tla`](../spec/tla) has four modules. Each is checked at small bounds by TLC, in
 several configurations: the configuration of the rule in force must hold, and the old or
 unsafe rule must still fail, which shows the model can tell them apart.
 `spec/tla/check.sh` runs them all and compares each outcome with the expected one.
@@ -235,7 +348,8 @@ unsafe rule must still fail, which shows the model can tell them apart.
 |---|---|---|---|
 | `Delivery` | NoLoss (P3, safety form): an op sent is held everywhere or still buffered somewhere | acks per account (fails, F2); implicit per device (fails, F2b); explicit (holds, R2) | 2 accounts, 3 devices, 3 ops |
 | `Blobs` | Available (P5, liveness under Φ_blob) | edge-triggered (fails, F1); level-triggered (holds, R1) | 3 devices, 2 files |
-| `Commits` | Agreement (P1) for one epoch | gossip (fails, F8); mixed relay-only and gossip (fails, F9); relay folder as sequencer (holds, D2) | 3 members, 3 commits |
+| `Commits` | Agreement (P1) for one epoch | gossip (fails, F8); mixed: some members cannot reach the relay and follow gossip (fails, the F9 residual); relay folder as sequencer for every member (holds, D2, built) | 3 members, 3 commits |
+| `Clocks` | Agreement on accepting an op, and no honest op dropped, against a member who stamps any time | fixed cap (fails, L1); cap relative to the receiver's highest time seen (fails); cap per sending epoch with a commit past a pinned clock (holds, R7) | 2 honest devices, times up to 7, 2 commits |
 
 What the model does not cover: MLS itself, the fold rules (tested by permutation in
 `harmony-model`), age-based retention (the documented fairness limit), and anything below

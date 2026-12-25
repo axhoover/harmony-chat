@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 use harmony_core_types::{
     validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, ChannelChange,
-    ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId, MemberState, Message,
-    MessageId, PinChange, PolicyChange, Post, PresenceState, ProfileRecord, Reaction, SendTime,
-    Signal, SignatureKey, SpaceId, TypingBeat, Vote, WatchBeat, MAX_MESSAGE_CONTENT_BYTES,
-    MAX_WATCHED_SHARES,
+    ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId, MediaReach, MemberState,
+    Message, MessageId, PinChange, PolicyChange, Post, PresenceState, ProfileRecord, Reaction,
+    SendTime, Signal, SignatureKey, SpaceId, TypingBeat, Vote, WatchBeat,
+    MAX_MESSAGE_CONTENT_BYTES, MAX_WATCHED_SHARES,
 };
 use harmony_crypto::{
     device_in_key_package, frame_meta, signer_from_device, CryptoError, DeviceCredential,
@@ -119,13 +119,24 @@ const PRESENCE_STALE_MS: u64 = 11 * 60_000;
 /// long gone); only fresh traffic implies the sender is here now.
 const RECENT_MESSAGE_MS: u64 = 5 * 60_000;
 
-/// The largest Lamport time an op may carry (docs/trust-model.md F8). An honest
-/// clock only ever moves one step per op seen or sent, so it never comes near
-/// 2^48; an op stamped beyond it is dropped on receipt (live, catch-up, relay or
-/// history bundle) and never observed, so nobody can saturate every member's
-/// clock at `u64::MAX`, where all later ops would tie and a forged op would win
-/// every "newest wins" fold for good.
-pub const MAX_LOGICAL: u64 = 1 << 48;
+/// How far each epoch raises the largest Lamport time an op may carry
+/// ([`logical_cap`]). An honest clock moves one step per op seen or sent, so no
+/// space comes near 2^32 ops in one epoch.
+pub const LOGICAL_PER_EPOCH: u64 = 1 << 32;
+
+/// The largest Lamport time an op sent in `epoch` may carry (docs/trust-model.md
+/// F8, logic review L1): `(epoch + 1) * 2^32`, saturating.
+///
+/// An op stamped beyond the cap of the epoch it was SENT in is dropped on receipt
+/// (live, catch-up, relay or history bundle) and never observed. The rule depends
+/// only on the op and the agreed epoch, so every member accepts and drops the same
+/// ops whatever it saw before. A member who stamps an op AT the cap pins clocks
+/// there only until the next commit: our own send past the cap waits and stages a
+/// self-update ([`Engine::dispatch_send`]), whose epoch raises the cap again. Each
+/// space keeps its own clock, so one space's ops never push another's past its cap.
+pub const fn logical_cap(epoch: u64) -> u64 {
+    epoch.saturating_add(1).saturating_mul(LOGICAL_PER_EPOCH)
+}
 
 /// This build's wire-protocol generation — the value advertised in every
 /// [`MemberState`] beat and compared against inbound ones to detect skew
@@ -182,7 +193,15 @@ pub const MAX_LOGICAL: u64 = 1 << 48;
 /// 27: the watching signal (`signal_kinds::WATCHING`, [`WatchBeat`]): a sharer sends
 /// its screen frames only to the devices that say they watch it, so a peer that
 /// never sends the beat sees no share.
-pub const PROTOCOL_VERSION: u32 = 27;
+/// 28: the logic review (2026-12-25): an op is dropped above the cap of the epoch it
+/// was sent in ([`logical_cap`], each space its own clock), a commit that removes an
+/// account's last leaf drops its roles, ownership goes only to a seated account,
+/// and `SpaceContext::parent` ties a private channel to its parent.
+/// 29: the media address signal (`signal_kinds::REACH`, [`MediaReach`]): a call
+/// member says where to dial its device, so call members the overlay does not link
+/// still hear each other; and `Content::Personal`, a person's own entries (the
+/// spaces their devices follow) logged in their note to self.
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -399,6 +418,10 @@ struct ActiveSpace {
     /// (HIGH-1). `None` in steady state. Mutually exclusive with [`Self::pending`] —
     /// a local commit is refused while this is open (`CommitInFlight`).
     foreign_settle: Option<ForeignSettle>,
+    /// While the group keeps the previous epoch's keys (docs/sync-model.md D1):
+    /// the current epoch and when this device first saw it keeping them. The
+    /// tick drops them [`harmony_crypto::PAST_EPOCH_KEEP_MS`] after that.
+    past_epoch_since: Option<(u64, u64)>,
     /// Per-space SFrame call keys, kept current with the MLS epoch. Built when the
     /// space becomes active and re-derived at every epoch-establishing transition.
     call_keys: CallKeys,
@@ -603,7 +626,9 @@ pub struct Engine<S> {
     /// Per-space dedup for our account-record announce: the hash of the record
     /// last announced and the roster it reached (mirrors [`AnnounceMark`]).
     account_announced: HashMap<SpaceId, ([u8; 32], HashSet<IdentityId>)>,
-    clock: LamportClock,
+    /// One Lamport clock per space ([`logical_cap`]): an op seen in one space
+    /// never moves another space's clock.
+    clocks: HashMap<SpaceId, LamportClock>,
     relay: Relay,
     store: S,
     spaces: HashMap<SpaceId, SpaceEntry>,
@@ -664,6 +689,11 @@ pub struct Engine<S> {
     /// Test-only: a role table this engine BELIEVES instead of the space's agreed
     /// one, to play a modified client (`override_role_table_for_test`).
     role_overrides: HashMap<SpaceId, harmony_core_types::RoleTable>,
+    /// Spaces whose relay folder SEQUENCES commits right now (docs/sync-model.md
+    /// D2, [`Engine::set_commit_sequencer`]): commits are applied only as the
+    /// folder decides, never from gossip or catch-up, and our own commit is
+    /// final only when the folder picks it.
+    sequenced: HashSet<SpaceId>,
     /// The HIGHEST MLS epoch we have WITNESSED on an inbound frame's cleartext framing
     /// for a space, folded up ONLY for values within [`EPOCH_BEHIND_LOOKAHEAD`] of our
     /// current epoch (SECURITY engine-1 — a crafted/unreachable cleartext epoch is NOT
@@ -774,7 +804,7 @@ impl<S: EngineStore> Engine<S> {
         // who missed one can still pull it from us.
         relay.load_commits(&store)?;
 
-        let mut clock = LamportClock::new();
+        let mut clocks: HashMap<SpaceId, LamportClock> = HashMap::new();
         let mut spaces = HashMap::new();
         let departing = departures::load_all(&store)?;
         let direct = direct::load_records(&store)?;
@@ -825,7 +855,7 @@ impl<S: EngineStore> Engine<S> {
                 }
             }
             if let Some(logical) = store.max_logical(&space)? {
-                clock.observe(logical);
+                clocks.entry(space.clone()).or_default().observe(logical);
             }
             // Derive call keys for the revived epoch. Best-effort: there is no
             // `EngineStep` to surface a Warning into during construction, and the
@@ -847,6 +877,7 @@ impl<S: EngineStore> Engine<S> {
                     group,
                     pending,
                     foreign_settle: None,
+                    past_epoch_since: None,
                     call_keys,
                 })),
             );
@@ -862,7 +893,7 @@ impl<S: EngineStore> Engine<S> {
             accounts,
             admitted_credentials: HashSet::new(),
             account_announced: HashMap::new(),
-            clock,
+            clocks,
             relay,
             store,
             spaces,
@@ -880,6 +911,7 @@ impl<S: EngineStore> Engine<S> {
             last_expiry_sweep_ms: 0,
             pending_sends: HashMap::new(),
             role_overrides: HashMap::new(),
+            sequenced: HashSet::new(),
             witnessed_epoch: HashMap::new(),
             sync_emitted: HashMap::new(),
             available_files: HashSet::new(),
@@ -901,6 +933,7 @@ impl<S: EngineStore> Engine<S> {
                 engine.deleted.insert(space, deletion);
             }
         }
+        engine.keep_missing_tombstones(&mut scratch);
         Ok(engine)
     }
 
@@ -1004,6 +1037,25 @@ impl<S: EngineStore> Engine<S> {
             Some(SpaceEntry::Active(a)) => Some(a.group.epoch()),
             _ => None,
         }
+    }
+
+    /// The largest Lamport time an op of `space` may carry in its CURRENT epoch
+    /// ([`logical_cap`]; epoch 0 for a space without an active group).
+    pub fn current_logical_cap(&self, space: &SpaceId) -> u64 {
+        logical_cap(self.epoch(space).unwrap_or(0))
+    }
+
+    /// Tick `space`'s Lamport clock for an op we originate there.
+    pub(super) fn tick_clock(&mut self, space: &SpaceId) -> u64 {
+        self.clocks.entry(space.clone()).or_default().tick()
+    }
+
+    /// Merge a Lamport time seen on an op of `space` into that space's clock.
+    pub(super) fn observe_clock(&mut self, space: &SpaceId, logical: u64) {
+        self.clocks
+            .entry(space.clone())
+            .or_default()
+            .observe(logical);
     }
 
     /// Whether a locally-issued commit is currently in flight for `space`.
@@ -1438,6 +1490,7 @@ mod bundle;
 mod call;
 mod codec;
 mod commit;
+mod deletion;
 mod departures;
 mod depot;
 mod direct;
@@ -1456,8 +1509,8 @@ mod signals;
 mod space_context;
 pub use roles::{decode_roles, encode_roles, ROLES_VERSION};
 pub use space_context::{
-    apply_context_edit, authorize_commit, authorize_context_change, decode_space_context,
-    encode_space_context, AdmissionCheck, ContextRefusal,
+    apply_context_edit, authorize_commit, authorize_context_change, authorize_owner,
+    context_fully_read, decode_space_context, encode_space_context, AdmissionCheck, ContextRefusal,
 };
 mod sync;
 mod testing;

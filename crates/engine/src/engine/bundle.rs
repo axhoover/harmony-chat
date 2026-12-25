@@ -61,6 +61,14 @@ fn travels_in_bundle(content: &Content) -> bool {
     !matches!(content, Content::Call(_))
 }
 
+/// Whether an op is STATE for a bundle: the space's state, and in a person's own
+/// note to self their own entries (R12), which a device that joins it later must
+/// get however old they are. Only the account's own devices sit in a note to self,
+/// so only they seal its bundles; anywhere else a personal entry never travels.
+fn bundle_state(content: &Content) -> bool {
+    content.is_space_state() || matches!(content, Content::Personal(_))
+}
+
 fn entry_for(message: &Message) -> Result<BundleEntry, EngineError> {
     let (content_kind, content_body) = encode_content(&message.content)?;
     Ok(BundleEntry {
@@ -85,6 +93,11 @@ impl<S: EngineStore> Engine<S> {
         let live: Vec<&Message> = history
             .iter()
             .filter(|m| !m.is_expired(now_ms) && travels_in_bundle(&m.content))
+            // A personal entry only in its author's own note to self (R12).
+            .filter(|m| {
+                !matches!(m.content, Content::Personal(_))
+                    || self.permitted(space, &m.author, &m.content)
+            })
             .collect();
         let mut entries = Vec::new();
         let mut used = 0usize;
@@ -97,7 +110,7 @@ impl<S: EngineStore> Engine<S> {
             ) && m.content.validate().is_ok()
         });
         // State first: a newcomer must see every channel and emoji however old.
-        for message in live.iter().filter(|m| m.content.is_space_state()) {
+        for message in live.iter().filter(|m| bundle_state(&m.content)) {
             let entry = entry_for(message)?;
             let size = postcard_body(&entry)?.len();
             if used + size > BUNDLE_BUDGET {
@@ -131,7 +144,7 @@ impl<S: EngineStore> Engine<S> {
         for message in history
             .iter()
             .rev()
-            .filter(|m| !m.content.is_space_state() && !sent.contains(&m.id))
+            .filter(|m| !bundle_state(&m.content) && !sent.contains(&m.id))
             .take(NEWCOMER_HISTORY_OPS)
         {
             let entry = entry_for(message)?;
@@ -309,14 +322,20 @@ impl<S: EngineStore> Engine<S> {
         messages.sort_by(|a, b| (a.time.logical, &a.id.0).cmp(&(b.time.logical, &b.id.0)));
         messages.dedup_by(|a, b| a.id == b.id);
         let mut count = 0usize;
+        let cap = self.current_logical_cap(space);
         for message in messages {
-            // Stamped past any honest clock (F8): skipped, and never observed.
-            if message.time.logical > MAX_LOGICAL {
+            // Stamped past the cap of the epoch the bundle is sealed in (every op
+            // in it is older, so its own cap was no higher): skipped, and never
+            // observed (F8, L1).
+            if message.time.logical > cap {
                 continue;
             }
-            self.clock.observe(message.time.logical);
+            self.observe_clock(space, message.time.logical);
             if message.is_expired(now_ms)
                 || !travels_in_bundle(&message.content)
+                // A personal entry only in its author's own note to self (R12).
+                || (matches!(message.content, Content::Personal(_))
+                    && !self.permitted(space, &message.author, &message.content))
                 || self.store.get(space, &message.id)?.is_some()
                 || self.already_deleted(space, &message)?
             {

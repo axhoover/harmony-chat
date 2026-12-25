@@ -938,7 +938,9 @@ mod guard {
         removed: &[u8],
     ) -> Result<(), ContextRefusal> {
         let removed: Vec<IdentityId> = removed.iter().map(|n| who(*n)).collect();
-        authorize_commit(old, new, &who(by), added, &removed)
+        // The removed accounts keep another leaf here, so no roles must go
+        // (`logic_findings.rs` covers an account's last leaf).
+        authorize_commit(old, new, &who(by), added, &removed, &removed)
     }
 
     #[test]
@@ -1223,4 +1225,115 @@ mod guard {
         // A ban stops nobody else.
         assert_eq!(commit(&old, &old, OWNER, &[newcomer(62)], &[]), Ok(()));
     }
+}
+
+// === Past-epoch keys (docs/sync-model.md D1) ===
+
+fn received(step: &EngineStep) -> bool {
+    step.events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::MessageReceived(_)))
+}
+
+/// A post sent in epoch E that reaches members only after a roles commit moved
+/// the space to E+1 is kept (F3: before D1 it was lost while its sender saw it
+/// as sent), and it is judged by the roles of E, the epoch it was sent in: the
+/// same verdict a member gives who got it before the commit.
+#[test]
+fn a_post_that_crosses_a_roles_commit_is_judged_by_its_own_epoch() {
+    let ch = space();
+    let (mut alice, mut bob, mut carol) = alice_bob_carol();
+    // In E Carol may post but not create channels; her modified client sends both.
+    let hello = carol
+        .engine
+        .send_op(&ch, post("sent during a commit"), None, 100_000)
+        .unwrap();
+    carol
+        .engine
+        .override_role_table_for_test(&ch, RoleTable::default());
+    let create = carol
+        .engine
+        .send_op(
+            &ch,
+            Content::Channel(ChannelChange::Create {
+                name: "mine".into(),
+            }),
+            None,
+            100_001,
+        )
+        .unwrap();
+    // E+1: nobody without a role may post, everyone may manage channels.
+    edit(
+        &mut alice,
+        &mut [&mut bob],
+        ContextEdit::Roles(RolesEdit::SetEveryone {
+            permissions: Permissions::MANAGE_CHANNELS,
+        }),
+        100_010,
+    );
+    assert!(alice.engine.epoch(&ch) > carol.engine.epoch(&ch));
+    for peer in [&mut alice, &mut bob] {
+        let got = deliver(&hello, peer, &carol.id, 110_000);
+        assert!(received(&got), "the post of E is kept after the commit");
+        let got = deliver(&create, peer, &carol.id, 110_001);
+        assert!(!received(&got), "E's roles did not allow the channel");
+    }
+    assert!(ids(&alice).contains(&sent_id(&hello)));
+    assert!(ids(&bob).contains(&sent_id(&hello)));
+}
+
+/// The previous epoch's keys are dropped ten minutes (of this device's clock)
+/// after it first saw the new epoch; a post of the old epoch is lost after that.
+#[test]
+fn the_previous_epoch_is_forgotten_after_ten_minutes() {
+    let ch = space();
+    let (mut alice, mut bob, mut carol) = alice_bob_carol();
+    let early = carol
+        .engine
+        .send_op(&ch, post("early"), None, 100_000)
+        .unwrap();
+    let late = carol
+        .engine
+        .send_op(&ch, post("late"), None, 100_001)
+        .unwrap();
+    edit(
+        &mut alice,
+        &mut [&mut bob],
+        ContextEdit::SetMeta(SpaceMeta {
+            name: "renamed".into(),
+            ..SpaceMeta::default()
+        }),
+        100_010,
+    );
+    bob.engine.tick(200_000).unwrap();
+    bob.engine
+        .tick(200_000 + harmony_crypto::PAST_EPOCH_KEEP_MS - 1)
+        .unwrap();
+    assert!(received(&deliver(&early, &mut bob, &carol.id, 790_000)));
+    bob.engine
+        .tick(200_000 + harmony_crypto::PAST_EPOCH_KEEP_MS)
+        .unwrap();
+    assert!(!received(&deliver(&late, &mut bob, &carol.id, 800_001)));
+}
+
+/// A ban silences the previous epoch too: a post its target sent just before
+/// the ban commit is dropped when it arrives after it.
+#[test]
+fn a_ban_drops_the_targets_posts_of_the_previous_epoch() {
+    let ch = space();
+    let (mut alice, mut bob, mut carol) = alice_bob_carol();
+    let hello = carol
+        .engine
+        .send_op(&ch, post("one last thing"), None, 100_000)
+        .unwrap();
+    let ban = alice.engine.ban_member(&ch, &carol.id, 100_010).unwrap();
+    deliver(&ban, &mut bob, &alice.id, 100_010);
+    bob.engine.tick(100_020).unwrap();
+    alice.engine.tick(105_010).unwrap();
+    let got = deliver(&hello, &mut bob, &carol.id, 106_000);
+    assert!(!received(&got));
+    assert!(got
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::Dropped { .. })));
 }

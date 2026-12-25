@@ -1780,3 +1780,13 @@ fn relay_commits_append_trim_and_survive_reopen() {
         vec![(SpaceId::from_label("beta"), vec![(7, b"b".to_vec())])]
     );
 }
+
+/// A store that has never held a message answers the lazy-window reads with
+/// nothing (the bug: `CHANNEL_LINES` and `SPACE_META` were created only by the
+/// first write, so a read before it failed with "table does not exist").
+#[test]
+fn a_fresh_store_answers_window_reads_before_any_write() {
+    let (_dir, store) = temp_store();
+    let ch = space();
+    assert!(store.space_meta(&ch).expect("space meta").is_empty());
+}

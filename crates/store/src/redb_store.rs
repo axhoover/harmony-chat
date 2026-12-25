@@ -83,7 +83,9 @@ const SCHEMA_VERSION_KEY: &str = "schema_version";
 /// (`DepotConfig::{media_mb, media_file_mb}`) in the stored MLS group context. Direct
 /// conversations (protocol 26) needed no bump: the `Direct` membership slot is new
 /// rows only, and a stored context without `SpaceContext::direct` still decodes
-/// (`decode_space_context`).
+/// (`decode_space_context`). Still 15 with `Content::Personal` (protocol 29): it
+/// is the LAST variant, so every stored row keeps its encoding, and a stored join
+/// ticket without `JoinTicket::followed` reads as not followed.
 pub const SCHEMA_VERSION: u64 = 15;
 /// Per-space relay catch-up cursor sets (trust-model F1). Key is the space
 /// name; value is the cursors in saved order, each a fixed
@@ -236,6 +238,8 @@ impl RedbStore {
             txn.open_table(MESSAGE_IDS).map_err(backend)?;
             txn.open_table(TARGETS).map_err(backend)?;
             txn.open_table(BLOB_REFS).map_err(backend)?;
+            txn.open_table(CHANNEL_LINES).map_err(backend)?;
+            txn.open_table(SPACE_META).map_err(backend)?;
             txn.open_table(META).map_err(backend)?;
         }
         check_schema(&txn)?;

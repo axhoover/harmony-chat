@@ -143,6 +143,7 @@ impl LoopState {
         engine: &mut Engine<S>,
         space: SpaceId,
         name: String,
+        parent: Option<SpaceId>,
     ) -> Result<(), RunnerError> {
         // Mint the space's random gossip topic key (#105) and persist it BEFORE
         // the group state exists, so a crash can never revive a member without
@@ -152,7 +153,7 @@ impl LoopState {
         let topic_key = generate_topic_key()?;
         let prior = engine.topic_key(&space)?;
         engine.save_topic_key(&space, &topic_key.0)?;
-        let step = match engine.create_space(&space, &name) {
+        let step = match engine.create_space_in(&space, &name, parent.as_ref()) {
             Ok(step) => step,
             Err(e) => {
                 let restored = match prior {
@@ -177,6 +178,8 @@ impl LoopState {
         self.membership.topic_keys.insert(space.clone(), topic_key);
         self.watch_connection(space.clone());
         self.drain(step).await;
+        // The person's other devices follow (sync rule R12).
+        self.record_joined(engine, &space);
         Ok(())
     }
 
@@ -334,6 +337,13 @@ impl LoopState {
             tracing::warn!(error = %e, space = ?space, "joined from welcome but could not subscribe the overlay");
         }
         self.membership.topic_keys.insert(space.clone(), topic_key);
+        // A join of the person's own (not one following another of our devices)
+        // is recorded for their other devices (sync rule R12).
+        let followed = self
+            .admission
+            .tickets
+            .get(&space)
+            .is_some_and(|t| t.followed);
         // The pending join is done (DEFERRED.md #8), and its ticket (#117), and
         // its request in the relay folder (docs/relay.md §8).
         self.withdraw_depot_join(&space);
@@ -352,6 +362,9 @@ impl LoopState {
         // `on_overlay_ready`). The engine is already a member and keeps
         // processing inbound frames meanwhile; `SpaceJoined` reloads history.
         self.membership.held_joins.insert(space.clone(), step);
+        if !followed {
+            self.record_joined(engine, &space);
+        }
         let transport = Arc::clone(&self.transport);
         let internal = self.internal_tx.clone();
         let wait = self.sync.connectivity_timeout;
@@ -433,6 +446,7 @@ impl LoopState {
         // Forget every per-space routing entry (catch-up peers, invite routing).
         self.sync.catch_up_peers.remove(&space);
         self.sync.catch_up_asks.forget_space(&space);
+        self.deletion.forget_space(&space);
         self.membership.topic_keys.remove(&space);
         self.membership.held_joins.remove(&space);
         self.membership.welcome_dest.remove(&space);
@@ -449,6 +463,9 @@ impl LoopState {
         // engine also drops any messages still queued behind a pending commit).
         let step = engine.leave_space(&space)?;
         self.drain(step).await;
+        // The person's other devices follow (sync rule R12). A leave that follows
+        // one of theirs writes nothing: the entries say so already.
+        self.record_left(engine, &space);
         Ok(())
     }
 

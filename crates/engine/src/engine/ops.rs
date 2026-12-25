@@ -49,6 +49,11 @@ impl<S: EngineStore> Engine<S> {
             return Err(EngineError::UnsendableContent(*kind));
         }
         content.validate()?;
+        // A person's own entry goes only into their own note to self (R12), which is
+        // active from its creation: check it before any request path.
+        if matches!(content, Content::Personal(_)) {
+            self.check_permitted(space, &content)?;
+        }
         if self.is_direct(space) {
             if !direct::allowed_in_direct(&content) {
                 return Err(EngineError::NotInDirect);
@@ -356,7 +361,7 @@ impl<S: EngineStore> Engine<S> {
                 max: MAX_MESSAGE_CONTENT_BYTES,
             });
         }
-        let logical = self.clock.tick();
+        let logical = self.tick_clock(space);
         let id = message_id(&self.me, space, logical, &content)?;
         // We hold our own attachments' bytes already (the runner served them); never
         // fetch them.

@@ -303,7 +303,8 @@ impl SpaceModel {
                     .insert(key, (op.id.clone(), op.author.clone(), admission.clone()));
                 Slot::Admission
             }
-            Content::Unknown { .. } => return Vec::new(),
+            // A person's own entries are folded by `fold_personal`, not shown.
+            Content::Unknown { .. } | Content::Personal(_) => return Vec::new(),
         };
         self.index.insert(op.id.clone(), (key, slot.clone()));
         self.refresh(&slot, &op.id, true)

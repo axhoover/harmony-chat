@@ -309,6 +309,8 @@ pub(super) fn allowed_in_direct(content: &Content) -> bool {
             | Content::Reaction(_)
             | Content::Pin(_)
             | Content::Vote(_)
+            // Only in the author's own note to self (`Engine::permitted`).
+            | Content::Personal(_)
     )
 }
 
@@ -336,7 +338,7 @@ fn items_fit(items: &[WireMessage]) -> bool {
         && bytes <= MAX_REQUEST_ITEM_BYTES
         && items
             .iter()
-            .all(|w| w.content_kind == content_kinds::POST && w.time.logical <= MAX_LOGICAL)
+            .all(|w| w.content_kind == content_kinds::POST && w.time.logical <= logical_cap(0))
 }
 
 /// Load every persisted conversation record.
@@ -963,6 +965,7 @@ impl<S: EngineStore> Engine<S> {
                 group,
                 pending: None,
                 foreign_settle: None,
+                past_epoch_since: None,
                 call_keys: CallKeys::new(
                     self.config.call_cipher_suite,
                     self.config.call_epoch_bits,
@@ -990,7 +993,7 @@ impl<S: EngineStore> Engine<S> {
     ) -> Result<(), EngineError> {
         for wire in items {
             let message = message_of(author, conversation, wire);
-            self.clock.observe(message.time.logical);
+            self.observe_clock(conversation, message.time.logical);
             if message.is_expired(now_ms)
                 || !allowed_in_direct(&message.content)
                 || message.content.validate().is_err()
@@ -1027,7 +1030,7 @@ impl<S: EngineStore> Engine<S> {
         if items.len() >= MAX_REQUEST_ITEMS || used + body.len() > MAX_REQUEST_ITEM_BYTES {
             return Err(EngineError::DirectRequestFull);
         }
-        let logical = self.clock.tick();
+        let logical = self.tick_clock(conversation);
         let wire = WireMessage {
             time: SendTime {
                 logical,
@@ -1388,7 +1391,12 @@ impl<S: EngineStore> Engine<S> {
                     && r.carrier_key == carrier_key => {}
             Some(_) => return Ok(()),
             None => {
-                if self.direct_with(peer).is_some() || self.id_taken(conversation)? {
+                // One conversation per other person; but two devices of ours can
+                // each start a note to self before hearing of the other's, and
+                // both are joined so no device stays split from the rest (sync
+                // rule R12 reads every one; `direct_with` names the lowest id).
+                let taken = self.direct_with(peer).is_some() && *peer != self.me;
+                if taken || self.id_taken(conversation)? {
                     return Ok(());
                 }
             }

@@ -17,6 +17,8 @@ publish.workspace = true
 [dependencies]
 harmony-core-types.workspace = true
 harmony-engine.workspace = true
+# Pure op-log folds: the person's own entries in their note to self (R12).
+harmony-model.workspace = true
 # The device-link flow hands a certified device its record + root
 # (`RootGrant`, `PendingDevice`) and lists the account's devices.
 harmony-identity.workspace = true

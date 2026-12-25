@@ -924,8 +924,14 @@ async fn build_session(
     // KeyPackage -> Welcome flow, bootstrapping from the device that linked it.
     if let Some((spaces, bootstrap)) = joins {
         for space in spaces {
+            // These follow the account's other device (sync rule R12): their
+            // completion records nothing in the note to self.
+            let ticket = harmony_runner::JoinTicket {
+                followed: true,
+                ..Default::default()
+            };
             if let Err(e) = handle
-                .join_space(space.clone(), vec![bootstrap.clone()])
+                .join_space_with(space.clone(), vec![bootstrap.clone()], ticket)
                 .await
             {
                 tracing::warn!(?space, "joining a linked channel failed: {e}");
@@ -1377,7 +1383,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     let handle = session.handle.clone();
                     spawn(async move { refresh_file_held(ui, &handle, icon.hash).await });
                 }
-                ui.contexts.write().insert(space, context);
+                ui.contexts.write().insert(space, *context);
             }
             EngineEvent::DepotStatusChanged { space, status } => {
                 ui.depot_status.write().insert(space, status);
@@ -1699,7 +1705,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 helpers::clear_call_ui(ui, &space);
                 show_notice(
                     ui,
-                    "This call ended here: another of your devices joined a call in a different channel."
+                    "This call moved to another of your devices: it joined a call there."
                         .to_string(),
                 );
             }
@@ -1791,7 +1797,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             // 2 s. Call-scoped + purely local — upsert the latest estimate; the whole map
             // is cleared on end_call / leave.
             // Consumed by the runner (who watches our share); never forwarded.
-            EngineEvent::WatchBeat { .. } => {}
+            // Consumed by the runner (watchers, media reach); never forwarded.
+            EngineEvent::WatchBeat { .. } | EngineEvent::MediaReach { .. } => {}
             // Who watches OUR share (the sharer's own tile shows how many).
             EngineEvent::ShareWatchers { space, watchers } => {
                 if watchers.is_empty() {
@@ -4914,6 +4921,7 @@ fn content_snippet(content: &Content) -> String {
         }
         Content::Leave => "left the space".to_string(),
         Content::Admission(_) => "join request".to_string(),
+        Content::Personal(_) => "updated a personal setting".to_string(),
     };
     raw.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -7426,6 +7434,7 @@ fn AddSpaceModal() -> Element {
                 relay: inv.relay.clone(),
                 // Refuse a Welcome into any group but the invited space.
                 topic_check: Some(inv.topic_check),
+                followed: false,
             };
             busy.set(true);
             let mut ui = ui;
@@ -8735,6 +8744,7 @@ fn shows_in_channel(message: &Message, channel: &ChannelId) -> bool {
         | Content::Pin(_)
         | Content::Vote(_)
         | Content::Policy(_)
+        | Content::Personal(_)
         | Content::Admission(_) => false,
     }
 }
@@ -8963,7 +8973,9 @@ fn build_feed(
             | Content::Channel(_)
             | Content::Pin(_)
             | Content::Vote(_)
-            | Content::Policy(_) => continue,
+            | Content::Policy(_)
+            // A person's own settings in their note to self; never a line.
+            | Content::Personal(_) => continue,
             Content::Leave => continue,
             // Join requests show in the invite dialog, not the feed.
             Content::Admission(_) => continue,
@@ -9800,6 +9812,7 @@ mod tests {
                 Content::Policy(_) => "<policy>",
                 Content::Leave => "<leave>",
                 Content::Admission(_) => "<admission>",
+                Content::Personal(_) => "<personal>",
             })
             .collect()
     }

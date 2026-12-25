@@ -39,6 +39,23 @@ impl<S: EngineStore> Engine<S> {
     /// Found a brand-new space (MLS group) with us as the sole member, named
     /// `name` (its first [`SpaceContext`](harmony_core_types::SpaceContext)).
     pub fn create_space(&mut self, space: &SpaceId, name: &str) -> Result<EngineStep, EngineError> {
+        self.create_space_in(space, name, None)
+    }
+
+    /// [`Self::create_space`] for a PRIVATE CHANNEL of `parent` (when `Some`):
+    /// its context records the parent for good ([`SpaceContext::parent`](harmony_core_types::SpaceContext::parent)), so its
+    /// members follow the parent's membership. We must be a member of `parent`.
+    pub fn create_space_in(
+        &mut self,
+        space: &SpaceId,
+        name: &str,
+        parent: Option<&SpaceId>,
+    ) -> Result<EngineStep, EngineError> {
+        if let Some(parent) = parent {
+            if !matches!(self.spaces.get(parent), Some(SpaceEntry::Active(_))) || parent == space {
+                return Err(EngineError::NotJoined(parent.clone()));
+            }
+        }
         if self.spaces.contains_key(space) || self.direct.contains_key(space) {
             return Err(EngineError::AlreadyJoined(space.clone()));
         }
@@ -48,6 +65,7 @@ impl<S: EngineStore> Engine<S> {
         context.roles = super::roles::encode_roles(&harmony_core_types::RoleTable::founded_by(
             self.me.clone(),
         ))?;
+        context.parent = parent.cloned();
         context
             .validate()
             .map_err(|e| EngineError::InvalidSpaceContext(e.to_string()))?;
@@ -61,6 +79,7 @@ impl<S: EngineStore> Engine<S> {
                 group,
                 pending: None,
                 foreign_settle: None,
+                past_epoch_since: None,
                 call_keys: CallKeys::new(
                     self.config.call_cipher_suite,
                     self.config.call_epoch_bits,
@@ -247,6 +266,7 @@ impl<S: EngineStore> Engine<S> {
                 group,
                 pending: None,
                 foreign_settle: None,
+                past_epoch_since: None,
                 call_keys: CallKeys::new(
                     self.config.call_cipher_suite,
                     self.config.call_epoch_bits,
