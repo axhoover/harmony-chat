@@ -1337,3 +1337,48 @@ fn a_ban_drops_the_targets_posts_of_the_previous_epoch() {
         .iter()
         .any(|e| matches!(e, EngineEvent::Dropped { .. })));
 }
+
+/// Logic review L13: a member KICKED (not banned) keeps the previous epoch's
+/// keys, so for ten minutes after the kick its client can still send ops
+/// encrypted under them, and members judge them by the OLD roles. A moderator
+/// removed for abuse can still erase other people's posts in that window. A
+/// receiver cannot tell a late honest op from one sent after the kick, which
+/// is why a ban drops them (`banned_since`); a kick does not.
+#[test]
+#[ignore = "logic review L13: kicked moderator acts for ten minutes after the kick"]
+fn a_kicked_moderator_cannot_moderate_with_the_previous_epochs_keys() {
+    let ch = space();
+    let (mut alice, mut bob, mut carol) = alice_bob_carol();
+    let post_step = carol
+        .engine
+        .send_op(&ch, post("mine"), None, 100_000)
+        .unwrap();
+    let target = sent_id(&post_step);
+    deliver(&post_step, &mut alice, &carol.id, 100_010);
+    deliver(&post_step, &mut bob, &carol.id, 100_010);
+    // Alice kicks Bob; Carol applies the kick. Bob's client ignores it.
+    let kick = alice.engine.remove_member(&ch, &bob.id, 101_000).unwrap();
+    deliver(&kick, &mut carol, &alice.id, 101_000);
+    carol.engine.tick(101_100).unwrap();
+    alice.engine.tick(106_000).unwrap();
+    assert!(!carol.engine.members(&ch).contains(&bob.id));
+    // Bob, still in the old epoch, removes Carol's post.
+    let removal = bob
+        .engine
+        .send_op(
+            &ch,
+            Content::Moderate {
+                target: target.clone(),
+                author: carol.id.clone(),
+            },
+            None,
+            110_000,
+        )
+        .unwrap();
+    let got = deliver(&removal, &mut carol, &bob.id, 110_000);
+    assert!(!received(&got), "a kicked member's op is not taken");
+    assert!(
+        ids(&carol).contains(&target),
+        "the post survives the kicked moderator"
+    );
+}
