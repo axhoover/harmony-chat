@@ -895,7 +895,7 @@ that still binds new work:
   `String`): an append-only enum, `Unicode(String)`=0 / `Custom { name, image: FileRef }`=1.
 - **Custom emoji are a channel-SHARED set, folded APP-SIDE (#90).** Any member adds one with a logged
   `Content::Emoji(EmojiChange { name, image: FileRef, op })` (content kind `EMOJI`=4), sent with NO lifetime; the image is a blob served by the adder and
-  auto-fetched by the others (`auto_fetch_files`), never inline. `harmony_model::fold_custom_emoji` folds the log
+  auto-fetched by the others (the download reconciler, `loop_state/file_wants.rs`), never inline. `harmony_model::fold_custom_emoji` folds the log
   in `OrderKey` order: the FIRST `Add` of a name wins, and only that
   owner's `Remove` (same image) frees it. Uses are SELF-DESCRIBING: a reaction carries
   `EmojiRef::Custom { name, image }`, so it renders without the set; message text stays plain
@@ -1078,6 +1078,32 @@ that still binds new work:
   (`verify::VerifiedBadge`) and peers' display names have check-like characters stripped at
   ingest (`verify::displayable`), so no name can imitate it. Changing the derivation makes two
   builds disagree: bump the context string.
+
+## Sync model (docs/sync-model.md, Alex 2026-12-24)
+`docs/sync-model.md` is THE reference for how state moves between devices: per kind of data,
+who may write it, the carriers that deliver it, its merge rule, the properties P1 to P9 every
+device must reach, and the configuration dimensions they must survive. The TLA+ modules in
+`spec/tla` (run by `spec/tla/check.sh`, CI job `tla`) check the rules that are easy to get
+wrong (acknowledgements, downloads, commit winners) against their expected outcomes.
+- **Any change that touches syncing updates it in the same PR**: a new carrier, a new kind of
+  replicated state, a merge or winner rule, an acknowledgement or prune rule, a download or
+  fetch trigger, a new membership or lifecycle state. Update the inventory row, the follow-up
+  table, the configuration dimensions, and the TLA+ module when it models the rule (add a
+  configuration for the OLD behaviour when the change fixes a bug, expected to fail).
+- **Level-triggered, never hung off one carrier.** An obligation ("download this file",
+  "fetch this icon") is a predicate over the device's own state, driven to true by one
+  reconciler, never a side effect of one arrival path: the same op can come by gossip,
+  catch-up, the relay folder, a newcomer bundle, link history or a direct-message route.
+  Files and custom emoji images: `runner/src/loop_state/file_wants.rs` (want set = files a
+  live op references, allowed by the carrier-independent policy `auto_downloads`, not held;
+  provider rotation with backoff; full rescan at start, on join, and every 10 minutes).
+- **Per device, not per account**, for anything a device does or holds: acknowledgements
+  (`harmony_relay::Relay` marks per `DeviceId`), soft state (presence, status, screen share
+  per device; the account view is a join), leaves, media keys. Authorship stays per account.
+- **A tie must break the same way everywhere**: order by a total key that includes a hash
+  (`(logical, id)` for ops, `(version, H(record))` for profiles), never by arrival.
+- Bugs found by reading code against the model are reproduced with a failing test before
+  they are fixed.
 
 ## The two planes & design records
 Voice/video calls ride a media plane that is SEPARATE from and PARALLEL to the message

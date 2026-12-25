@@ -196,7 +196,7 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         }
         // Observe the WINNER so catch-up serves the converged commit, not a loser.
-        self.observe_commit(space, &committer, now_ms, commit_bytes)?;
+        self.observe_commit(space, None, now_ms, commit_bytes)?;
         self.persist_group(space)?;
         // Epoch advanced: re-key the call plane and recompute KIDs from the new roster.
         self.epoch_advanced(space, step)?;
@@ -347,13 +347,24 @@ impl<S: EngineStore> Engine<S> {
     pub(super) fn observe_commit(
         &mut self,
         space: &SpaceId,
-        origin: &IdentityId,
+        origin: Option<DeviceId>,
         now_ms: u64,
         bytes: Vec<u8>,
     ) -> Result<(), EngineError> {
         let durable = self.relay.relay_enabled().then(|| bytes.clone());
-        self.relay
-            .observe(space, origin, now_ms, FrameKind::Commit, bytes);
+        // Acknowledgements are per DEVICE (docs/sync-model.md, F2). A foreign
+        // commit names only the committer's account, so it acks nobody; the
+        // committer's device acks with its next application frame.
+        match origin {
+            Some(device) => {
+                self.relay
+                    .observe(space, &device, now_ms, FrameKind::Commit, bytes);
+            }
+            None => {
+                self.relay
+                    .observe_unacked(space, now_ms, FrameKind::Commit, bytes);
+            }
+        }
         if let Some(bytes) = durable {
             self.store.append_relay_commit(space, now_ms, &bytes)?;
             // The byte cap may have evicted an old commit to make room.
@@ -389,7 +400,7 @@ impl<S: EngineStore> Engine<S> {
                 invitee,
             )
         };
-        self.observe_commit(space, &self.me.clone(), now_ms, commit_bytes)?;
+        self.observe_commit(space, Some(self.device_id()), now_ms, commit_bytes)?;
         self.persist_group(space)?;
         // Epoch advanced (uncontested commit finalized): re-key the call plane.
         self.epoch_advanced(space, step)?;
