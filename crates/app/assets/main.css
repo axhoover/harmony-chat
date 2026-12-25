@@ -3982,7 +3982,7 @@ select:focus {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
   padding: 8px;
   border-top: 1px solid var(--border);
   background: color-mix(in srgb, var(--surface) 85%, var(--bg));
@@ -4000,7 +4000,7 @@ select:focus {
 }
 
 .user-panel-me:hover,
-.user-panel-settings:hover {
+.user-panel-tool:hover {
   background: var(--surface-2);
 }
 
@@ -4044,13 +4044,25 @@ select:focus {
   text-overflow: ellipsis;
 }
 
-.user-panel-settings {
-  width: 34px;
-  height: 34px;
-  border-radius: 8px;
+.user-panel-tool {
+  width: 32px;
+  height: 32px;
+  border-radius: 6px;
   color: var(--text-muted);
   font-size: 1.214rem;
   flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.user-panel-tool:hover {
+  color: var(--text);
+}
+
+/* Muted or deafened: the struck-through icon in the danger colour, like Discord. */
+.user-panel-tool.active {
+  color: var(--danger);
 }
 
 /* Members grouped by Online / Offline; offline rows recede. */
@@ -6313,6 +6325,119 @@ kbd {
   z-index: 30;
 }
 
+/* --- Upload tray: files waiting to go out with the next message, attached to the
+   top of the message box (Discord-style). --- */
+.composer {
+  flex-wrap: wrap;
+}
+.upload-tray {
+  flex: 1 0 100%;
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 10px 10px 8px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-bottom: 0;
+  border-radius: 10px 10px 0 0;
+}
+.upload-tray ~ .composer-box {
+  border-top-color: var(--border);
+  border-radius: 0 0 10px 10px;
+}
+.composer:has(.composer-box:focus-within) .upload-tray {
+  border-color: var(--accent);
+}
+.upload-chip {
+  position: relative;
+  flex: 0 0 auto;
+  width: 132px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.upload-chip-preview {
+  height: 84px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 6px;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text-muted);
+}
+.upload-chip-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.upload-chip-name {
+  font-size: 0.8571rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.upload-chip-size {
+  color: var(--text-muted);
+  font-size: 0.7857rem;
+}
+.upload-chip-remove {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 22px;
+  height: 22px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.upload-chip-remove:hover {
+  background: var(--danger-bg);
+  border-color: var(--danger-bg);
+  color: #fff;
+}
+
+/* Files dragged over the chat. */
+.drop-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: color-mix(in srgb, var(--bg) 70%, transparent);
+}
+.drop-overlay-card {
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 24px 36px;
+  border-radius: 12px;
+  border: 2px dashed var(--accent);
+  background: var(--surface);
+  color: var(--text);
+}
+.drop-overlay-title {
+  font-size: 1.143rem;
+  font-weight: 600;
+}
+.drop-overlay-hint {
+  color: var(--text-muted);
+  font-size: 0.8571rem;
+}
+
 /* --- Smaller pieces that wore an emoji. --- */
 .feed-intro-hash .icon,
 .file-icon .icon {
@@ -7152,4 +7277,18 @@ html .feed {
   .call-grid .participant.sharing { width: min(280px, 80vw); }
   .call-grid.theater { flex-wrap: wrap; overflow-x: visible; }
   .call-grid.theater .participant.focused { width: 100%; }
+}
+
+/* The right-click menu on a message. */
+.context-menu.msg-menu {
+  min-width: 200px;
+}
+.context-menu-item.danger .icon {
+  color: inherit;
+}
+
+/* A caption above a message's files: the text takes its own row (the files wrap
+   beside each other below it). */
+.msg-line > .msg-text:has(~ .file-link, ~ .file-video, ~ .file-card) {
+  flex-basis: 100%;
 }

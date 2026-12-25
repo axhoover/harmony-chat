@@ -51,6 +51,10 @@ pub(crate) struct CallState {
     /// local, listening-side preference that never touches capture, the wire, or any
     /// peer. `0.0` locally mutes that speaker; `~2.0` boosts.
     pub(crate) volumes: BTreeMap<IdentityId, f32>,
+    /// DEAFENED (set via [`RunnerHandle::set_deafened`]): the mix pump plays nothing
+    /// and hands the echo canceller silence, as when nobody talks. Local only: the
+    /// speaking VAD still runs, and nothing reaches the wire or any peer.
+    pub(crate) deafened: bool,
     /// The voice-processing stages (echo cancellation, noise suppression, auto gain) for
     /// our captured audio, set via [`RunnerHandle::set_voice_processing`]. Every call's and
     /// the self-test's [`VoiceProcessor`] is built from it and follows its changes.
@@ -1394,6 +1398,7 @@ impl LoopState {
             return;
         }
         let now = now_ms();
+        let deafened = self.call.deafened;
         let mut speaking_events: Vec<EngineEvent> = Vec::new();
         for (space, io) in self.call.media_io.iter_mut() {
             // Pop one frame per sender that has audio staged this slot, keyed by sender
@@ -1434,10 +1439,10 @@ impl LoopState {
                 }
             }
 
-            if popped.is_empty() {
-                // Every sender silent this slot: play nothing (as before the mixer), but
-                // tell the echo canceller the speaker is silent so its render timeline
-                // stays aligned with the mic's.
+            if popped.is_empty() || deafened {
+                // Every sender silent this slot (or we are deafened): play nothing (as
+                // before the mixer), but tell the echo canceller the speaker is silent
+                // so its render timeline stays aligned with the mic's.
                 if let Err(e) = io.dsp.analyze_render(&[0i16; FRAME_SAMPLES]) {
                     tracing::debug!(error = %e, ?space, "render analysis skipped");
                 }

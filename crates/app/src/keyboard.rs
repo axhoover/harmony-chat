@@ -34,6 +34,7 @@ pub(crate) enum Action {
     SpacePrev,
     SpaceNext,
     Mute,
+    Deafen,
     LeaveCall,
     ZoomIn,
     ZoomOut,
@@ -55,6 +56,7 @@ impl Action {
             "space-prev" => Self::SpacePrev,
             "space-next" => Self::SpaceNext,
             "mute" => Self::Mute,
+            "deafen" => Self::Deafen,
             "leave-call" => Self::LeaveCall,
             "zoom-in" => Self::ZoomIn,
             "zoom-out" => Self::ZoomOut,
@@ -89,6 +91,7 @@ pub(crate) const GLOBAL_KEYS_JS: &str = r#"
     if (mod && !e.altKey && (e.key === '/' || e.key === '?')) { e.preventDefault(); send('shortcuts'); return; }
     if (mod && !e.shiftKey && !e.altKey && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); send('switcher'); return; }
     if (mod && e.shiftKey && !e.altKey && (e.key === 'm' || e.key === 'M')) { e.preventDefault(); send('mute'); return; }
+    if (mod && e.shiftKey && !e.altKey && (e.key === 'd' || e.key === 'D')) { e.preventDefault(); send('deafen'); return; }
     if (mod && e.shiftKey && !e.altKey && (e.key === 'e' || e.key === 'E')) { e.preventDefault(); send('leave-call'); return; }
     if (mod && !e.altKey && (e.key === '=' || e.key === '+')) { e.preventDefault(); send('zoom-in'); return; }
     if (mod && !e.altKey && e.key === '-') { e.preventDefault(); send('zoom-out'); return; }
@@ -135,6 +138,13 @@ pub(crate) const GLOBAL_KEYS_JS: &str = r#"
       if (e.key === 'e' || e.key === 'E') return click('.edit-btn');
       if (e.key === '+' || e.key === '=') return click('.react-btn');
       if (e.key === 'Delete' || e.key === 'Backspace') return click('.delete-btn');
+    }
+    // The keyboard right-click opens the message menu, under the line's first words.
+    if (onLine && (e.key === 'ContextMenu' || (e.key === 'F10' && e.shiftKey))) {
+      e.preventDefault();
+      const r = t.getBoundingClientRect();
+      t.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: r.left + 56, clientY: r.top + 20 }));
+      return;
     }
     if (e.key === 'Escape') {
       const c = document.getElementById('composer-input'); if (c) { e.preventDefault(); c.focus(); }
@@ -272,6 +282,14 @@ pub(crate) fn run(ui: Ui, action: Action) {
                 );
             }
         }
+        Action::Deafen => {
+            crate::helpers::toggle_deafen(ui);
+            let deafened = *ui.deafened.peek();
+            crate::a11y::announce(
+                ui,
+                crate::a11y::Announcement::polite(if deafened { "Deafened" } else { "Undeafened" }),
+            );
+        }
         Action::LeaveCall => {
             let call: Option<SpaceId> = ui.calls.peek().iter().next().cloned();
             if let Some(space) = call {
@@ -362,6 +380,10 @@ pub(crate) const SHORTCUTS: &[(&str, &str)] = &[
         "Previous / next message (Home, End, Page Up, Page Down too)",
     ),
     ("R, E, +, Delete on a message", "Reply, edit, react, delete"),
+    (
+        "Shift+F10 or Menu key on a message",
+        "All of a message's actions, as on a right-click",
+    ),
     ("Shift+F10 or Menu key", "Open a space's or member's menu"),
     (
         "Escape",
@@ -372,6 +394,7 @@ pub(crate) const SHORTCUTS: &[(&str, &str)] = &[
         "Ctrl/Cmd+Shift+M",
         "Mute or unmute your microphone in a call",
     ),
+    ("Ctrl/Cmd+Shift+D", "Deafen or undeafen (no call audio)"),
     ("Ctrl/Cmd+Shift+E", "Leave the call"),
     ("Ctrl/Cmd + / - / 0", "Zoom in, out, reset"),
     ("Ctrl/Cmd+,", "Settings"),
@@ -621,6 +644,7 @@ mod tests {
             "space-prev",
             "space-next",
             "mute",
+            "deafen",
             "leave-call",
             "zoom-in",
             "zoom-out",

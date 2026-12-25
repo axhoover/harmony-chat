@@ -951,6 +951,16 @@ that still binds new work:
   `MAX_MESSAGE_CONTENT_BYTES` (`core-types`, = 3072) with `EngineError::MessageTooLarge`, before
   any clock tick / ratchet generation / local echo. No new transport protocol (transport-level
   fragmentation was deliberately NOT taken). See DEFERRED.md #7.
+- **Files go out through the UPLOAD TRAY, as ONE post with the text (app `upload_tray.rs`).**
+  The "+" menu (several at once), a drop on the chat and a paste into the message box all STAGE
+  files above the composer (per channel, session-only, ≤ `MAX_POST_ATTACHMENTS`); `media_prep`
+  cleans each photo/video WHEN STAGED (one it cannot clean waits in `ui.unclean_uploads` for
+  "Attach anyway"). Send hands text, mentions, reply and every staged file to
+  `RunnerHandle::send_post_with_files` (sizes checked first, every blob served, ONE `send_op`;
+  `send_file` is its one-file case). A caption too long to fit beside the refs goes as its own
+  post first (`fits_in_one_post`, an over-estimate). WebKitGTK gives a pasted picture no data, so
+  on Linux the paste listener asks Rust to read it from the native clipboard (arboard
+  `image-data`, Linux-only feature).
 - **Per-channel UNREAD persists APP-SIDE via a last-read watermark (#74).** Unread is a pure UI
   concern, so the durable marker is a per-channel last-read Lamport LOGICAL clock in
   `Settings.last_read` (NOT a protocol surface — no engine/runner/store/wire change). The rail badge
@@ -1209,6 +1219,11 @@ MUST preserve:
     speaker, `~2.0` = boost. Applied AT THE MIX (`mix_gained`) so it scales how loud a sender is
     to THIS listener only. The app persists it per-identity-hex in `Settings.volumes` and seeds
     it via `set_volume` on call start.
+  - **Deafen** is RUNNER-OWNED as well (`RunnerHandle::set_deafened` → `CallState.deafened`): the
+    mix pump plays nothing while it is set and still hands SILENCE to `analyze_render`, so AEC's
+    render timeline never stalls. The app's user panel (Mute / Deafen beside Settings,
+    Ctrl/Cmd+Shift+D) also mutes the mic on deafen and restores the earlier mute on undeafen;
+    unmuting while deafened undeafens too (Discord's rule).
   - **Active-speaker detection** is computed RUNNER-SIDE on the PRE-gain decoded energy (so "is
     talking" reflects reality even if you turned that person down to 0): a pure debounced VAD
     (`speaking_next`, ~500 RMS threshold + ~250 ms silent-hold) flips a per-sender state and the
