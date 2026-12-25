@@ -70,6 +70,12 @@ pub enum Inline {
     /// is the image URL the caller resolved (the local `harmony-file` path); the view
     /// renders an `<img>` with `:name:` as its alt/title.
     CustomEmoji { name: String, src: String },
+    /// A Discord-style `||spoiler||`: its content stays hidden until the reader
+    /// reveals it. Produced by the [`apply_spoilers`] pass, which pairs `||` markers
+    /// left to right among the inlines of ONE level (so a spoiler may wrap bold text,
+    /// links or emoji, but never crosses a block, and code spans stay literal).
+    /// Display-only: the wire carries the plain `||…||` text.
+    Spoiler(Vec<Inline>),
 }
 
 /// Per-column text alignment for a [`Block::Table`]. A view-local mirror of
@@ -218,7 +224,154 @@ pub fn render(input: &str) -> Vec<Block> {
     // Resolve footnote numbering, degrade dangling references to text, and append
     // the trailing definitions block. A no-op when the message had no footnotes.
     footnotes.resolve(&mut blocks);
+    // Pair `||spoiler||` markers last, so the footnote definitions get them too.
+    apply_spoilers(&mut blocks);
     blocks
+}
+
+// ----------------------------------------------------------------------------
+// Spoilers (`||hidden||`, Discord-style)
+// ----------------------------------------------------------------------------
+
+/// The spoiler delimiter.
+const SPOILER_MARK: &str = "||";
+
+/// Wrap every `||…||` span of `blocks` in an [`Inline::Spoiler`]. PURE and total:
+/// markers pair left to right within one inline level; an unpaired marker, and an
+/// empty pair (`||||`), stay literal text. Code blocks and code spans are untouched.
+pub fn apply_spoilers(blocks: &mut [Block]) {
+    for block in blocks {
+        match block {
+            Block::Paragraph(inlines) | Block::Heading(inlines) => spoiler_inlines(inlines),
+            Block::CodeBlock { .. } => {}
+            Block::BlockQuote(inner) => apply_spoilers(inner),
+            Block::List { items, .. } => {
+                for item in items {
+                    apply_spoilers(item);
+                }
+            }
+            Block::Table { head, rows, .. } => {
+                for cell in head {
+                    spoiler_inlines(cell);
+                }
+                for row in rows {
+                    for cell in row {
+                        spoiler_inlines(cell);
+                    }
+                }
+            }
+            Block::FootnoteDefs(defs) => {
+                for def in defs {
+                    apply_spoilers(&mut def.blocks);
+                }
+            }
+        }
+    }
+}
+
+fn spoiler_inlines(inlines: &mut Vec<Inline>) {
+    let mut out: Vec<Inline> = Vec::with_capacity(inlines.len());
+    // Where the open spoiler's content starts in `out`, while one is open.
+    let mut open: Option<usize> = None;
+    // Whether this level held a marker at all: only then are its text runs merged,
+    // so a message with no spoiler keeps exactly the shape the parser gave it.
+    let mut marked = false;
+    for inline in std::mem::take(inlines) {
+        match inline {
+            Inline::Text(text) if text.contains(SPOILER_MARK) => {
+                marked = true;
+                for (n, piece) in text.split(SPOILER_MARK).enumerate() {
+                    if n > 0 {
+                        spoiler_marker(&mut out, &mut open);
+                    }
+                    if !piece.is_empty() {
+                        out.push(Inline::Text(piece.to_string()));
+                    }
+                }
+            }
+            Inline::Strong(mut c) => {
+                spoiler_inlines(&mut c);
+                out.push(Inline::Strong(c));
+            }
+            Inline::Emphasis(mut c) => {
+                spoiler_inlines(&mut c);
+                out.push(Inline::Emphasis(c));
+            }
+            Inline::Strike(mut c) => {
+                spoiler_inlines(&mut c);
+                out.push(Inline::Strike(c));
+            }
+            Inline::Link { href, mut children } => {
+                spoiler_inlines(&mut children);
+                out.push(Inline::Link { href, children });
+            }
+            other => out.push(other),
+        }
+    }
+    // An unclosed marker is literal text where it stood.
+    if let Some(start) = open {
+        out.insert(start, Inline::Text(SPOILER_MARK.to_string()));
+    }
+    if marked {
+        merge_text_runs(&mut out);
+    }
+    *inlines = out;
+}
+
+/// `text` with each `||spoiler||` replaced by `(spoiler)`, for the places that show
+/// a message as one plain line (notifications, reply quotes, the inbox, the screen
+/// reader's announcement), so a preview never gives the secret away. Pairs markers
+/// left to right over the RAW text (code spans are not special here, which can
+/// only hide more, never less); an unpaired or empty pair stays as it was.
+pub fn hide_spoilers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(open) = rest.find(SPOILER_MARK) {
+        let after = &rest[open + SPOILER_MARK.len()..];
+        match after.find(SPOILER_MARK) {
+            Some(close) if close > 0 => {
+                out.push_str(&rest[..open]);
+                out.push_str("(spoiler)");
+                rest = &after[close + SPOILER_MARK.len()..];
+            }
+            // `||||`: keep it, and carry on after it.
+            Some(_) => {
+                let end = open + SPOILER_MARK.len() * 2;
+                out.push_str(&rest[..end]);
+                rest = &rest[end..];
+            }
+            None => break,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// One `||`: open a spoiler, or close the open one around what came since.
+fn spoiler_marker(out: &mut Vec<Inline>, open: &mut Option<usize>) {
+    match open.take() {
+        None => *open = Some(out.len()),
+        Some(start) => {
+            let hidden = out.split_off(start);
+            if hidden.is_empty() {
+                out.push(Inline::Text(SPOILER_MARK.repeat(2)));
+            } else {
+                out.push(Inline::Spoiler(hidden));
+            }
+        }
+    }
+}
+
+/// Join neighbouring [`Inline::Text`] runs into one (one level, not recursive).
+fn merge_text_runs(inlines: &mut Vec<Inline>) {
+    let mut out: Vec<Inline> = Vec::with_capacity(inlines.len());
+    for inline in std::mem::take(inlines) {
+        match (out.last_mut(), inline) {
+            (Some(Inline::Text(prev)), Inline::Text(next)) => prev.push_str(&next),
+            (_, inline) => out.push(inline),
+        }
+    }
+    *inlines = out;
 }
 
 // ----------------------------------------------------------------------------
@@ -377,6 +530,10 @@ fn resolve_footnote_refs_inlines(
             Inline::Link { href, mut children } => {
                 resolve_footnote_refs_inlines(&mut children, number_of);
                 out.push(Inline::Link { href, children });
+            }
+            Inline::Spoiler(mut c) => {
+                resolve_footnote_refs_inlines(&mut c, number_of);
+                out.push(Inline::Spoiler(c));
             }
             other => out.push(other),
         }
@@ -954,6 +1111,10 @@ fn apply_mentions_inlines(inlines: &mut Vec<Inline>, targets: &[MentionTarget]) 
                 apply_mentions_inlines(&mut children, targets);
                 out.push(Inline::Link { href, children });
             }
+            Inline::Spoiler(mut c) => {
+                apply_mentions_inlines(&mut c, targets);
+                out.push(Inline::Spoiler(c));
+            }
             // Code / Emoji / breaks / an already-split Mention pass through.
             other => out.push(other),
         }
@@ -1091,6 +1252,10 @@ fn apply_custom_emoji_inlines(inlines: &mut Vec<Inline>, targets: &[CustomEmojiT
                 apply_custom_emoji_inlines(&mut children, targets);
                 out.push(Inline::Link { href, children });
             }
+            Inline::Spoiler(mut c) => {
+                apply_custom_emoji_inlines(&mut c, targets);
+                out.push(Inline::Spoiler(c));
+            }
             other => out.push(other),
         }
     }
@@ -1202,6 +1367,113 @@ mod tests {
                 Inline::Text(" bye".into()),
             ]
         );
+    }
+
+    // Discord-style `||spoilers||`: paired per inline level, literal otherwise.
+    #[test]
+    fn spoilers_wrap_what_their_markers_enclose() {
+        let t = |s: &str| Inline::Text(s.into());
+        assert_eq!(
+            para("the end: ||he was a ghost|| ok"),
+            vec![
+                t("the end: "),
+                Inline::Spoiler(vec![t("he was a ghost")]),
+                t(" ok")
+            ]
+        );
+        // Two spoilers on one line, and one wrapping formatting and an emoji.
+        assert_eq!(
+            para("||a|| and ||**b** :rocket:||"),
+            vec![
+                Inline::Spoiler(vec![t("a")]),
+                t(" and "),
+                Inline::Spoiler(vec![
+                    Inline::Strong(vec![t("b")]),
+                    t(" "),
+                    Inline::Emoji("🚀".into()),
+                ]),
+            ]
+        );
+        // Inside formatting: the pair is found at that level.
+        assert_eq!(
+            para("**x ||y||**"),
+            vec![Inline::Strong(vec![t("x "), Inline::Spoiler(vec![t("y")])])]
+        );
+        // A bare link inside a spoiler ends at the marker (`|` ends a url).
+        assert_eq!(
+            para("||https://example.com||"),
+            vec![Inline::Spoiler(vec![Inline::Link {
+                href: "https://example.com".into(),
+                children: vec![t("example.com")],
+            }])]
+        );
+    }
+
+    #[test]
+    fn unpaired_or_empty_spoiler_markers_stay_literal() {
+        let t = |s: &str| Inline::Text(s.into());
+        assert_eq!(para("a || b"), vec![t("a || b")]);
+        assert_eq!(para("||||"), vec![t("||||")]);
+        // Three markers: the first two pair, the third is literal.
+        assert_eq!(
+            para("||a|| b ||c"),
+            vec![Inline::Spoiler(vec![t("a")]), t(" b ||c")]
+        );
+        // Code is never a spoiler, inline or fenced.
+        assert_eq!(para("`||x||`"), vec![Inline::Code("||x||".into())]);
+        assert_eq!(
+            render("```\n||x||\n```"),
+            vec![Block::CodeBlock {
+                lang: None,
+                text: "||x||\n".into()
+            }]
+        );
+        // A message without markers keeps the parser's shape.
+        assert_eq!(para("plain"), vec![t("plain")]);
+    }
+
+    #[test]
+    fn previews_hide_spoilers() {
+        assert_eq!(
+            hide_spoilers("it was ||Bob|| all along"),
+            "it was (spoiler) all along"
+        );
+        assert_eq!(hide_spoilers("||a|| and ||b||"), "(spoiler) and (spoiler)");
+        assert_eq!(hide_spoilers("a || b"), "a || b");
+        assert_eq!(hide_spoilers("|||| x ||y||"), "|||| x (spoiler)");
+        assert_eq!(hide_spoilers("||é|| ünï"), "(spoiler) ünï");
+        assert_eq!(hide_spoilers(""), "");
+    }
+
+    #[test]
+    fn mentions_and_custom_emoji_reach_inside_spoilers() {
+        let mut blocks = render("||hi @Ann :party:||");
+        apply_mentions(
+            &mut blocks,
+            &[MentionTarget {
+                name: "Ann".into(),
+                is_me: false,
+            }],
+        );
+        apply_custom_emoji(
+            &mut blocks,
+            &[CustomEmojiTarget {
+                name: "party".into(),
+                src: "s".into(),
+            }],
+        );
+        let Some(Block::Paragraph(inlines)) = blocks.first() else {
+            panic!("expected a paragraph");
+        };
+        let Some(Inline::Spoiler(inner)) = inlines.first() else {
+            panic!("expected a spoiler, got {inlines:?}");
+        };
+        assert!(inner
+            .iter()
+            .any(|i| matches!(i, Inline::Mention { name, .. } if name == "Ann")));
+        assert!(inner
+            .iter()
+            .any(|i| matches!(i, Inline::CustomEmoji { name, .. } if name == "party")));
     }
 
     // (3) shortcodes inside inline code AND inside a code block are NOT substituted.
@@ -1694,9 +1966,10 @@ mod tests {
             for i in inlines {
                 match i {
                     Inline::FootnoteRef { number, name } => out.push((*number, name.clone())),
-                    Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strike(c) => {
-                        in_inlines(c, out)
-                    }
+                    Inline::Strong(c)
+                    | Inline::Emphasis(c)
+                    | Inline::Strike(c)
+                    | Inline::Spoiler(c) => in_inlines(c, out),
                     Inline::Link { children, .. } => in_inlines(children, out),
                     _ => {}
                 }
@@ -1802,7 +2075,10 @@ mod tests {
                 .iter()
                 .map(|i| match i {
                     Inline::Mention { .. } => 1,
-                    Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strike(c) => in_inlines(c),
+                    Inline::Strong(c)
+                    | Inline::Emphasis(c)
+                    | Inline::Strike(c)
+                    | Inline::Spoiler(c) => in_inlines(c),
                     Inline::Link { children, .. } => in_inlines(children),
                     _ => 0,
                 })
@@ -1867,9 +2143,10 @@ mod tests {
         for inline in inlines {
             match inline {
                 Inline::Text(t) | Inline::Code(t) | Inline::Emoji(t) => out.push_str(t),
-                Inline::Strong(c) | Inline::Emphasis(c) | Inline::Strike(c) => {
-                    collect_inline_text(c, out)
-                }
+                Inline::Strong(c)
+                | Inline::Emphasis(c)
+                | Inline::Strike(c)
+                | Inline::Spoiler(c) => collect_inline_text(c, out),
                 Inline::Link { children, .. } => collect_inline_text(children, out),
                 Inline::Mention { name, .. } => {
                     out.push('@');

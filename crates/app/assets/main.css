@@ -1581,6 +1581,63 @@ select:focus {
 .file-link {
   display: inline-block;
   max-width: 360px;
+  padding: 0;
+  border: 0;
+  background: none;
+  border-radius: 10px;
+  cursor: zoom-in;
+}
+
+/* The full-size image viewer: the picture as large as the window allows, its name,
+   size and actions in one bar under it. */
+.image-viewer-scrim {
+  background: rgba(0, 0, 0, 0.8);
+}
+
+.image-viewer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 48px);
+}
+
+.image-viewer-img {
+  max-width: calc(100vw - 48px);
+  max-height: calc(100vh - 110px);
+  object-fit: contain;
+  border-radius: 6px;
+  min-height: 0;
+}
+
+.image-viewer-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 100%;
+  padding: 6px 8px 6px 12px;
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 0.9286rem;
+}
+
+.image-viewer-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.image-viewer-size {
+  color: var(--text-muted);
+  white-space: nowrap;
+  margin-right: auto;
+}
+
+.image-viewer-bar .btn-ghost {
+  padding: 4px 10px;
 }
 
 .file-image {
@@ -1825,6 +1882,38 @@ select:focus {
 .md-mention.me {
   color: var(--accent-text);
   background: color-mix(in srgb, var(--accent) 30%, transparent);
+}
+
+/* `||spoilers||` (display-only): a solid bar until clicked, then a faint tint so the
+   reader still sees what was hidden. The bar uses --border-strong (>= 3:1 against the
+   page) so it reads as a control in every palette. */
+.md-spoiler {
+  background: var(--border-strong);
+  border-radius: 3px;
+  padding: 0 2px;
+  cursor: pointer;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.md-spoiler:hover {
+  background: var(--text-muted);
+}
+
+.md-spoiler-content {
+  opacity: 0;
+}
+
+.md-spoiler.shown {
+  background: var(--surface-2);
+  cursor: text;
+}
+
+@media (forced-colors: active) {
+  .md-spoiler:not(.shown) {
+    background: CanvasText;
+    forced-color-adjust: none;
+  }
 }
 
 /* GFM footnotes (display-only). A reference is a small superscript `[n]` link; the

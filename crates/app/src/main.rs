@@ -329,6 +329,8 @@ fn App() -> Element {
         profile_card: use_signal(|| None),
         space_menu: use_signal(|| None),
         user_menu: use_signal(|| None),
+        drafts: use_signal(HashMap::new),
+        image_viewer: use_signal(|| None),
         invite: use_signal(|| None),
         space_settings: use_signal(|| None),
         roles_modal: use_signal(|| None),
@@ -2653,6 +2655,9 @@ fn Shell() -> Element {
         if ui.react_picker.read().is_some() {
             ReactPickerOverlay {}
         }
+        if ui.image_viewer.read().is_some() {
+            ImageViewer {}
+        }
         if *ui.mention_inbox.read() {
             inbox::Inbox {}
         }
@@ -4918,7 +4923,7 @@ fn line_body_snippet(body: &LineBody) -> String {
 fn post_snippet(text: &str, attachments: &[FileRef]) -> String {
     match attachments.first() {
         Some(file) if text.trim().is_empty() => format!("📄 {}", file.name),
-        _ => text.to_string(),
+        _ => render::markdown::hide_spoilers(text),
     }
 }
 
@@ -5455,7 +5460,7 @@ fn Feed() -> Element {
                 if dm.is_some() {
                     direct::RequestNote { space: space.clone() }
                 }
-                Composer { space }
+                Composer { space, channel }
             }
         }
     }
@@ -6445,8 +6450,14 @@ fn FileAttachment(space: SpaceId, id: MessageId, file: FileRef) -> Element {
         if file.is_image() && file.size <= file_asset::MAX_UNRANGED_READ_BYTES && !preview_failed()
         {
             let src = file_asset::file_src(&hash, &file.mime, file.size);
+            let open = file.clone();
             return rsx! {
-                a { class: "file-link", href: "{src}", download: "{file.name}", title: "{file.name}",
+                button {
+                    class: "file-link",
+                    title: "{file.name}",
+                    "aria-label": "Open image {file.name}",
+                    "aria-haspopup": "dialog",
+                    onclick: move |_| ui.image_viewer.clone().set(Some(open.clone())),
                     img {
                         class: "file-image",
                         src: "{src}",
@@ -6618,9 +6629,16 @@ async fn send_attachment(
 }
 
 #[component]
-fn Composer(space: SpaceId) -> Element {
+fn Composer(space: SpaceId, channel: ChannelId) -> Element {
     let ui = use_context::<Ui>();
-    let mut draft = use_signal(String::new);
+    // The text being written, kept PER CHANNEL (Discord-style): switching channels
+    // stashes it in `ui.drafts` and brings back the other channel's. The component
+    // stays mounted across a switch (so a focused message box keeps its focus); the
+    // effect below swaps the text when the channel changes.
+    let mut draft_for = use_signal(|| (space.clone(), channel));
+    let saved = ui.drafts.peek().get(&(space.clone(), channel)).cloned();
+    let (saved_text, saved_mentions) = saved.map(|d| (d.text, d.mentions)).unwrap_or_default();
+    let mut draft = use_signal(move || saved_text);
     // Composer autocomplete state, local to this composer. ONE menu serves both the
     // `@` (members) and `:` (emoji) triggers. `menu_open` is only ever true with ≥1
     // candidate (an empty filter closes it), so the keyboard handler can assume a
@@ -6629,7 +6647,7 @@ fn Composer(space: SpaceId) -> Element {
     let mut menu_open = use_signal(|| false);
     let mut candidates = use_signal(Vec::<AcItem>::new);
     let mut selected_idx = use_signal(|| 0usize);
-    let mut inserted_mentions = use_signal(Vec::<(String, IdentityId)>::new);
+    let mut inserted_mentions = use_signal(move || saved_mentions);
     // The textarea caret as a BYTE index into the draft (#87), kept in sync with the
     // webview's `selectionStart` (converted from UTF-16) on input/keyup/click/select.
     // Feeds the caret-aware autocomplete so a trigger fires AROUND the caret, not only
@@ -6637,6 +6655,34 @@ fn Composer(space: SpaceId) -> Element {
     let mut caret_pos = use_signal(|| 0usize);
     // The "+" menu (upload a file, create a poll).
     let mut plus_open = use_signal(|| false);
+    // Another channel (or space) came into view: show its saved draft.
+    use_effect(use_reactive!(|space, channel| {
+        let key = (space, channel);
+        if *draft_for.peek() == key {
+            return;
+        }
+        let saved = ui.drafts.peek().get(&key).cloned().unwrap_or_default();
+        draft_for.set(key);
+        menu_open.set(false);
+        plus_open.set(false);
+        inserted_mentions.set(saved.mentions);
+        caret_pos.set(saved.text.len());
+        draft.set(saved.text);
+    }));
+    // Keep the shown channel's draft saved as it changes (an empty one is dropped).
+    use_effect(move || {
+        let text = draft();
+        let mentions = inserted_mentions();
+        let key = draft_for.peek().clone();
+        let mut drafts = ui.drafts;
+        if text.is_empty() {
+            if drafts.peek().contains_key(&key) {
+                drafts.write().remove(&key);
+            }
+        } else {
+            drafts.write().insert(key, ChannelDraft { text, mentions });
+        }
+    });
     // The roster source for autocomplete (the composer's own space). One clone per
     // async consumer (the typing path moves one in; the caret listener the other).
     let roster_space = space.clone();
@@ -7545,6 +7591,50 @@ fn AddSpaceModal() -> Element {
 // ============================================================================
 // Click-to-view peer profile card
 // ============================================================================
+
+/// A picture from a message at full size (Discord-style), over a dimmed window:
+/// Save… streams it to disk like the file card; a click outside the picture,
+/// Close or Escape closes it, and focus returns to the picture in the feed.
+#[component]
+fn ImageViewer() -> Element {
+    let ui = use_context::<Ui>();
+    let Some(file) = ui.image_viewer.read().clone() else {
+        return rsx! {};
+    };
+    let src = file_asset::file_src(&file.hash, &file.mime, file.size);
+    let size = profile::human_size(file.size);
+    let close = move |_| ui.image_viewer.clone().set(None);
+    let (save_hash, save_name, save_size) = (file.hash, file.name.clone(), file.size);
+    rsx! {
+        div { class: "modal-scrim image-viewer-scrim", onclick: close,
+            div {
+                class: "image-viewer",
+                id: "image-viewer",
+                role: "dialog",
+                "aria-modal": "true",
+                "aria-label": "{file.name}",
+                onclick: move |e| e.stop_propagation(),
+                onkeydown: move |e| {
+                    if a11y::is_escape(&e) {
+                        ui.image_viewer.clone().set(None);
+                    }
+                },
+                a11y::FocusScope { id: "image-viewer", kind: a11y::ScopeKind::Dialog }
+                img { class: "image-viewer-img", src: "{src}", alt: "{file.name}" }
+                div { class: "image-viewer-bar",
+                    span { class: "image-viewer-name", title: "{file.name}", "{file.name}" }
+                    span { class: "image-viewer-size", "{size}" }
+                    button {
+                        class: "btn-ghost",
+                        onclick: move |_| save_file_to_disk(ui, save_hash, save_name.clone(), save_size),
+                        "Save…"
+                    }
+                    button { class: "btn-ghost", title: "Close (Esc)", onclick: close, "Close" }
+                }
+            }
+        }
+    }
+}
 
 /// The click-to-view profile card. Renders from the live `profiles` map, so it
 /// fills in/updates in place as `ProfileUpdated` / `AvatarUpdated` arrive; shows a

@@ -1054,6 +1054,9 @@ that still binds new work:
   **tables** (`Block::Table { aligns, head, rows }` + per-column `Align`) and read-only **task
   lists** (`Inline::TaskMarker(bool)` → a disabled checkbox); footnotes stay deferred (#18). Any
   new markdown feature MUST keep the transform TOTAL and the view element-only.
+  Discord-style `||spoilers||` are `Inline::Spoiler` (paired per inline level by
+  `apply_spoilers`; the hidden content is `inert` until clicked), and every one-line preview
+  (notification, reply quote, inbox, screen-reader announcement) goes through `hide_spoilers`.
 - **Channel gossip topics are KEYED by a per-channel random secret (#105).** `transport::space_topic`
   = `BLAKE3-keyed(TopicKey, "harmony-space-topic:v3\0" ‖ space id)` — never derive a topic from
   the id alone. The founder's runner mints the 32-byte `TopicKey` (OS RNG) on create; it is persisted via
