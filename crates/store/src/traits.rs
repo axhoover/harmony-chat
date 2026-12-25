@@ -352,6 +352,14 @@ pub enum MembershipSlot {
     /// after the space is forgotten (leaving never deletes it), so a member who
     /// was away too long to get the deleting commit can still learn of it.
     Tombstone = 5,
+    /// The engine's record of the ops this device SENT in a space
+    /// (docs/sync-model.md D4/D5): its last op sequence number, the ops not yet
+    /// held by every device that needs them, and the epoch each roster device was
+    /// seated in. Leaving keeps the sequence number, so a rejoin never reuses one.
+    DeliveryOut = 6,
+    /// The engine's record of which numbered ops of each device this device HOLDS
+    /// in a space (docs/sync-model.md D4): what its acknowledgements say.
+    DeliveryIn = 7,
 }
 
 impl MembershipSlot {

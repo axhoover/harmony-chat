@@ -3,6 +3,7 @@
 //! ```text
 //! frame    = FRAME_VERSION ‖ postcard(AppEnvelope { kind: u32, body: Vec<u8> })
 //! KIND_CHAT body = postcard(WireMessage { time, lifetime_ms, content_kind: u32, content_body })
+//! KIND_OP   body = postcard(NumberedOp { seq, wire: WireMessage })   (protocol 30)
 //! ```
 //!
 //! One path for every logged message: the content travels as a `(content_kind,
@@ -41,6 +42,20 @@ pub(super) struct AppEnvelope {
 pub(super) const KIND_CHAT: u32 = 0; // body = postcard(WireMessage)
 pub(super) const KIND_PROFILE: u32 = 1; // body = postcard(ProfileRecord)
 pub(super) const KIND_ACCOUNT: u32 = 2; // body = postcard(AccountAnnounce)
+/// A logged op with its sender's per-device sequence number (protocol 30,
+/// docs/sync-model.md D4): body = postcard(NumberedOp). Every chat op is sent
+/// this way; a [`KIND_CHAT`] frame still decodes, unnumbered.
+pub(super) const KIND_OP: u32 = 8;
+
+/// A logged op as it travels since protocol 30: the [`WireMessage`] plus the
+/// sending DEVICE's own sequence number for it in this space (from 1), so every
+/// holder names the op the same way and a receiver sees a gap in a device's
+/// numbering. A resent op keeps its number.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct NumberedOp {
+    pub(super) seq: u64,
+    pub(super) wire: WireMessage,
+}
 
 /// The wire form of a logged chat [`Message`]. Only the fields the receiver cannot
 /// derive travel: the author is the MLS sender, the space is the arrival group,
@@ -211,6 +226,15 @@ pub(super) fn message_id_raw(
 /// [`WireMessage`] fields; a [`Content::Unknown`] placeholder is refused, because
 /// only its original author can vouch for its bytes.
 pub(super) fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineError> {
+    encode_numbered(payload, None)
+}
+
+/// [`encode_payload`], sending a chat message with `seq` (our per-device op
+/// number in the space) as a [`KIND_OP`] frame when one is given.
+pub(super) fn encode_numbered(
+    payload: &AppPayload,
+    seq: Option<u64>,
+) -> Result<Vec<u8>, EngineError> {
     let (kind, body) = match payload {
         AppPayload::Chat(message) => {
             if let Content::Unknown { kind, .. } = &message.content {
@@ -223,7 +247,10 @@ pub(super) fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineErro
                 content_kind,
                 content_body,
             };
-            (KIND_CHAT, postcard_body(&wire)?)
+            match seq {
+                Some(seq) => (KIND_OP, postcard_body(&NumberedOp { seq, wire })?),
+                None => (KIND_CHAT, postcard_body(&wire)?),
+            }
         }
         AppPayload::Profile(record) => (KIND_PROFILE, postcard_body(record)?),
         AppPayload::Account(announce) => (KIND_ACCOUNT, postcard_body(announce)?),
@@ -254,6 +281,7 @@ pub(super) struct FrameOrigin<'a> {
     pub(super) sender: &'a IdentityId,
 }
 
+#[cfg(test)]
 /// Inverse of [`encode_payload`]:
 /// - `Ok(Some(_))`: a kind we know, decoded. A chat message is rebuilt with the
 ///   author and space from `origin` and its id computed from the received bytes.
@@ -267,6 +295,15 @@ pub(super) fn decode_payload(
     bytes: &[u8],
     origin: FrameOrigin<'_>,
 ) -> Result<Option<AppPayload>, EngineError> {
+    Ok(decode_numbered(bytes, origin)?.map(|(payload, _)| payload))
+}
+
+/// [`decode_payload`] that also returns a chat op's per-device sequence number
+/// ([`KIND_OP`]; `None` for every other frame).
+pub(super) fn decode_numbered(
+    bytes: &[u8],
+    origin: FrameOrigin<'_>,
+) -> Result<Option<(AppPayload, Option<u64>)>, EngineError> {
     let envelope: AppEnvelope = match bytes.split_first() {
         Some((&FRAME_VERSION, frame)) => decode_body(frame)?,
         Some((&version, _)) => {
@@ -277,9 +314,21 @@ pub(super) fn decode_payload(
         None => return Err(EngineError::Serialization("empty app frame".into())),
     };
     let body = &envelope.body;
-    let payload = match envelope.kind {
-        KIND_CHAT => {
-            let wire: WireMessage = decode_body(body)?;
+    let (wire, seq) = match envelope.kind {
+        KIND_CHAT => (decode_body::<WireMessage>(body)?, None),
+        KIND_OP => {
+            let op: NumberedOp = decode_body(body)?;
+            if op.seq == 0 {
+                return Err(EngineError::Serialization("op numbered 0".into()));
+            }
+            (op.wire, Some(op.seq))
+        }
+        KIND_PROFILE => return Ok(Some((AppPayload::Profile(decode_body(body)?), None))),
+        KIND_ACCOUNT => return Ok(Some((AppPayload::Account(decode_body(body)?), None))),
+        _ => return Ok(None),
+    };
+    let payload = {
+        {
             let id = message_id_raw(
                 origin.sender,
                 origin.space,
@@ -296,11 +345,8 @@ pub(super) fn decode_payload(
                 lifetime_ms: wire.lifetime_ms,
             })
         }
-        KIND_PROFILE => AppPayload::Profile(decode_body(body)?),
-        KIND_ACCOUNT => AppPayload::Account(decode_body(body)?),
-        _ => return Ok(None),
     };
-    Ok(Some(payload))
+    Ok(Some((payload, seq)))
 }
 
 /// Whether `bytes` is an account-record frame, without decoding its body. The
@@ -330,6 +376,7 @@ pub(super) mod signal_kinds {
     pub(in crate::engine) const STATE: u32 = 5; // postcard(MemberState)
     pub(in crate::engine) const WATCHING: u32 = 6; // postcard(WatchBeat), protocol v27
     pub(in crate::engine) const REACH: u32 = 7; // postcard(MediaReach), protocol v29
+    pub(in crate::engine) const ACK: u32 = 8; // postcard(AckBeat), protocol 30
 }
 
 /// Encode a [`Signal`] into the body the signal lane seals.
@@ -340,6 +387,7 @@ pub(super) fn encode_signal(signal: &Signal) -> Result<Vec<u8>, EngineError> {
         Signal::Typing(beat) => (k::TYPING, postcard_body(beat)?),
         Signal::Watching(beat) => (k::WATCHING, postcard_body(beat)?),
         Signal::Reach(reach) => (k::REACH, postcard_body(reach)?),
+        Signal::Ack(beat) => (k::ACK, postcard_body(beat)?),
     };
     let frame = postcard_body(&AppEnvelope { kind, body })?;
     let mut out = Vec::with_capacity(1 + frame.len());
@@ -362,6 +410,7 @@ pub(super) fn decode_signal(bytes: &[u8]) -> Result<Option<Signal>, EngineError>
         k::TYPING => Signal::Typing(decode_body(body)?),
         k::WATCHING => Signal::Watching(decode_body(body)?),
         k::REACH => Signal::Reach(decode_body(body)?),
+        k::ACK => Signal::Ack(decode_body(body)?),
         _ => return Ok(None),
     }))
 }

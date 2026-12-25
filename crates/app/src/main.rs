@@ -1327,8 +1327,17 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 ensure_space_listed(ui, &space);
             }
             EngineEvent::MessageSent { message, .. } => {
-                // Reached a live overlay: clear the pending state -> normal text.
-                ui.send_status.write().remove(&message);
+                // Handed on (a live overlay or the relay took it): clear the
+                // pending state -> normal text. A "received" mark stays.
+                let mut statuses = ui.send_status.write();
+                if statuses.get(&message) != Some(&SendStatus::Received) {
+                    statuses.remove(&message);
+                }
+            }
+            EngineEvent::MessageDelivered { message, .. } => {
+                // Another device acknowledged it (D5): mark it received, over any
+                // earlier "not sent" (F5).
+                ui.send_status.write().insert(message, SendStatus::Received);
             }
             EngineEvent::MessageSendFailed {
                 space,
@@ -1348,6 +1357,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                          message once it does."
                             .to_string(),
                     );
+                }
+                // A receipt already came in: the failure is stale (F5).
+                if ui.send_status.peek().get(&message) == Some(&SendStatus::Received) {
+                    return;
                 }
                 ui.send_status.write().insert(message, SendStatus::Failed);
                 a11y::announce(ui, a11y::Announcement::urgent("Message not sent"));
@@ -1497,6 +1510,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // reflect the new epoch; re-originating is a deliberate user act.
                 tracing::info!(?space, "a local commit lost its epoch");
                 refresh_epoch(ui, &session.handle, &space).await;
+            }
+            EngineEvent::GapDetected { space } => {
+                // The engine already asked for the missing ops (D4).
+                tracing::debug!(?space, "missing ops detected; catching up");
             }
             EngineEvent::BehindDetected {
                 space,
@@ -5761,8 +5778,8 @@ fn MsgLine(
         Some(SendStatus::Sending | SendStatus::Waiting) => "msg-line sending",
         Some(SendStatus::Failed) if path.failure_is_a_wait() => "msg-line sending",
         Some(SendStatus::Failed) => "msg-line failed",
-        None if mentions_me => "msg-line mentioned-me",
-        None => "msg-line",
+        Some(SendStatus::Received) | None if mentions_me => "msg-line mentioned-me",
+        Some(SendStatus::Received) | None => "msg-line",
     };
     // This line's own jump anchor (a reply elsewhere scrolls here).
     let anchor = msg_anchor(&id);
@@ -5889,6 +5906,15 @@ fn MsgLine(
                 }
             }
             match send {
+                // D5: another device has it. A quiet check, named for screen readers.
+                Some(SendStatus::Received) => rsx! {
+                    span {
+                        class: "msg-tag received",
+                        title: "Received: another device in this space has it.",
+                        Icon { name: IconName::Check, size: 12 }
+                        span { class: "sr-only", "Received" }
+                    }
+                },
                 // R8: say where the message is, in peer-to-peer terms. With no server,
                 // "sending…" can last hours, which reads as broken.
                 Some(SendStatus::Waiting) => rsx! {

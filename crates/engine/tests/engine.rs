@@ -114,6 +114,16 @@ fn first_welcome(step: &EngineStep) -> Vec<u8> {
 }
 
 /// The first `MessageReceived` event's (author, text).
+/// The outbound frames of `step` other than signal-lane beats (acknowledgements
+/// go out on every tick, docs/sync-model.md D5).
+fn non_signal(step: &EngineStep) -> Vec<&harmony_engine::Outbound> {
+    const TAG_SIGNAL: u8 = 0x02;
+    step.outbound()
+        .into_iter()
+        .filter(|o| o.frame.first() != Some(&TAG_SIGNAL))
+        .collect()
+}
+
 fn received(step: &EngineStep) -> Option<(&IdentityId, &str)> {
     step.events.iter().find_map(|e| match e {
         EngineEvent::MessageReceived(Message {
@@ -3130,7 +3140,9 @@ fn resend_re_encrypts_at_the_current_epoch() {
         .send_op(&ch, Content::Post(Post::text("msg")), None, 5_000)
         .expect("send");
     let id = first_received_id(&sent);
-    deliver_all(&sent, &mut b, &a.id, 5_000); // B has "msg" at epoch 1
+    // The epoch-1 frame never reaches B (a resend of an op B already holds is
+    // not surfaced again, docs/sync-model.md D4).
+    let _lost = sent;
 
     // Advance BOTH to epoch 2 via an uncontested self-update.
     let upd = a.engine.self_update(&ch, 6_000).expect("self update");
@@ -4096,7 +4108,7 @@ fn deferred_send_is_never_flushed_at_a_stale_epoch_by_a_tick() {
         .tick(10_100 + 10 * 60_000)
         .expect("a far-future tick");
     assert!(
-        ticked.outbound().is_empty(),
+        non_signal(&ticked).is_empty(),
         "a tick must NOT flush a deferred send at a stale epoch (no silent data loss)"
     );
     assert!(
@@ -5305,7 +5317,7 @@ fn restart_mid_commit_resumes_the_staged_commit() {
     // First tick: re-broadcast, settle window restarted (a tick far past the ORIGINAL
     // issue time must not finalize it — we could not hear competitors while down).
     let rearmed = b.engine.tick(60_000).expect("first tick");
-    assert_eq!(rearmed.outbound().len(), 1, "the commit is re-broadcast");
+    assert_eq!(non_signal(&rearmed).len(), 1, "the commit is re-broadcast");
     assert!(
         b.engine.has_pending_commit(&ch),
         "not finalized on the re-arm tick"
@@ -5961,7 +5973,7 @@ fn a_commit_over_the_carrier_limit_is_rolled_back_with_a_typed_error() {
     }
     // A tick long after does not finalize anything either.
     let step = alice.engine.tick(100_000).expect("tick");
-    assert!(step.outbound().is_empty());
+    assert!(non_signal(&step).is_empty());
     assert_eq!(alice.engine.epoch(&ch), epoch);
 
     // The space still works: chat goes out at the unchanged epoch.
