@@ -130,8 +130,11 @@ impl<S: EngineStore> Engine<S> {
                     // there is no competitor to wait for: finalize at the next
                     // tick instead of making the founder wait out the window.
                     let alone = a.group.group_size() == 1;
-                    (alone || now_ms.saturating_sub(p.issued_at_ms) >= settle)
-                        .then(|| space.clone())
+                    // With the relay folder sequencing commits (D2) only the
+                    // folder finalizes our commit, never the timer.
+                    let timed = !self.sequenced.contains(space)
+                        && now_ms.saturating_sub(p.issued_at_ms) >= settle;
+                    (alone || timed).then(|| space.clone())
                 }),
                 SpaceEntry::Joining(_) => None,
             })
@@ -287,6 +290,7 @@ impl<S: EngineStore> Engine<S> {
         // Phase 1 — drive crypto (and, on a conflict, the resolver) under the
         // space borrow; reduce the outcome to an owned `LiveAction`. Also surface the
         // frame's cleartext epoch (if readable) so phase 2 can advance `witnessed_epoch`.
+        let sequenced = self.sequenced.contains(space);
         let (action, witnessed) = {
             let active = match self.spaces.get_mut(space) {
                 Some(SpaceEntry::Active(a)) => a,
@@ -348,6 +352,12 @@ impl<S: EngineStore> Engine<S> {
                 Some(meta) if meta.epoch > local_epoch => LiveAction::Behind {
                     target_epoch: meta.epoch,
                 },
+                // The relay folder sequences this space's commits (D2): one that
+                // came any other way is left for the folder to decide, so every
+                // folder reader applies the same winner.
+                Some(ref meta) if sequenced && meta.is_commit && source != FrameSource::Depot => {
+                    LiveAction::Nothing
+                }
                 // PASSIVE same-epoch settle buffer (HIGH-1): a foreign COMMIT FOR our
                 // CURRENT epoch, arriving LIVE while we hold NO pending commit of our
                 // own, is BUFFERED — not applied — so the settle resolve can pick the
@@ -400,11 +410,17 @@ impl<S: EngineStore> Engine<S> {
                         // BLAKE3 tie-break converges every peer onto the same winner.
                         let pending = active.pending.take();
                         let local = pending.as_ref().map(|p| p.commit_bytes.clone());
-                        let outcome = resolve_epoch(
-                            &mut active.group,
-                            local,
-                            core::slice::from_ref(&foreign_commit),
-                        )?;
+                        // A winner the relay folder chose (D2) is adopted
+                        // whatever the hashes: every folder reader takes it.
+                        let outcome = if source == FrameSource::Depot && sequenced {
+                            harmony_relay::adopt_sequenced(&mut active.group, &foreign_commit)?
+                        } else {
+                            resolve_epoch(
+                                &mut active.group,
+                                local,
+                                core::slice::from_ref(&foreign_commit),
+                            )?
+                        };
                         match (outcome, pending) {
                             (Outcome::LocalWon, Some(p)) => LiveAction::Won {
                                 invitee: welcome_invitee(&p.intent),
@@ -470,11 +486,14 @@ impl<S: EngineStore> Engine<S> {
                     // the very commit we hold staged, a peer buffered it, and peers buffer
                     // a commit only once they APPLIED it (the winner, never a loser or a
                     // still-settling competitor), so the network has it: finalize.
+                    // From the relay FOLDER it is handed back only while the folder
+                    // sequences commits (D2), and only as that epoch's winner.
                     // Anything else (a live echo proves nothing; or we no longer hold it:
                     // a corrupt-store discard, a superseded attempt) is a benign skip;
                     // never abort a catch-up batch over it.
                     Err(CryptoError::OwnCommit) => {
-                        if matches!(source, FrameSource::CatchUp)
+                        if (source == FrameSource::CatchUp
+                            || (source == FrameSource::Depot && sequenced))
                             && active
                                 .pending
                                 .as_ref()
@@ -785,8 +804,9 @@ pub(super) enum FrameSource {
     CatchUp,
     /// A frame read from the space's depot (`Engine::apply_depot_frames`). Like
     /// `CatchUp` it is applied at once (the depot path picks an epoch's winning
-    /// commit itself), but our OWN commit read back proves nothing: we uploaded
-    /// it ourselves, before anyone applied it.
+    /// commit itself). A reader never fetches its own files; the runner hands our
+    /// own commit back only while the folder sequences commits (D2), and the
+    /// depot path applies it only as the epoch's winner, so it finalizes then.
     Depot,
 }
 

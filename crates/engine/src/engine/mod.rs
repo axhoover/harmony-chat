@@ -668,6 +668,11 @@ pub struct Engine<S> {
     /// Test-only: a role table this engine BELIEVES instead of the space's agreed
     /// one, to play a modified client (`override_role_table_for_test`).
     role_overrides: HashMap<SpaceId, harmony_core_types::RoleTable>,
+    /// Spaces whose relay folder SEQUENCES commits right now (docs/sync-model.md
+    /// D2, [`Engine::set_commit_sequencer`]): commits are applied only as the
+    /// folder decides, never from gossip or catch-up, and our own commit is
+    /// final only when the folder picks it.
+    sequenced: HashSet<SpaceId>,
     /// The HIGHEST MLS epoch we have WITNESSED on an inbound frame's cleartext framing
     /// for a space, folded up ONLY for values within [`EPOCH_BEHIND_LOOKAHEAD`] of our
     /// current epoch (SECURITY engine-1 — a crafted/unreachable cleartext epoch is NOT
@@ -885,6 +890,7 @@ impl<S: EngineStore> Engine<S> {
             last_expiry_sweep_ms: 0,
             pending_sends: HashMap::new(),
             role_overrides: HashMap::new(),
+            sequenced: HashSet::new(),
             witnessed_epoch: HashMap::new(),
             sync_emitted: HashMap::new(),
             available_files: HashSet::new(),

@@ -1119,7 +1119,9 @@ impl LoopState {
         // join that is due, and redeliver each due undelivered Welcome.
         self.pump_joins(engine).await;
         self.pump_mailbox(engine);
-        // Relays: start a due exchange with each space's depot (detached).
+        // Relays: which spaces' folders sequence commits (D2), then start a due
+        // exchange with each space's depot (detached).
+        self.sync_commit_sequencers(engine);
         self.pump_depots(engine);
         self.pump_depot_media(engine);
         // Space icons other members set that we do not hold yet.

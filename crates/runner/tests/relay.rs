@@ -264,7 +264,7 @@ async fn space_with_relay(
 /// from the relay alone; and B's reply reaches A the same way.
 #[tokio::test]
 async fn members_never_online_together_exchange_messages_through_the_relay() {
-    let relay = Arc::new(MemoryBackend::new());
+    let relay = Arc::new(MemoryBackend::with_real_clock());
     let (ch, a, mut a_events, b, b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
     drop(b_events);
     let b_identity = b.id.clone();
@@ -392,7 +392,7 @@ impl DepotBackend for StallsAfterUpload {
 /// "Waiting for a peer" well after it had been delivered.
 #[tokio::test]
 async fn a_lone_members_post_is_sent_once_its_upload_lands() {
-    let memory = Arc::new(MemoryBackend::new());
+    let memory = Arc::new(MemoryBackend::with_real_clock());
     let relay = Arc::new(StallsAfterUpload {
         inner: Arc::clone(&memory),
         armed: false.into(),
@@ -454,7 +454,7 @@ async fn a_lone_members_post_is_sent_once_its_upload_lands() {
 /// refuses it, and so does a link started from a context that names it anyway.
 #[tokio::test]
 async fn a_folder_with_other_files_is_refused() {
-    let relay = Arc::new(MemoryBackend::new());
+    let relay = Arc::new(MemoryBackend::with_real_clock());
     relay.plant("FreeTube/playlists.db", b"private");
     let ch = SpaceId::from_label("refused");
     let a = spawn_peer("alice", &relay).await;
@@ -504,7 +504,7 @@ async fn a_folder_with_other_files_is_refused() {
 /// gossip, and the relay catches up once it is back.
 #[tokio::test]
 async fn with_peers_a_relay_outage_falls_back_to_gossip() {
-    let relay = Arc::new(MemoryBackend::new());
+    let relay = Arc::new(MemoryBackend::with_real_clock());
     let (ch, a, mut a_events, b, mut b_events) =
         space_with_relay(&relay, DepotMode::DepotAndPeers).await;
     relay.set_down(true);
@@ -545,8 +545,10 @@ async fn with_peers_a_relay_outage_falls_back_to_gossip() {
 /// and then decrypts the post.
 #[tokio::test]
 async fn a_commit_and_the_posts_after_it_arrive_in_order_through_the_relay() {
-    let relay = Arc::new(MemoryBackend::new());
-    relay.set_now(1_000_000);
+    // The relay's clock is the real one: A's rename is final once the folder's
+    // commit window has closed on it (docs/sync-model.md D2), and has closed
+    // long before B comes back.
+    let relay = Arc::new(MemoryBackend::with_real_clock());
     let (ch, a, mut a_events, b, b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
     drop(b_events);
     let mut a = Some(a);
@@ -579,8 +581,7 @@ async fn a_commit_and_the_posts_after_it_arrive_in_order_through_the_relay() {
     .await;
     let _ = stop(&mut a).await;
 
-    // The relay's clock moves past the commit window; B comes back alone.
-    relay.set_now(1_000_000 + 60_000);
+    // B comes back alone.
     let b2 = restart(b_off, &relay).await;
     let mut b_events = b2.handle.events().expect("b2 events");
     wait_for(&mut b_events, "B applied the rename from the relay", |e| {
@@ -602,7 +603,7 @@ async fn a_commit_and_the_posts_after_it_arrive_in_order_through_the_relay() {
 /// client writes, and the message then lands and is read.
 #[tokio::test]
 async fn a_full_relay_refuses_uploads_until_pruning_makes_room() {
-    let relay = Arc::new(MemoryBackend::new());
+    let relay = Arc::new(MemoryBackend::with_real_clock());
     let (ch, a, _a_events, b, mut b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
     // A tighter cap than the default.
     a.handle
@@ -691,7 +692,7 @@ async fn a_newcomer_joins_through_the_relay_while_nobody_is_online() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
         .try_init();
-    let relay = Arc::new(MemoryBackend::new());
+    let relay = Arc::new(MemoryBackend::with_real_clock());
     let (ch, a, mut a_events, b, b_events) =
         space_with_relay(&relay, DepotMode::DepotAndPeers).await;
     drop(b_events);
@@ -827,7 +828,7 @@ async fn an_approval_invite_through_the_relay_with_two_members_scanning() {
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .with_test_writer()
         .try_init();
-    let relay = Arc::new(MemoryBackend::new());
+    let relay = Arc::new(MemoryBackend::with_real_clock());
     // The relay's clock runs (commits read from it apply once its commit window
     // has passed by the SERVER's clock).
     let clock = {
@@ -1159,7 +1160,7 @@ fn media_files(relay: &MemoryBackend) -> Vec<String> {
 /// is readable without the space's key.
 #[tokio::test]
 async fn an_offline_member_gets_a_file_from_the_relay() {
-    let relay = Arc::new(MemoryBackend::new());
+    let relay = Arc::new(MemoryBackend::with_real_clock());
     let (ch, a, mut a_events, b, b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
     drop(b_events);
     let mut a = Some(a);
@@ -1225,7 +1226,7 @@ async fn an_offline_member_gets_a_file_from_the_relay() {
 /// is deleted from the relay, and the post itself still arrives.
 #[tokio::test]
 async fn a_damaged_buffered_file_is_refused_and_deleted() {
-    let relay = Arc::new(MemoryBackend::new());
+    let relay = Arc::new(MemoryBackend::with_real_clock());
     let (ch, a, mut a_events, b, b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
     drop(b_events);
     let mut a = Some(a);
@@ -1292,7 +1293,7 @@ async fn a_damaged_buffered_file_is_refused_and_deleted() {
 #[tokio::test]
 async fn a_direct_conversation_uses_the_shared_relay_while_nobody_is_online() {
     use harmony_runner::DirectStatus;
-    let relay = Arc::new(MemoryBackend::new());
+    let relay = Arc::new(MemoryBackend::with_real_clock());
     let (_ch, a, mut a_events, b, mut b_events) =
         space_with_relay(&relay, DepotMode::DepotOnly).await;
     let dm = a.handle.start_direct(b.id.clone()).await.expect("start");
@@ -1422,7 +1423,7 @@ async fn a_direct_conversation_uses_the_shared_relay_while_nobody_is_online() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_through_the_relay_is_reported_sent() {
     use harmony_runner::DirectStatus;
-    let relay = Arc::new(MemoryBackend::new());
+    let relay = Arc::new(MemoryBackend::with_real_clock());
     let (_ch, a, mut a_events, b, _b_events) = space_with_relay(&relay, DepotMode::DepotOnly).await;
     let mut b = Some(b);
     let b_off = stop(&mut b).await;

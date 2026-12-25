@@ -86,6 +86,8 @@ struct MemoryState {
 pub struct MemoryBackend {
     state: Mutex<MemoryState>,
     now_ms: AtomicU64,
+    /// Follow the real clock instead of `now_ms` (until [`Self::set_now`]).
+    real_clock: std::sync::atomic::AtomicBool,
     /// When set, every operation fails with `Network` (a relay that is down).
     down: std::sync::atomic::AtomicBool,
 }
@@ -103,9 +105,29 @@ impl MemoryBackend {
         Self::default()
     }
 
-    /// Set the server clock.
+    /// A backend whose clock is the real one (so a commit's window closes by
+    /// itself, as on a real server), until [`Self::set_now`] fixes it.
+    pub fn with_real_clock() -> Self {
+        let backend = Self::default();
+        backend.real_clock.store(true, Ordering::SeqCst);
+        backend
+    }
+
+    /// Set the server clock (and stop following the real one).
     pub fn set_now(&self, now_ms: u64) {
+        self.real_clock.store(false, Ordering::SeqCst);
         self.now_ms.store(now_ms, Ordering::SeqCst);
+    }
+
+    fn now(&self) -> u64 {
+        if self.real_clock.load(Ordering::SeqCst) {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0)
+        } else {
+            self.now_ms.load(Ordering::SeqCst)
+        }
     }
 
     /// Take the server down (every operation fails) or bring it back.
@@ -120,7 +142,7 @@ impl MemoryBackend {
 
     /// Put a file straight in (creating its folders), for tests.
     pub fn plant(&self, path: &str, bytes: &[u8]) {
-        let now = self.now_ms.load(Ordering::SeqCst);
+        let now = self.now();
         let mut state = self.lock();
         let mut dir = parent_of(path);
         while !dir.is_empty() {
@@ -142,7 +164,7 @@ impl MemoryBackend {
         if self.down.load(Ordering::SeqCst) {
             return Err(BackendError::Network("down".into()));
         }
-        Ok(self.now_ms.load(Ordering::SeqCst))
+        Ok(self.now())
     }
 
     fn dir_exists(state: &MemoryState, dir: &str) -> bool {
