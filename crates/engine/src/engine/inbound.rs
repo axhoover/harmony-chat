@@ -74,6 +74,31 @@ impl<S: EngineStore> Engine<S> {
         self.batched(|engine| engine.tick_unbatched(now_ms))
     }
 
+    /// Drop the previous epoch's keys of every space whose current epoch this
+    /// device has seen for [`harmony_crypto::PAST_EPOCH_KEEP_MS`] (docs/sync-model.md
+    /// D1). Memory only: nothing is written.
+    fn forget_old_past_epochs(&mut self, now_ms: u64) {
+        for entry in self.spaces.values_mut() {
+            let SpaceEntry::Active(active) = entry else {
+                continue;
+            };
+            if !active.group.holds_past_epoch() {
+                active.past_epoch_since = None;
+                continue;
+            }
+            let epoch = active.group.epoch();
+            match active.past_epoch_since {
+                Some((seen, since)) if seen == epoch => {
+                    if now_ms.saturating_sub(since) >= harmony_crypto::PAST_EPOCH_KEEP_MS {
+                        active.group.forget_past_epochs();
+                        active.past_epoch_since = None;
+                    }
+                }
+                _ => active.past_epoch_since = Some((epoch, now_ms)),
+            }
+        }
+    }
+
     /// The body of [`Self::tick`], run inside its store write batch.
     pub(super) fn tick_unbatched(&mut self, now_ms: u64) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
@@ -93,6 +118,7 @@ impl<S: EngineStore> Engine<S> {
                 }
             }
         }
+        self.forget_old_past_epochs(now_ms);
         let settle = self.config.settle_window_ms;
         let ready: Vec<SpaceId> = self
             .spaces
@@ -104,8 +130,11 @@ impl<S: EngineStore> Engine<S> {
                     // there is no competitor to wait for: finalize at the next
                     // tick instead of making the founder wait out the window.
                     let alone = a.group.group_size() == 1;
-                    (alone || now_ms.saturating_sub(p.issued_at_ms) >= settle)
-                        .then(|| space.clone())
+                    // With the relay folder sequencing commits (D2) only the
+                    // folder finalizes our commit, never the timer.
+                    let timed = !self.sequenced.contains(space)
+                        && now_ms.saturating_sub(p.issued_at_ms) >= settle;
+                    (alone || timed).then(|| space.clone())
                 }),
                 SpaceEntry::Joining(_) => None,
             })
@@ -261,6 +290,7 @@ impl<S: EngineStore> Engine<S> {
         // Phase 1 — drive crypto (and, on a conflict, the resolver) under the
         // space borrow; reduce the outcome to an owned `LiveAction`. Also surface the
         // frame's cleartext epoch (if readable) so phase 2 can advance `witnessed_epoch`.
+        let sequenced = self.sequenced.contains(space);
         let (action, witnessed) = {
             let active = match self.spaces.get_mut(space) {
                 Some(SpaceEntry::Active(a)) => a,
@@ -322,6 +352,12 @@ impl<S: EngineStore> Engine<S> {
                 Some(meta) if meta.epoch > local_epoch => LiveAction::Behind {
                     target_epoch: meta.epoch,
                 },
+                // The relay folder sequences this space's commits (D2): one that
+                // came any other way is left for the folder to decide, so every
+                // folder reader applies the same winner.
+                Some(ref meta) if sequenced && meta.is_commit && source != FrameSource::Depot => {
+                    LiveAction::Nothing
+                }
                 // PASSIVE same-epoch settle buffer (HIGH-1): a foreign COMMIT FOR our
                 // CURRENT epoch, arriving LIVE while we hold NO pending commit of our
                 // own, is BUFFERED — not applied — so the settle resolve can pick the
@@ -355,10 +391,12 @@ impl<S: EngineStore> Engine<S> {
                         plaintext,
                         sender,
                         sender_device,
+                        epoch,
                     }) => LiveAction::App {
                         plaintext,
                         sender,
                         sender_device,
+                        epoch,
                     },
                     Ok(Incoming::MembershipChanged { committer }) => {
                         LiveAction::Applied { committer }
@@ -372,11 +410,17 @@ impl<S: EngineStore> Engine<S> {
                         // BLAKE3 tie-break converges every peer onto the same winner.
                         let pending = active.pending.take();
                         let local = pending.as_ref().map(|p| p.commit_bytes.clone());
-                        let outcome = resolve_epoch(
-                            &mut active.group,
-                            local,
-                            core::slice::from_ref(&foreign_commit),
-                        )?;
+                        // A winner the relay folder chose (D2) is adopted
+                        // whatever the hashes: every folder reader takes it.
+                        let outcome = if source == FrameSource::Depot && sequenced {
+                            harmony_relay::adopt_sequenced(&mut active.group, &foreign_commit)?
+                        } else {
+                            resolve_epoch(
+                                &mut active.group,
+                                local,
+                                core::slice::from_ref(&foreign_commit),
+                            )?
+                        };
                         match (outcome, pending) {
                             (Outcome::LocalWon, Some(p)) => LiveAction::Won {
                                 invitee: welcome_invitee(&p.intent),
@@ -442,11 +486,14 @@ impl<S: EngineStore> Engine<S> {
                     // the very commit we hold staged, a peer buffered it, and peers buffer
                     // a commit only once they APPLIED it (the winner, never a loser or a
                     // still-settling competitor), so the network has it: finalize.
+                    // From the relay FOLDER it is handed back only while the folder
+                    // sequences commits (D2), and only as that epoch's winner.
                     // Anything else (a live echo proves nothing; or we no longer hold it:
                     // a corrupt-store discard, a superseded attempt) is a benign skip;
                     // never abort a catch-up batch over it.
                     Err(CryptoError::OwnCommit) => {
-                        if matches!(source, FrameSource::CatchUp)
+                        if (source == FrameSource::CatchUp
+                            || (source == FrameSource::Depot && sequenced))
                             && active
                                 .pending
                                 .as_ref()
@@ -512,6 +559,7 @@ impl<S: EngineStore> Engine<S> {
                 plaintext,
                 sender,
                 sender_device,
+                epoch,
             } => {
                 // Decrypting this frame advanced our receive ratchet for `sender`.
                 // Persist it so a restart does not rewind it and then have to
@@ -536,6 +584,15 @@ impl<S: EngineStore> Engine<S> {
                         });
                         return Ok(());
                     }
+                }
+                // A frame of the previous epoch (docs/sync-model.md D1) from an
+                // account banned since: the ban is meant to silence it at once.
+                if self.banned_since(space, &sender, epoch) {
+                    step.events.push(EngineEvent::Dropped {
+                        space: space.clone(),
+                        reason: format!("previous-epoch frame from banned {sender:?}"),
+                    });
+                    return Ok(());
                 }
                 // Route by payload. An envelope kind this build does not know (a
                 // newer peer's feature) decodes to `None`: skip it with one Warning.
@@ -567,12 +624,12 @@ impl<S: EngineStore> Engine<S> {
                         if message.is_expired(now_ms) {
                             return Ok(());
                         }
-                        // Stamped past the cap of the epoch it was sent in (an
-                        // application message decrypts only in its own epoch, which
-                        // is our current one): never stored and never observed, so
-                        // it cannot pin our clock. Every member judges it by the
-                        // same epoch, so every member drops the same ops (F8, L1).
-                        if message.time.logical > self.current_logical_cap(space) {
+                        // Stamped past the cap of the epoch it was SENT in (`epoch`:
+                        // our current one, or the previous one whose keys we still
+                        // keep, D1): never stored and never observed, so it cannot
+                        // pin our clock. The cap depends only on that epoch, never
+                        // on ours, so every member drops the same ops (F8, L1).
+                        if message.time.logical > logical_cap(epoch) {
                             step.events.push(EngineEvent::Dropped {
                                 space: space.clone(),
                                 reason: format!(
@@ -589,11 +646,12 @@ impl<S: EngineStore> Engine<S> {
                             return Ok(());
                         }
                         // An op its author was not permitted to send, judged by the
-                        // roles of THIS epoch, which is the epoch it was sent in (an
-                        // application message only decrypts in its own epoch): never
-                        // log or surface it. Every member holds the same role table
-                        // in the same epoch, so every member drops the same ops.
-                        if !self.permitted(space, &sender, &message.content) {
+                        // roles of the epoch it was SENT in (this one, or the
+                        // previous one whose keys we still keep, D1): never log or
+                        // surface it. Every member holds the same role table for
+                        // that epoch, so every member drops the same ops whichever
+                        // side of a roles commit the op arrives on.
+                        if !self.permitted_at(space, &sender, &message.content, epoch) {
                             self.observe_clock(space, message.time.logical);
                             step.events.push(EngineEvent::Warning(format!(
                                 "dropped an op {sender:?} was not permitted to send"
@@ -749,8 +807,9 @@ pub(super) enum FrameSource {
     CatchUp,
     /// A frame read from the space's depot (`Engine::apply_depot_frames`). Like
     /// `CatchUp` it is applied at once (the depot path picks an epoch's winning
-    /// commit itself), but our OWN commit read back proves nothing: we uploaded
-    /// it ourselves, before anyone applied it.
+    /// commit itself). A reader never fetches its own files; the runner hands our
+    /// own commit back only while the folder sequences commits (D2), and the
+    /// depot path applies it only as the epoch's winner, so it finalizes then.
     Depot,
 }
 
@@ -766,6 +825,8 @@ pub(super) enum LiveAction {
         plaintext: Vec<u8>,
         sender: IdentityId,
         sender_device: SignatureKey,
+        /// The epoch the frame was sent in (ours, or the previous one, D1).
+        epoch: u64,
     },
     Applied {
         committer: IdentityId,

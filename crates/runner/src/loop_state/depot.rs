@@ -32,6 +32,9 @@ pub(crate) const DEPOT_MAX_BACKOFF: Duration = Duration::from_secs(300);
 /// How long after the last success the depot still counts as healthy (so P2P
 /// catch-up stays off).
 pub(crate) const DEPOT_HEALTHY_FOR: Duration = Duration::from_secs(120);
+/// Most of our own uploaded commits kept to hand back (D2); a commit is
+/// settled within a few polls, so this only bounds a burst.
+const MAX_OWN_COMMITS: usize = 16;
 /// Most files fetched per job (the next job follows at once if there are more).
 pub(crate) const DEPOT_FETCH_PER_JOB: usize = 64;
 /// Shortest gap between two writes of our ack file.
@@ -80,6 +83,8 @@ pub(crate) struct DepotState {
     pub(crate) generation: u64,
     /// Pending joins that also wait in a relay folder (`depot_join`).
     pub(crate) joins: HashMap<SpaceId, super::depot_join::JoinerLink>,
+    /// Spaces the engine was last told their folder sequences commits (D2).
+    pub(crate) sequenced: HashSet<SpaceId>,
     /// Per space: the scan of its invites' join folders (`depot_join`).
     pub(crate) scans: HashMap<SpaceId, super::depot_join::MemberScan>,
 }
@@ -168,6 +173,11 @@ pub(crate) struct DepotLink {
     pub(crate) media: super::depot_media::MediaLink,
     /// The buffered files our last ack listed.
     acked_media: Vec<Tag>,
+    /// Our own commits uploaded under this run (file seq, frame). A reader
+    /// never fetches its own files, so while the folder sequences commits
+    /// (docs/sync-model.md D2) they are handed back to the engine, with the
+    /// stored time the listing gives, as candidates of their epoch.
+    own_commits: Vec<(u64, Vec<u8>)>,
 }
 
 impl DepotLink {
@@ -517,6 +527,7 @@ impl LoopState {
             full: false,
             media: super::depot_media::MediaLink::new(now),
             acked_media: Vec::new(),
+            own_commits: Vec::new(),
         };
         if let Some(old) = old {
             link.media.carry_over(old.media);
@@ -601,6 +612,27 @@ impl LoopState {
         self.tasks.spawn(async move {
             let _ = reply.send(client.probe().await.map_err(|e| e.to_string()));
         });
+    }
+
+    /// Tell the engine, per space, whether its relay folder sequences commits
+    /// (docs/sync-model.md D2): while the relay works. A relay that fails hands
+    /// commits back to the peers' rule, so a member is never stuck behind it.
+    pub(crate) fn sync_commit_sequencers<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        let now = Instant::now();
+        let on: HashSet<SpaceId> = self
+            .depot
+            .links
+            .iter()
+            .filter(|(_, link)| link.healthy(now))
+            .map(|(space, _)| space.clone())
+            .collect();
+        for space in self.depot.sequenced.difference(&on) {
+            engine.set_commit_sequencer(space, false);
+        }
+        for space in on.difference(&self.depot.sequenced) {
+            engine.set_commit_sequencer(space, true);
+        }
+        self.depot.sequenced = on;
     }
 
     /// Drop `space`'s link (we left it).
@@ -763,6 +795,12 @@ impl LoopState {
                         break;
                     };
                     bytes += q.mls.len();
+                    if depot_frame_is_commit(&q.mls) {
+                        link.own_commits.push((link.next_seq, q.mls.clone()));
+                        if link.own_commits.len() > MAX_OWN_COMMITS {
+                            link.own_commits.remove(0);
+                        }
+                    }
                     frames.push(q.mls);
                     origins.extend(q.origin);
                 }
@@ -984,8 +1022,9 @@ impl LoopState {
                     let more = !link.outbox.is_empty()
                         || link.upload.is_some()
                         || !link.reader.wanted(&link.listing, 1).is_empty();
-                    // Frames held for a commit's window: look again soon.
-                    let wait = if link.reader.has_held() {
+                    // Frames held for a commit's window, or our own commit
+                    // waiting for the folder's verdict (D2): look again soon.
+                    let wait = if link.reader.has_held() || !link.own_commits.is_empty() {
                         link.interval().min(DEPOT_POLL_ONLY)
                     } else {
                         link.interval()
@@ -1037,18 +1076,44 @@ impl LoopState {
             }
         }
         let offered = link.reader.offer();
+        // Our own commits, as the folder stored them, while it sequences (D2).
+        let own: Vec<(u64, DepotFrame)> = if engine.commit_sequencer(space) {
+            link.own_commits
+                .iter()
+                .filter_map(|(seq, mls)| {
+                    let stored = listing.runs.get(&link.run)?.files.get(seq)?.modified_ms?;
+                    Some((
+                        *seq,
+                        DepotFrame {
+                            mls: mls.clone(),
+                            stored_ms: stored,
+                        },
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut step: Option<EngineStep> = None;
-        if !offered.is_empty() {
-            let frames: Vec<DepotFrame> = offered
+        if !offered.is_empty() || !own.is_empty() {
+            let mut frames: Vec<DepotFrame> = offered
                 .iter()
                 .map(|(_, mls, stored_ms)| DepotFrame {
                     mls: mls.to_vec(),
                     stored_ms: *stored_ms,
                 })
                 .collect();
+            frames.extend(own.iter().map(|(_, f)| f.clone()));
             let keys: Vec<_> = offered.iter().map(|(k, _, _)| *k).collect();
+            let offered_count = keys.len();
             match engine.apply_depot_frames(space, &frames, server_now, local_now) {
                 Ok(applied) => {
+                    let done_own: Vec<u64> = own
+                        .iter()
+                        .zip(applied.settled.iter().skip(offered_count))
+                        .filter_map(|((seq, _), done)| done.then_some(*seq))
+                        .collect();
+                    link.own_commits.retain(|(seq, _)| !done_own.contains(seq));
                     let settled: Vec<_> = keys
                         .into_iter()
                         .zip(applied.settled)

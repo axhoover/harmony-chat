@@ -1,10 +1,10 @@
 //! Roles and permissions: who may send what.
 //!
 //! A space's [`RoleTable`] lives in its agreed context, so it changes only by
-//! commit and every member holds the same table in the same epoch. An application
-//! message decrypts only in the epoch it was sent in (no past-epoch secrets are
-//! kept), so judging a received op against the CURRENT table judges it against the
-//! table of its send epoch, identically on every member.
+//! commit and every member holds the same table in the same epoch. A received op
+//! is judged against the table of the epoch it was SENT in: the current epoch, or
+//! the previous one while its keys are kept (docs/sync-model.md D1, judged by
+//! that epoch's context), identically on every member.
 //!
 //! - [`Engine::send_op`] refuses an op we may not send ([`EngineError::NotPermitted`]).
 //! - A queued send is checked again when it is finally encrypted (the roles may have
@@ -37,6 +37,67 @@ impl<S: EngineStore> Engine<S> {
         author: &IdentityId,
         content: &Content,
     ) -> bool {
+        self.permitted_by(space, author, content, &self.role_table(space))
+    }
+
+    /// Whether `author` was allowed to send `content` in `epoch`: the current
+    /// epoch, or the previous one while its keys are kept (docs/sync-model.md
+    /// D1), judged by THAT epoch's role table. Any other epoch: no.
+    pub(super) fn permitted_at(
+        &self,
+        space: &SpaceId,
+        author: &IdentityId,
+        content: &Content,
+        epoch: u64,
+    ) -> bool {
+        match self.role_table_at(space, epoch) {
+            Some(table) => self.permitted_by(space, author, content, &table),
+            None => false,
+        }
+    }
+
+    /// The role table of `space` in `epoch` (current or kept previous epoch).
+    fn role_table_at(&self, space: &SpaceId, epoch: u64) -> Option<RoleTable> {
+        let Some(SpaceEntry::Active(active)) = self.spaces.get(space) else {
+            return None;
+        };
+        if epoch == active.group.epoch() {
+            return Some(self.role_table(space));
+        }
+        if let Some(table) = self.role_overrides.get(space) {
+            return Some(table.clone());
+        }
+        let (previous, context) = active.group.previous_space_context()?;
+        if previous != epoch {
+            return None;
+        }
+        let Some(bytes) = context else {
+            return Some(RoleTable::default());
+        };
+        let context = super::space_context::decode_space_context(bytes).ok()?;
+        Some(decode_roles(&context.roles).unwrap_or_else(|_| RoleTable::sealed()))
+    }
+
+    /// Whether `author` sent a frame of an epoch before ours and is banned in
+    /// the current context (D1: a ban silences the previous epoch too).
+    pub(super) fn banned_since(&self, space: &SpaceId, author: &IdentityId, epoch: u64) -> bool {
+        let Some(SpaceEntry::Active(active)) = self.spaces.get(space) else {
+            return false;
+        };
+        epoch < active.group.epoch()
+            && self
+                .space_context(space)
+                .is_some_and(|c| c.banned.iter().any(|b| b.account == *author))
+    }
+
+    /// [`Self::permitted`] under a given role table.
+    fn permitted_by(
+        &self,
+        space: &SpaceId,
+        author: &IdentityId,
+        content: &Content,
+        table: &RoleTable,
+    ) -> bool {
         // A deleted space takes no op from anyone (DEFERRED.md #119).
         if self.deleted.contains_key(space) {
             return false;
@@ -45,7 +106,6 @@ impl<S: EngineStore> Engine<S> {
         if self.is_direct(space) && !super::direct::allowed_in_direct(content) {
             return false;
         }
-        let table = self.role_table(space);
         // A moderator's removal also needs a higher rank than the post's author.
         if let Content::Moderate {
             author: target_author,

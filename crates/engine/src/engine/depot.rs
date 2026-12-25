@@ -22,6 +22,14 @@
 //! the depot's clock; its residual is the same (a competitor stored after the
 //! window is stale, DEFERRED.md #6).
 //!
+//! # The folder as sequencer (docs/sync-model.md D2)
+//! While the folder works ([`Engine::set_commit_sequencer`]), this is the ONLY
+//! way a commit is applied: gossip and catch-up commits are ignored, so every
+//! member that reads the folder applies the same winner. The committer's own
+//! commit is among the candidates (the runner hands it back with its stored
+//! time, since a reader never fetches its own files); a foreign winner beats
+//! our pending commit whatever the hashes ([`harmony_relay::adopt_sequenced`]).
+//!
 //! Every frame still passes the full MLS + context-guard checks in
 //! `process_live`: the depot can withhold or reorder files (liveness only), never
 //! forge one.
@@ -70,6 +78,29 @@ struct Pending {
 }
 
 impl<S: EngineStore> Engine<S> {
+    /// Whether `space`'s relay folder decides its commits (docs/sync-model.md
+    /// D2). The runner turns it on while the folder works and off while it
+    /// fails, so a member who cannot reach the folder falls back to the peers'
+    /// rule (the residual: members on different rules can still fork, F9).
+    ///
+    /// While on: a commit from gossip or catch-up is ignored (the folder brings
+    /// it), our own pending commit is not finalized by the settle timer, our own
+    /// commit read from the folder (the runner hands it back with its stored
+    /// time) finalizes it when it wins, and a foreign winner from the folder is
+    /// adopted whatever its hash.
+    pub fn set_commit_sequencer(&mut self, space: &SpaceId, on: bool) {
+        if on {
+            self.sequenced.insert(space.clone());
+        } else {
+            self.sequenced.remove(space);
+        }
+    }
+
+    /// Whether `space`'s commits are sequenced by its relay folder (D2).
+    pub fn commit_sequencer(&self, space: &SpaceId) -> bool {
+        self.sequenced.contains(space)
+    }
+
     /// Apply frames read from `space`'s depot in the one order that decrypts (see
     /// the module docs). `server_now_ms` is the depot server's clock (its `Date`
     /// header), compared only with the frames' `stored_ms`. Frames of an epoch we

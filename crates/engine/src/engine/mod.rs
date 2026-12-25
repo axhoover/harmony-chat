@@ -414,6 +414,10 @@ struct ActiveSpace {
     /// (HIGH-1). `None` in steady state. Mutually exclusive with [`Self::pending`] —
     /// a local commit is refused while this is open (`CommitInFlight`).
     foreign_settle: Option<ForeignSettle>,
+    /// While the group keeps the previous epoch's keys (docs/sync-model.md D1):
+    /// the current epoch and when this device first saw it keeping them. The
+    /// tick drops them [`harmony_crypto::PAST_EPOCH_KEEP_MS`] after that.
+    past_epoch_since: Option<(u64, u64)>,
     /// Per-space SFrame call keys, kept current with the MLS epoch. Built when the
     /// space becomes active and re-derived at every epoch-establishing transition.
     call_keys: CallKeys,
@@ -681,6 +685,11 @@ pub struct Engine<S> {
     /// Test-only: a role table this engine BELIEVES instead of the space's agreed
     /// one, to play a modified client (`override_role_table_for_test`).
     role_overrides: HashMap<SpaceId, harmony_core_types::RoleTable>,
+    /// Spaces whose relay folder SEQUENCES commits right now (docs/sync-model.md
+    /// D2, [`Engine::set_commit_sequencer`]): commits are applied only as the
+    /// folder decides, never from gossip or catch-up, and our own commit is
+    /// final only when the folder picks it.
+    sequenced: HashSet<SpaceId>,
     /// The HIGHEST MLS epoch we have WITNESSED on an inbound frame's cleartext framing
     /// for a space, folded up ONLY for values within [`EPOCH_BEHIND_LOOKAHEAD`] of our
     /// current epoch (SECURITY engine-1 — a crafted/unreachable cleartext epoch is NOT
@@ -864,6 +873,7 @@ impl<S: EngineStore> Engine<S> {
                     group,
                     pending,
                     foreign_settle: None,
+                    past_epoch_since: None,
                     call_keys,
                 })),
             );
@@ -897,6 +907,7 @@ impl<S: EngineStore> Engine<S> {
             last_expiry_sweep_ms: 0,
             pending_sends: HashMap::new(),
             role_overrides: HashMap::new(),
+            sequenced: HashSet::new(),
             witnessed_epoch: HashMap::new(),
             sync_emitted: HashMap::new(),
             available_files: HashSet::new(),

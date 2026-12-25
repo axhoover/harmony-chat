@@ -501,3 +501,55 @@ fn ownership_goes_only_to_a_member() {
     );
     assert!(bob.engine.role_table(&a).is_owner(&bob.id));
 }
+
+/// L1 with past-epoch keys (sync D1): an op is judged by the cap of the epoch
+/// it was SENT in, not the receiver's current one. Mallory stamps an op just past
+/// epoch e's cap; a member who decrypts it only after the next commit (with the
+/// previous epoch's keys) must drop it too, exactly as a member still at e does.
+#[test]
+fn a_previous_epoch_op_is_judged_by_its_own_epochs_cap() {
+    let a = space_a();
+    let (mut alice, mut bob, mut mallory, _dave) = two_spaces();
+    let epoch = alice.engine.epoch(&a).unwrap();
+    let cap = logical_cap(epoch);
+    let forged = Message {
+        id: MessageId([0u8; 32]),
+        space: a.clone(),
+        author: mallory.id.clone(),
+        time: SendTime {
+            logical: cap + 1,
+            wall_clock_ms: 30_000,
+        },
+        content: post("from the last epoch"),
+        lifetime_ms: None,
+    };
+    let frame = mallory
+        .engine
+        .encrypt_payload_for_test(&a, &AppPayload::Chat(forged))
+        .unwrap();
+    // Alice moves the space to the next epoch before Bob sees Mallory's frame.
+    let staged = alice.engine.self_update(&a, 31_000).unwrap();
+    let alice_id = alice.id.clone();
+    deliver(&staged, &mut bob, &alice_id, 31_000);
+    deliver(&staged, &mut mallory, &alice_id, 31_000);
+    bob.engine.tick(31_010).unwrap();
+    alice.engine.tick(36_000).unwrap();
+    assert_eq!(bob.engine.epoch(&a), Some(epoch + 1));
+    assert!(cap < logical_cap(epoch + 1));
+    let mallory_id = mallory.id.clone();
+    bob.engine
+        .handle_inbound(&frame.space, &mallory_id, &frame.frame, 37_000)
+        .unwrap();
+    assert!(!has_post(&bob, &a, "from the last epoch"));
+    assert!(bob.engine.current_logical_cap(&a) > cap);
+    // Bob's clock did not move past epoch e's cap either.
+    send_and_settle(&mut bob, &a, "after", &mut [&mut alice], 38_000);
+    let mine = bob
+        .engine
+        .history(&a)
+        .unwrap()
+        .into_iter()
+        .find(|m| m.content.post().is_some_and(|p| p.text == "after"))
+        .unwrap();
+    assert!(mine.time.logical <= cap);
+}

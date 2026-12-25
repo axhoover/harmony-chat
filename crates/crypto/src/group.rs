@@ -47,6 +47,10 @@ pub enum Incoming {
         /// The authenticated originator's DEVICE key (its leaf signature key). The
         /// engine checks it against its account cache (revocation).
         sender_device: SignatureKey,
+        /// The epoch the message was sent in: our current epoch, or the one just
+        /// before it while we still keep its keys (docs/sync-model.md D1). The
+        /// engine judges the op by that epoch's roles.
+        epoch: u64,
     },
     /// A handshake (Commit) was applied and group membership/state changed, plus
     /// the MLS-authenticated `committer` whose Commit was applied.
@@ -282,6 +286,11 @@ pub struct SpaceGroup {
     /// yet saved, or after [`Self::forget_persisted`]): the next save is a full
     /// write.
     pub(crate) persisted: Option<HashMap<Vec<u8>, Vec<u8>>>,
+    /// The group as it was in the epoch before the current one, kept IN MEMORY
+    /// only so an application message sent in that epoch still decrypts after
+    /// the commit (docs/sync-model.md D1). Never persisted (a restart drops it),
+    /// and dropped by [`Self::forget_past_epochs`].
+    previous: Option<Box<PreviousEpoch>>,
     /// Checked before a foreign commit that changes the space context is merged
     /// ([`Self::set_context_guard`]).
     context_guard: Option<ContextGuard>,
@@ -431,6 +440,7 @@ impl SpaceGroup {
             verified: Mutex::new(VerifiedCache::default()),
             roster: Mutex::new(None),
             persisted: None,
+            previous: None,
             context_guard: None,
         }
     }
@@ -1030,10 +1040,110 @@ impl SpaceGroup {
     /// our staged Commit — a `self_update`, `add_member`, or `remove_member` — won
     /// its epoch. No-op if nothing is pending.
     pub fn merge_pending(&mut self) -> Result<(), CryptoError> {
+        if self.group.pending_commit().is_some() {
+            self.remember_previous_epoch();
+        }
         self.remember_signal_epoch();
         self.group
             .merge_pending_commit(&self.provider)
             .map_err(CryptoError::mls)
+    }
+
+    /// Keep a copy of the group as it is now (the epoch about to end), so an
+    /// application message of this epoch still opens after the merge. A copy
+    /// that cannot be made only costs that grace, never the merge.
+    fn remember_previous_epoch(&mut self) {
+        let values = match self.provider.storage().values.read() {
+            Ok(values) => values.clone(),
+            Err(_) => {
+                self.previous = None;
+                return;
+            }
+        };
+        let provider = HarmonyProvider::default();
+        if let Ok(mut storage) = provider.storage().values.write() {
+            *storage = values;
+        } else {
+            self.previous = None;
+            return;
+        }
+        self.previous = match MlsGroup::load(provider.storage(), self.group.group_id()) {
+            Ok(Some(group)) => Some(Box::new(PreviousEpoch {
+                epoch: self.group.epoch().as_u64(),
+                group,
+                provider,
+            })),
+            _ => None,
+        };
+    }
+
+    /// Open an application message of the previous epoch with the copy kept by
+    /// [`Self::remember_previous_epoch`]. The sender is bound to its leaf IN THAT
+    /// EPOCH (OpenMLS verified the signature under it; we re-check that its
+    /// credential certifies its key), the same rule every member applies to the
+    /// op whichever side of the commit it arrives on. A device the commit removed
+    /// can therefore still be read for [`PAST_EPOCH_KEEP_MS`]; the engine drops
+    /// the op if the account is banned in the current context.
+    fn process_previous_epoch(
+        &mut self,
+        protocol: ProtocolMessage,
+    ) -> Result<Incoming, CryptoError> {
+        let Some(previous) = self.previous.as_mut() else {
+            return Err(CryptoError::DecryptFailed);
+        };
+        let processed = previous
+            .group
+            .process_message(&previous.provider, protocol)
+            .map_err(|e| classify_process_error(e, &self.space))?;
+        let epoch = processed.epoch().as_u64();
+        let Sender::Member(index) = processed.sender() else {
+            return Err(CryptoError::LeafIdentityMismatch);
+        };
+        let member = previous
+            .group
+            .member_at(*index)
+            .ok_or(CryptoError::LeafIdentityMismatch)?;
+        if member.credential.serialized_content() != processed.credential().serialized_content() {
+            return Err(CryptoError::LeafIdentityMismatch);
+        }
+        let app = match processed.into_content() {
+            ProcessedMessageContent::ApplicationMessage(app) => app,
+            ProcessedMessageContent::OwnPrivateMessage => return Err(CryptoError::DecryptFailed),
+            _ => return Err(CryptoError::LeafIdentityMismatch),
+        };
+        let device = self.verify_leaf(&member.credential, &member.signature_key)?;
+        Ok(Incoming::Application {
+            plaintext: app.into_bytes(),
+            sender: device.identity.clone(),
+            sender_device: device.device_key.clone(),
+            epoch,
+        })
+    }
+
+    /// Drop the previous epoch's keys (docs/sync-model.md D1), so a message of
+    /// an earlier epoch no longer decrypts. The engine calls it once the current
+    /// epoch is [`PAST_EPOCH_KEEP_MS`] old.
+    pub fn forget_past_epochs(&mut self) {
+        self.previous = None;
+    }
+
+    /// The previous epoch and its space context, while its keys are kept: an op
+    /// of that epoch is judged by that context's roles (docs/sync-model.md D1).
+    pub fn previous_space_context(&self) -> Option<(u64, Option<&[u8]>)> {
+        self.previous.as_ref().map(|p| {
+            (
+                p.epoch,
+                p.group
+                    .extensions()
+                    .unknown(SPACE_CONTEXT_EXTENSION)
+                    .map(|u| u.0.as_slice()),
+            )
+        })
+    }
+
+    /// Whether the previous epoch's keys are still kept.
+    pub fn holds_past_epoch(&self) -> bool {
+        self.previous.is_some()
     }
 
     /// Whether we currently hold a staged-but-unmerged local Commit.
@@ -1097,6 +1207,18 @@ impl SpaceGroup {
         // Detect it before we mutate anything.
         let had_pending = self.group.pending_commit().is_some();
 
+        // An application message of the epoch before ours, while we keep it
+        // (docs/sync-model.md D1): open it with that epoch's group.
+        if protocol.content_type() == ContentType::Application
+            && protocol.epoch().as_u64() < self.group.epoch().as_u64()
+            && self
+                .previous
+                .as_ref()
+                .is_some_and(|p| p.epoch == protocol.epoch().as_u64())
+        {
+            return self.process_previous_epoch(protocol);
+        }
+
         let processed = match self.group.process_message(&self.provider, protocol) {
             Ok(processed) => processed,
             Err(e) => return Err(classify_process_error(e, &self.space)),
@@ -1130,12 +1252,14 @@ impl SpaceGroup {
         // leaf (defense-in-depth atop the add/commit/join gates).
         let device = self.verified_sender(&processed)?;
         let originator = device.identity.clone();
+        let epoch = processed.epoch().as_u64();
 
         match processed.into_content() {
             ProcessedMessageContent::ApplicationMessage(app) => Ok(Incoming::Application {
                 plaintext: app.into_bytes(),
                 sender: originator,
                 sender_device: device.device_key.clone(),
+                epoch,
             }),
             ProcessedMessageContent::StagedCommitMessage(staged) => {
                 // SECURITY (#1): before adopting a foreign commit, enforce the
@@ -1224,6 +1348,7 @@ impl SpaceGroup {
                         committer: originator,
                     });
                 }
+                self.remember_previous_epoch();
                 self.remember_signal_epoch();
                 self.group
                     .merge_staged_commit(&self.provider, *staged)
@@ -1421,6 +1546,19 @@ impl SpaceGroup {
 /// Every member agrees on it per epoch, it changes only by commit, and a joiner
 /// receives it inside its Welcome. An application-private value (RFC 9420 §17.3).
 pub const SPACE_CONTEXT_EXTENSION: u16 = 0xF0A1;
+
+/// How long the previous epoch's keys stay after the epoch changed, in
+/// milliseconds of the device's own clock (docs/sync-model.md D1). One past
+/// epoch, in memory only, covers the common race: a message and the next
+/// commit crossing on the network.
+pub const PAST_EPOCH_KEEP_MS: u64 = 10 * 60 * 1000;
+
+/// The group as it was in the epoch before the current one (D1).
+struct PreviousEpoch {
+    epoch: u64,
+    group: MlsGroup,
+    provider: HarmonyProvider,
+}
 
 /// The leaf capabilities every device advertises: the defaults plus
 /// [`SPACE_CONTEXT_EXTENSION`], which a group-context extension requires of

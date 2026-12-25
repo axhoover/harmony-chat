@@ -108,7 +108,14 @@ MLS needs one agreed commit order and the folder is not an orderer. `apply_depot
    window, the one with the smallest hash wins (the same rule as `relay::winner`); if MLS
    refuses it, the next smallest is tried.
 4. Frames read from the relay are `FrameSource::Depot`: never buffered for passive
-   store-and-forward, and our OWN staged commit read back is not taken as confirmation.
+   store-and-forward. A reader never fetches its own files.
+5. **The folder is the sequencer while it works** (docs/sync-model.md D2). The runner tells
+   the engine whenever the relay is healthy (`Engine::set_commit_sequencer`); then commits
+   from gossip and catch-up are ignored, so every member applies the folder's winner. Our
+   own uploaded commits are handed back to the engine with their stored time and compete
+   like anyone's: when the folder picks ours it is final (the settle timer never finalizes
+   it), and when it picks another we adopt that one even if ours has the lower hash
+   (`relay::adopt_sequenced`). While the relay fails, commits follow the gossip rule again.
 
 Residual: a competing commit stored AFTER the window (a member offline for a long time
 whose commit was staged on an old epoch) is stale and dropped; its author re-originates
