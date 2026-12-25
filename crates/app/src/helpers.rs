@@ -1034,9 +1034,47 @@ pub(crate) fn toggle_mute(mut ui: Ui) {
     let Some(session) = ui.session.peek().clone() else {
         return;
     };
+    if *ui.deafened.peek() {
+        // Unmuting while deafened also undeafens (Discord's rule): you cannot talk
+        // into a call you cannot hear.
+        set_deafened(ui, false);
+        session.muted.store(false, Ordering::Relaxed);
+        ui.muted.set(false);
+        return;
+    }
     let next = !session.muted.load(Ordering::Relaxed);
     session.muted.store(next, Ordering::Relaxed);
     ui.muted.set(next);
+}
+
+/// Toggle deafen: stop playing all call audio and mute the mic; undeafening plays
+/// audio again and puts the mic back as it was before.
+pub(crate) fn toggle_deafen(ui: Ui) {
+    let next = !*ui.deafened.peek();
+    set_deafened(ui, next);
+}
+
+fn set_deafened(mut ui: Ui, deafened: bool) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    if deafened {
+        let was_muted = session.muted.load(Ordering::Relaxed);
+        ui.muted_before_deafen.set(was_muted);
+        session.muted.store(true, Ordering::Relaxed);
+        ui.muted.set(true);
+    } else {
+        let restore = *ui.muted_before_deafen.peek();
+        session.muted.store(restore, Ordering::Relaxed);
+        ui.muted.set(restore);
+    }
+    ui.deafened.set(deafened);
+    let handle = session.handle.clone();
+    dioxus::core::spawn_forever(async move {
+        if let Err(e) = handle.set_deafened(deafened).await {
+            tracing::warn!("deafen toggle failed: {e}");
+        }
+    });
 }
 
 /// Toggle the local audio self-test ("hear myself"): start/stop the runner's local

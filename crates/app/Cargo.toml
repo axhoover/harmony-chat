@@ -130,3 +130,9 @@ tempfile = "3.27.0"
 
 [lints]
 workspace = true
+
+# Linux only: reading a copied PICTURE from the native clipboard, because WebKitGTK's
+# paste event carries no image (`upload_tray::read_clipboard_image`). Adds only the png
+# codec, already in the tree; macOS and Windows take pasted pictures from the webview.
+[target.'cfg(target_os = "linux")'.dependencies]
+arboard = { version = "3.6.1", default-features = false, features = ["image-data"] }

@@ -428,6 +428,18 @@ impl LoopState {
                         .await,
                 );
             }
+            Command::SendPostWithFiles {
+                space,
+                post,
+                files,
+                lifetime_ms,
+                reply,
+            } => {
+                let _ = reply.send(
+                    self.do_send_post_with_files(engine, space, *post, files, lifetime_ms)
+                        .await,
+                );
+            }
             Command::FetchFile {
                 space,
                 message,
@@ -649,6 +661,10 @@ impl LoopState {
                 } else {
                     self.call.volumes.insert(identity, gain);
                 }
+                let _ = reply.send(());
+            }
+            Command::SetDeafened { deafened, reply } => {
+                self.call.deafened = deafened;
                 let _ = reply.send(());
             }
             Command::SetForeground { foreground, reply } => {

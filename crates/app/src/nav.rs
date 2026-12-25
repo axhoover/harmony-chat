@@ -612,6 +612,8 @@ fn UserPanel() -> Element {
         custom
     };
     let me = session.me.clone();
+    let muted = *ui.muted.read();
+    let deafened = *ui.deafened.read();
     rsx! {
         div { class: "user-panel",
             button {
@@ -628,7 +630,26 @@ fn UserPanel() -> Element {
                 }
             }
             button {
-                class: "user-panel-settings",
+                class: if muted { "user-panel-tool active" } else { "user-panel-tool" },
+                title: if muted { "Unmute (Ctrl/Cmd+Shift+M)" } else { "Mute (Ctrl/Cmd+Shift+M)" },
+                // A toggle: a stable name plus its pressed state.
+                "aria-label": "Mute microphone",
+                "aria-pressed": if muted { "true" } else { "false" },
+                "aria-keyshortcuts": "Control+Shift+M Meta+Shift+M",
+                onclick: move |_| toggle_mute(ui),
+                Icon { name: if muted { IconName::MicOff } else { IconName::Mic }, size: 18 }
+            }
+            button {
+                class: if deafened { "user-panel-tool active" } else { "user-panel-tool" },
+                title: if deafened { "Undeafen (Ctrl/Cmd+Shift+D)" } else { "Deafen (Ctrl/Cmd+Shift+D)" },
+                "aria-label": "Deafen",
+                "aria-pressed": if deafened { "true" } else { "false" },
+                "aria-keyshortcuts": "Control+Shift+D Meta+Shift+D",
+                onclick: move |_| toggle_deafen(ui),
+                Icon { name: if deafened { IconName::HeadphonesOff } else { IconName::Headphones }, size: 18 }
+            }
+            button {
+                class: "user-panel-settings user-panel-tool",
                 title: "Settings",
                 aria_label: "Settings",
                 onclick: move |_| ui.show_settings.clone().set(true),
