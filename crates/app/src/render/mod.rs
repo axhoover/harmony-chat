@@ -285,5 +285,45 @@ fn render_inline(inline: &Inline) -> Element {
         // `white-space: pre-wrap`, so a literal newline wraps the line.
         Inline::SoftBreak => rsx! { "\n" },
         Inline::HardBreak => rsx! { br {} },
+        Inline::Spoiler(inlines) => rsx! { Spoiler { inlines: inlines.clone() } },
+    }
+}
+
+/// A `||spoiler||`: a dark bar until the reader clicks it (or presses Enter or
+/// Space on it), then its content, for the rest of this view. While hidden the
+/// content is `inert`, so a link inside can be neither clicked nor focused and a
+/// screen reader hears only "Spoiler".
+#[component]
+fn Spoiler(inlines: Vec<Inline>) -> Element {
+    let mut shown = use_signal(|| false);
+    if shown() {
+        return rsx! {
+            span { class: "md-spoiler shown", { render_inlines(&inlines) } }
+        };
+    }
+    rsx! {
+        span {
+            class: "md-spoiler",
+            role: "button",
+            tabindex: "0",
+            title: "Spoiler: click to show",
+            "aria-label": "Spoiler, press to show",
+            onclick: move |e: MouseEvent| {
+                // Not the message line's own click handling.
+                e.stop_propagation();
+                shown.set(true);
+            },
+            onkeydown: move |e: KeyboardEvent| {
+                let space = matches!(e.key(), Key::Character(ref c) if c == " ");
+                if e.key() == Key::Enter || space {
+                    e.prevent_default();
+                    e.stop_propagation();
+                    shown.set(true);
+                }
+            },
+            span { class: "md-spoiler-content", "inert": "true", "aria-hidden": "true",
+                { render_inlines(&inlines) }
+            }
+        }
     }
 }
