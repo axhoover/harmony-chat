@@ -49,9 +49,9 @@ mod wire;
 
 pub use resolver::{adopt_sequenced, resolve_epoch, CommitBytes, Outcome, RelayError};
 pub use store_forward::{
-    AppliedBatch, FrameKind, Relay, StoreForwardError, DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE,
-    DEFAULT_TTL_MS, DIRECT_TTL_MS, MAX_BUFFERED_DIRECT_BYTES_PER_SPACE, MAX_CATCH_UP_BATCH_FRAMES,
-    MAX_CATCH_UP_CURSORS,
+    AppliedBatch, FrameKind, FrameTag, OpRef, Relay, StoreForwardError,
+    DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE, DEFAULT_TTL_MS, DIRECT_TTL_MS,
+    MAX_BUFFERED_DIRECT_BYTES_PER_SPACE, MAX_CATCH_UP_BATCH_FRAMES, MAX_CATCH_UP_CURSORS,
 };
 pub use winner::{winner, CommitId};
 pub use wire::{
