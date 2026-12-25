@@ -59,7 +59,9 @@ impl<S: EngineStore> Engine<S> {
                 account: device.identity.clone(),
                 already_member: active.group.is_member(&device.identity),
             }];
-            if super::space_context::authorize_commit(&old, &new, &self.me, &added, &[], &[]).is_err() {
+            if super::space_context::authorize_commit(&old, &new, &self.me, &added, &[], &[])
+                .is_err()
+            {
                 return Err(EngineError::NotPermitted {
                     needed: harmony_core_types::Permissions::ADMIT_MEMBERS,
                 });

@@ -548,7 +548,11 @@ pub(crate) fn PrivateModal() -> Element {
         dioxus::core::spawn_forever(async move {
             let channel = match (&prompt.channel, wanted_name) {
                 (Some(channel), _) => Ok(channel.clone()),
-                (None, Some(valid)) => match session.handle.create_space(&valid).await {
+                (None, Some(valid)) => match session
+                    .handle
+                    .create_private_channel(prompt.parent.clone(), &valid)
+                    .await
+                {
                     Ok(space) => {
                         // A private channel is a space: its call needs a voice channel.
                         crate::helpers::add_default_voice_channel(&session, &space).await;

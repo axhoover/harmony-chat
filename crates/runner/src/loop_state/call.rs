@@ -610,7 +610,13 @@ impl LoopState {
             });
             // Broadcast the Leave BEFORE tearing down (the space is still joined here,
             // and on `do_leave` the MLS leave happens after this returns).
-            if let Some(room) = self.call.rooms.get(&space).copied().filter(|_| log_leave && still_ours) {
+            if let Some(room) = self
+                .call
+                .rooms
+                .get(&space)
+                .copied()
+                .filter(|_| log_leave && still_ours)
+            {
                 self.emit_call_event(engine, &space, CallEvent::Leave(room))
                     .await;
             }
@@ -1600,7 +1606,10 @@ mod takeover_tests {
         let tie_low: PeerRoom = (10, MessageId([0; 32]), Some(room));
         assert_eq!(call_takeover(Some(&tie_low), &mine), CallTakeover::Ours);
         let tie_high: PeerRoom = (10, MessageId([9; 32]), Some(room));
-        assert_eq!(call_takeover(Some(&tie_high), &mine), CallTakeover::TakenOver);
+        assert_eq!(
+            call_takeover(Some(&tie_high), &mine),
+            CallTakeover::TakenOver
+        );
     }
 
     #[test]

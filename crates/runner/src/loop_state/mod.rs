@@ -54,6 +54,7 @@ pub(crate) mod direct;
 mod files;
 pub(crate) mod invites;
 pub(crate) mod membership;
+pub(crate) mod private_follow;
 mod profiles;
 pub(crate) mod screen;
 pub(crate) mod signals;
@@ -93,6 +94,8 @@ pub(crate) struct LoopState {
     pub(crate) last_protect_refresh_ms: u64,
     /// Space membership: invites, Welcome routing, topic keys and held joins.
     pub(crate) membership: membership::MembershipState,
+    /// Private channels following their parent's membership (L9).
+    pub(crate) follow: private_follow::FollowState,
     /// Invites v2 (DEFERRED.md #117): join tickets, queued context edits,
     /// logged join requests and space-card requests.
     pub(crate) admission: admission::AdmissionState,
@@ -297,8 +300,13 @@ impl LoopState {
 
     async fn on_command<S: RunnerStore>(&mut self, engine: &mut Engine<S>, command: Command) {
         match command {
-            Command::CreateSpace { space, name, reply } => {
-                let _ = reply.send(self.do_create(engine, space, name).await);
+            Command::CreateSpace {
+                space,
+                name,
+                parent,
+                reply,
+            } => {
+                let _ = reply.send(self.do_create(engine, space, name, parent).await);
             }
             Command::JoinSpace {
                 space,
@@ -1112,6 +1120,8 @@ impl LoopState {
         // Deleted spaces (DEFERRED.md #119): forget each once it has relayed its
         // deletion long enough.
         self.pump_deleted_spaces(engine).await;
+        // Private channels follow their parent's membership (L9).
+        self.pump_private_follow(engine).await;
         // Offline invites (DEFERRED.md #8): ask the next contact of each pending
         // join that is due, and redeliver each due undelivered Welcome.
         self.pump_joins(engine).await;

@@ -628,7 +628,15 @@ fn a_conversation_admits_only_its_two_accounts_and_never_changes() {
     };
     // Either party adds either party's devices and removes leaves.
     assert!(authorize_commit(&dm, &dm, &b, &[leaf(&a, false)], &[], &[]).is_ok());
-    assert!(authorize_commit(&dm, &dm, &a, &[leaf(&a, true)], std::slice::from_ref(&b), &[]).is_ok());
+    assert!(authorize_commit(
+        &dm,
+        &dm,
+        &a,
+        &[leaf(&a, true)],
+        std::slice::from_ref(&b),
+        &[]
+    )
+    .is_ok());
     // Nobody else comes in, nobody else commits.
     assert!(matches!(
         authorize_commit(&dm, &dm, &a, &[leaf(&c, false)], &[], &[]),

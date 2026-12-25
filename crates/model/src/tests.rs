@@ -1538,4 +1538,3 @@ fn history_sharing_is_on_until_any_member_switches_it_off_for_good() {
     model.erase(&id(3));
     assert!(model.policy.share_history);
 }
-

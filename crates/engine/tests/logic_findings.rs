@@ -13,8 +13,9 @@ use harmony_core_types::{
     RolesEdit, SendTime, SpaceContext, SpaceId,
 };
 use harmony_engine::{
-    authorize_commit, authorize_owner, context_fully_read, decode_space_context, encode_roles, encode_space_context, logical_cap, Engine,
-    ContextRefusal, EngineConfig, EngineStep, KeyExchange, RelayInstance,
+    authorize_commit, authorize_owner, context_fully_read, decode_space_context, encode_roles,
+    encode_space_context, logical_cap, ContextRefusal, Engine, EngineConfig, EngineStep,
+    KeyExchange, RelayInstance,
 };
 use harmony_identity::Keystore;
 use harmony_store::MemoryStore;
@@ -138,13 +139,7 @@ fn has_post(dev: &Dev, ch: &SpaceId, text: &str) -> bool {
 /// Bob sends `text` in `ch` and the frames reach `to`; any commit that send
 /// stages (the self-update past a pinned clock) is applied by `others` and
 /// finalized, and the post it releases is delivered too.
-fn send_and_settle(
-    bob: &mut Dev,
-    ch: &SpaceId,
-    text: &str,
-    others: &mut [&mut Dev],
-    now: u64,
-) {
+fn send_and_settle(bob: &mut Dev, ch: &SpaceId, text: &str, others: &mut [&mut Dev], now: u64) {
     let sent = bob.engine.send_op(ch, post(text), None, now).unwrap();
     let bob_id = bob.id.clone();
     for other in others.iter_mut() {
@@ -210,15 +205,28 @@ fn an_op_at_the_cap_only_delays_its_space_until_the_next_epoch() {
     forge(&mut mallory, &a, cap, &mut [&mut alice, &mut bob], 30_000);
 
     // The other space is untouched: Bob's post there goes out at once.
-    let in_b = bob.engine.send_op(&b, post("hello b"), None, 31_000).unwrap();
+    let in_b = bob
+        .engine
+        .send_op(&b, post("hello b"), None, 31_000)
+        .unwrap();
     let bob_id = bob.id.clone();
     deliver(&in_b, &mut dave, &bob_id, 31_000);
     assert!(has_post(&dave, &b, "hello b"));
 
     // In the pinned space Bob's post waits for a self-update, then arrives.
     let before = bob.engine.epoch(&a).unwrap();
-    send_and_settle(&mut bob, &a, "hello a", &mut [&mut alice, &mut mallory], 32_000);
-    assert_eq!(bob.engine.epoch(&a), Some(before + 1), "Bob made a new epoch");
+    send_and_settle(
+        &mut bob,
+        &a,
+        "hello a",
+        &mut [&mut alice, &mut mallory],
+        32_000,
+    );
+    assert_eq!(
+        bob.engine.epoch(&a),
+        Some(before + 1),
+        "Bob made a new epoch"
+    );
     assert_eq!(alice.engine.epoch(&a), Some(before + 1));
     assert!(has_post(&alice, &a, "hello a"), "Alice got Bob's post");
     assert!(has_post(&mallory, &a, "hello a"));
@@ -234,7 +242,13 @@ fn an_op_past_the_cap_is_dropped_by_every_member_alike() {
     // Push Alice's clock up first; Bob's stays low.
     let cap = alice.engine.current_logical_cap(&a);
     forge(&mut mallory, &a, cap - 10, &mut [&mut alice], 30_000);
-    forge(&mut mallory, &a, cap + 1, &mut [&mut alice, &mut bob], 31_000);
+    forge(
+        &mut mallory,
+        &a,
+        cap + 1,
+        &mut [&mut alice, &mut bob],
+        31_000,
+    );
     let past = |dev: &Dev| {
         dev.engine
             .history(&a)
@@ -418,7 +432,11 @@ fn a_context_with_fields_from_a_newer_build_is_read_but_not_rewritten() {
 
     let mut newer = ours.clone();
     newer.extend_from_slice(&[1, 42, 42, 42]); // a field this build does not know
-    assert_eq!(decode_space_context(&newer).unwrap(), context, "still readable");
+    assert_eq!(
+        decode_space_context(&newer).unwrap(),
+        context,
+        "still readable"
+    );
     assert!(!context_fully_read(&newer), "but not editable");
 
     // A context from before `direct` (one byte shorter) is still editable.

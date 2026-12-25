@@ -19,6 +19,10 @@ use super::*;
 use harmony_account::invite::InviteProof;
 use harmony_core_types::{Admission, ContextEdit, InviteKey, SpaceContext};
 
+/// How many optional fields at the end of [`SpaceContext`] a stored context
+/// may lack (`direct`, `parent`).
+const TRAILING_OPTIONAL_FIELDS: usize = 2;
+
 /// The version byte in front of an encoded [`SpaceContext`].
 pub const CONTEXT_VERSION: u8 = 1;
 
@@ -37,12 +41,18 @@ pub fn decode_space_context(bytes: &[u8]) -> Result<SpaceContext, EngineError> {
     match bytes.split_first() {
         Some((&CONTEXT_VERSION, body)) => postcard::from_bytes(body)
             .or_else(|e| {
-                // A context written before `direct` existed (v0.3.0, protocol 25)
-                // ends where that field would start; its absence means `None`
-                // (postcard's 0x00). So existing spaces keep their stored state.
+                // A context written before its LAST optional fields existed
+                // (`direct`: v0.3.0; `parent`: v0.3.2 and older) ends where they
+                // would start; their absence means `None` (postcard's 0x00). So
+                // existing spaces keep their stored state.
                 let mut padded = body.to_vec();
-                padded.push(0);
-                postcard::from_bytes(&padded).map_err(|_| e)
+                for _ in 0..TRAILING_OPTIONAL_FIELDS {
+                    padded.push(0);
+                    if let Ok(context) = postcard::from_bytes(&padded) {
+                        return Ok(context);
+                    }
+                }
+                Err(e)
             })
             .map_err(|e| EngineError::Serialization(format!("space context: {e}"))),
         Some((v, _)) => Err(EngineError::Serialization(format!(
@@ -57,8 +67,9 @@ pub fn decode_space_context(bytes: &[u8]) -> Result<SpaceContext, EngineError> {
 /// only as new fields at the END of [`SpaceContext`]; postcard ignores trailing
 /// bytes, so an older build still READS what it knows (name, roles, bans, ...)
 /// but must never write the context back without the part it skipped. The one
-/// tolerated difference is the context written before `direct` existed (one
-/// byte shorter; see [`decode_space_context`]).
+/// tolerated difference is a context written before its last optional fields
+/// existed (shorter by one zero byte per missing field; see
+/// [`decode_space_context`]).
 pub fn context_fully_read(bytes: &[u8]) -> bool {
     let Ok(context) = decode_space_context(bytes) else {
         return false;
@@ -66,7 +77,10 @@ pub fn context_fully_read(bytes: &[u8]) -> bool {
     let Ok(again) = encode_space_context(&context) else {
         return false;
     };
-    again == bytes || (again.len() == bytes.len() + 1 && again.starts_with(bytes))
+    again.len() >= bytes.len()
+        && again.len() - bytes.len() <= TRAILING_OPTIONAL_FIELDS
+        && again.starts_with(bytes)
+        && again[bytes.len()..].iter().all(|b| *b == 0)
 }
 
 /// Why a context change is refused.
@@ -110,6 +124,8 @@ pub enum ContextRefusal {
     OwnerNotMember,
     #[error("a member who leaves the space keeps no role in it")]
     RolesKept,
+    #[error("a private channel's parent space never changes")]
+    Parent,
 }
 
 /// The accounts in `removed` that hold no leaf after the commit (each once).
@@ -217,6 +233,10 @@ pub fn authorize_context_change(
     }
     if old.deleted.is_some() && new != old {
         return Err(ContextRefusal::Deleted);
+    }
+    // A private channel's parent is fixed when it is created.
+    if new.parent != old.parent {
+        return Err(ContextRefusal::Parent);
     }
     new.validate()
         .map_err(|e| ContextRefusal::Invalid(e.to_string()))?;
@@ -490,7 +510,7 @@ pub(super) fn context_guard(change: &harmony_crypto::CommitChange<'_>) -> Result
         change.seated,
     )
     .and_then(|()| authorize_owner(&old, &new, change.seated))
-        .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())
 }
 
 /// The result of [`Engine::admission`]: whose device asks, and what to do with it.

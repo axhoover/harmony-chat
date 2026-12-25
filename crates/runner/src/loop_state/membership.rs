@@ -143,6 +143,7 @@ impl LoopState {
         engine: &mut Engine<S>,
         space: SpaceId,
         name: String,
+        parent: Option<SpaceId>,
     ) -> Result<(), RunnerError> {
         // Mint the space's random gossip topic key (#105) and persist it BEFORE
         // the group state exists, so a crash can never revive a member without
@@ -152,7 +153,7 @@ impl LoopState {
         let topic_key = generate_topic_key()?;
         let prior = engine.topic_key(&space)?;
         engine.save_topic_key(&space, &topic_key.0)?;
-        let step = match engine.create_space(&space, &name) {
+        let step = match engine.create_space_in(&space, &name, parent.as_ref()) {
             Ok(step) => step,
             Err(e) => {
                 let restored = match prior {

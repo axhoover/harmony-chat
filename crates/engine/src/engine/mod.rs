@@ -985,7 +985,10 @@ impl<S: EngineStore> Engine<S> {
 
     /// Merge a Lamport time seen on an op of `space` into that space's clock.
     pub(super) fn observe_clock(&mut self, space: &SpaceId, logical: u64) {
-        self.clocks.entry(space.clone()).or_default().observe(logical);
+        self.clocks
+            .entry(space.clone())
+            .or_default()
+            .observe(logical);
     }
 
     /// Whether a locally-issued commit is currently in flight for `space`.
@@ -1403,8 +1406,8 @@ mod signals;
 mod space_context;
 pub use roles::{decode_roles, encode_roles, ROLES_VERSION};
 pub use space_context::{
-    apply_context_edit, authorize_commit, authorize_context_change, authorize_owner, context_fully_read, decode_space_context,
-    encode_space_context, AdmissionCheck, ContextRefusal,
+    apply_context_edit, authorize_commit, authorize_context_change, authorize_owner,
+    context_fully_read, decode_space_context, encode_space_context, AdmissionCheck, ContextRefusal,
 };
 mod sync;
 mod testing;
