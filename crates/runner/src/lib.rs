@@ -884,6 +884,8 @@ pub(crate) enum Command {
     CreateSpace {
         space: SpaceId,
         name: String,
+        /// The parent space when this is a private channel of it.
+        parent: Option<SpaceId>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     JoinSpace {
@@ -1447,8 +1449,34 @@ impl RunnerHandle {
     /// real space takes a random one).
     pub async fn create_space_as(&self, space: SpaceId, name: &str) -> Result<(), RunnerError> {
         let name = name.to_string();
-        self.request(|reply| Command::CreateSpace { space, name, reply })
-            .await?
+        self.request(|reply| Command::CreateSpace {
+            space,
+            name,
+            parent: None,
+            reply,
+        })
+        .await?
+    }
+
+    /// Create a PRIVATE CHANNEL of `parent` (a space of its own whose context
+    /// records `parent` for good): its members follow the parent's membership, so
+    /// whoever is banned or removed from `parent`, or leaves it, leaves this one
+    /// too (`loop_state::private_follow`). Returns the new space's id.
+    pub async fn create_private_channel(
+        &self,
+        parent: SpaceId,
+        name: &str,
+    ) -> Result<SpaceId, RunnerError> {
+        let space = SpaceId(crate::loop_state::membership::random_bytes()?);
+        let name = name.to_string();
+        self.request(|reply| Command::CreateSpace {
+            space: space.clone(),
+            name,
+            parent: Some(parent),
+            reply,
+        })
+        .await??;
+        Ok(space)
     }
 
     /// Join `space`, bootstrapping the overlay to `bootstrap`. If we are
@@ -2464,6 +2492,7 @@ impl Runner {
             local_addr: local_addr.clone(),
             avatar_dir: config.avatar_dir,
             last_protect_refresh_ms: 0,
+            follow: crate::loop_state::private_follow::FollowState::default(),
             membership: crate::loop_state::membership::MembershipState {
                 welcome_dest: HashMap::new(),
                 deleted_seen: HashMap::new(),
@@ -2497,6 +2526,7 @@ impl Runner {
             call: crate::loop_state::call::CallState {
                 media_spaces: HashSet::new(),
                 rooms: HashMap::new(),
+                my_join: HashMap::new(),
                 peer_rooms: HashMap::new(),
                 media_peers: HashMap::new(),
                 media_rekey_pending: HashMap::new(),

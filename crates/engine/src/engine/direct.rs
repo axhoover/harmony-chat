@@ -336,7 +336,7 @@ fn items_fit(items: &[WireMessage]) -> bool {
         && bytes <= MAX_REQUEST_ITEM_BYTES
         && items
             .iter()
-            .all(|w| w.content_kind == content_kinds::POST && w.time.logical <= MAX_LOGICAL)
+            .all(|w| w.content_kind == content_kinds::POST && w.time.logical <= logical_cap(0))
 }
 
 /// Load every persisted conversation record.
@@ -990,7 +990,7 @@ impl<S: EngineStore> Engine<S> {
     ) -> Result<(), EngineError> {
         for wire in items {
             let message = message_of(author, conversation, wire);
-            self.clock.observe(message.time.logical);
+            self.observe_clock(conversation, message.time.logical);
             if message.is_expired(now_ms)
                 || !allowed_in_direct(&message.content)
                 || message.content.validate().is_err()
@@ -1027,7 +1027,7 @@ impl<S: EngineStore> Engine<S> {
         if items.len() >= MAX_REQUEST_ITEMS || used + body.len() > MAX_REQUEST_ITEM_BYTES {
             return Err(EngineError::DirectRequestFull);
         }
-        let logical = self.clock.tick();
+        let logical = self.tick_clock(conversation);
         let wire = WireMessage {
             time: SendTime {
                 logical,

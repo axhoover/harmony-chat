@@ -276,7 +276,12 @@ rate-limit per requester.
 
 **Status: fixed** (December 2026 audit, [security-audit-2026-12.md](security-audit-2026-12.md)
 A3): an op stamped past `MAX_LOGICAL` ($2^{48}$) is dropped on receipt and skipped in a history
-bundle, before the clock observes it. The text below describes the original defect.
+bundle, before the clock observes it. That fix was incomplete (logic review L1, 2026-12-25):
+an op stamped exactly AT the cap was accepted and pinned every receiver's engine-wide clock,
+after which all their ops were dropped by everyone, in every space. Now each space has its own
+clock and the cap is per sending epoch, `logical_cap(e)` $= (e+1) \cdot 2^{32}$; a pinned
+clock costs one self-update commit (docs/sync-model.md R7). The text below describes the
+original defect.
 
 
 `LamportClock::observe` takes `max(local, remote) + 1`, saturating

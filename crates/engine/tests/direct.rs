@@ -627,25 +627,33 @@ fn a_conversation_admits_only_its_two_accounts_and_never_changes() {
         already_member,
     };
     // Either party adds either party's devices and removes leaves.
-    assert!(authorize_commit(&dm, &dm, &b, &[leaf(&a, false)], &[]).is_ok());
-    assert!(authorize_commit(&dm, &dm, &a, &[leaf(&a, true)], std::slice::from_ref(&b)).is_ok());
+    assert!(authorize_commit(&dm, &dm, &b, &[leaf(&a, false)], &[], &[]).is_ok());
+    assert!(authorize_commit(
+        &dm,
+        &dm,
+        &a,
+        &[leaf(&a, true)],
+        std::slice::from_ref(&b),
+        &[]
+    )
+    .is_ok());
     // Nobody else comes in, nobody else commits.
     assert!(matches!(
-        authorize_commit(&dm, &dm, &a, &[leaf(&c, false)], &[]),
+        authorize_commit(&dm, &dm, &a, &[leaf(&c, false)], &[], &[]),
         Err(ContextRefusal::Direct)
     ));
     assert!(matches!(
-        authorize_commit(&dm, &dm, &c, &[], std::slice::from_ref(&a)),
+        authorize_commit(&dm, &dm, &c, &[], std::slice::from_ref(&a), &[]),
         Err(ContextRefusal::Direct)
     ));
     // The context is fixed, and a space never turns into a conversation.
     let mut renamed = dm.clone();
     renamed.direct = Some(DirectParties::new(&a, &c));
-    assert!(authorize_commit(&dm, &renamed, &a, &[], &[]).is_err());
+    assert!(authorize_commit(&dm, &renamed, &a, &[], &[], &[]).is_err());
     let space = SpaceContext::new("club".into());
     let mut converted = space.clone();
     converted.direct = Some(DirectParties::new(&a, &b));
-    assert!(authorize_commit(&space, &converted, &a, &[], &[]).is_err());
+    assert!(authorize_commit(&space, &converted, &a, &[], &[], &[]).is_err());
     // A conversation is never joined by invite.
     assert!(SpaceContext {
         meta: harmony_core_types::SpaceMeta {

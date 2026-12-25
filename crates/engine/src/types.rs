@@ -444,7 +444,8 @@ pub enum EngineEvent {
     /// `context`: after we create or join a space, and after any commit changes it.
     SpaceContextChanged {
         space: SpaceId,
-        context: harmony_core_types::SpaceContext,
+        /// Boxed: a context is far larger than any other event.
+        context: Box<harmony_core_types::SpaceContext>,
     },
     /// RUNNER-emitted: the health of `space`'s relay (its depot, `docs/relay.md`),
     /// on every CHANGE (flip-only, like `SyncStateChanged`).
@@ -664,8 +665,8 @@ pub enum EngineEvent {
     /// [`Self::SpeakingChanged`]; lets the app flip its Share button back and say why.
     ScreenShareEnded { space: SpaceId },
     /// OUR call on `space` ended on THIS device because another device of our account
-    /// joined a call in another channel of the space (an account is in one voice room
-    /// per space). RUNNER-emitted and LOCAL, like [`Self::ScreenShareEnded`]; lets the
+    /// logged a newer join, in this room or another (an account is in a call on ONE
+    /// device, `call::call_takeover`). RUNNER-emitted and LOCAL, like [`Self::ScreenShareEnded`]; lets the
     /// app clear its call controls and say why.
     CallMovedToAnotherDevice { space: SpaceId },
     /// A membership change on `space` (an add, removal or key update) was refused
@@ -821,6 +822,11 @@ pub enum EngineError {
     /// The space carries no context this build can read.
     #[error("space {0:?} has no readable context")]
     NoSpaceContext(SpaceId),
+    /// The space's settings hold something a newer Harmony added. This build
+    /// shows what it can read but never rewrites them, so nothing it does not
+    /// know is lost (logic review L4).
+    #[error("this space uses settings from a newer version of Harmony: update to change them")]
+    ContextNeedsUpdate(SpaceId),
     #[error("no pending key package for channel {0:?}")]
     NotJoining(SpaceId),
     /// A relay Welcome's topic key does not match the invite's check: the

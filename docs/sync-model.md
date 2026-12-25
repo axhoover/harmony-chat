@@ -104,7 +104,10 @@ missed in every configuration where the data comes by another.
 | Edits, deletes, moderation | target's author, or a higher-ranked moderator | as chat ops | newest edit by key wins; delete permanent, in either order | sound (permutation-tested) |
 | Reactions | reactor | as chat ops | newest op per (target, emoji, reactor) | sound |
 | Space-state ops: channels, emoji, pins, policy | per permission | as chat ops, always in the bundle | per-kind folds | sound |
-| Call ops | author account | as chat ops, never in a bundle | newest op per author | sound; per account by design |
+| Lamport time of an op | the author's clock for that space | with the op | per space; an op stamped above `logical_cap(e)` of its sending epoch e is dropped by every member (R7) | **fixed** (L1) |
+| Call ops | author account | as chat ops, never in a bundle | newest op per author; ONE device of an account is in a call of a space (R8) | **fixed** (L5) |
+| Role assignments | Manage roles, judged per epoch | commits (space context) | the context of the agreed epoch; an account's roles go in the commit that removes its last leaf (R9) | **fixed** (L3) |
+| Private-channel membership | the private channel's members, under its own roles | commits of the private channel | follows the parent named in its agreed context (R10) | **fixed** (L9) |
 | Profile record | any device of the account, signed | gossip, peer buffer, relay folder, profile pull | max of (version, H(record)) (R6) | **fixed** (F6) |
 | Account record | account root | gossip, peer buffer, link | KERI log merge; a fork raises `AccountForked` | not examined in depth |
 | File bytes, custom emoji images | sender serves, any holder re-serves | blob fetch, relay file buffer | content-addressed; the download reconciler (R1) | **fixed** (F1) |
@@ -153,7 +156,8 @@ configuration that meets its fairness condition.
 | 1 | Relation of sender to receiver | same device; sibling device of the same account; another account |
 | 2 | Online overlap of a holder and the receiver | now; later, within the buffer's 3 days; later, after 3 days; never |
 | 3 | Relay folder | none; working; failing; replaced by a new link; relay-only mode on some members |
-| 4 | Receiver's membership at e(o) | member; joined later (newcomer); sibling linked later; removed; left; banned |
+| 4 | Receiver's membership at e(o) | member; joined later (newcomer); sibling linked later; removed; left; banned; removed, left or banned in the PARENT of a private channel |
+| 4b | Builds in one space | one version; an older build that reads only part of the space context (it never rewrites it, R11) |
 | 5 | Carrier that delivers first | gossip; catch-up; relay folder; bundle; link history; DM route |
 | 6 | Concurrent commits at one epoch | 0; 1; 2; 3 or more; during a partition |
 | 7 | Op concurrent with a commit | no; yes, receiver applies the commit first; yes, op first |
@@ -189,6 +193,13 @@ adds it here and checks every obligation against it.
 | F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | research | DEFERRED #6 |
 | F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | adopted |
 | F10 | No repair of history older than the peer buffer | P3 | D4 | adopted |
+| L1 | One op stamped at the fixed Lamport cap pinned every receiver's engine-wide clock; their later ops were dropped by everyone, in every space | P3 | R7 | **fixed** |
+| L2 | A read mark over Lamport time misses ops that arrive late with a low time (offline posts) | P8 | D3 (per-device receipt order) | adopted, sync thread |
+| L3 | Roles survived a kick or a leave, so rejoining restored them | P2 | R9 | **fixed** |
+| L4 | An older build dropped context fields it did not know when it edited the context | P1 | R11 | **fixed** |
+| L5 | Call ops name an account: one device leaving took the person out of a call another device was in | P4 | R8 | **fixed** |
+| L8 | Ownership could go to an account with no leaf: nobody could delete or hand on the space | P2 | `authorize_owner` | **fixed** |
+| L9 | Bans, kicks and leaves of the parent did not reach its private channels | P2 | R10 | **fixed** (honest clients; see R10) |
 
 ### Rules in force
 
@@ -204,6 +215,33 @@ adds it here and checks every obligation against it.
 - **R6 Profiles.** Records are ordered by (version, H(signing bytes)) and the maximum is
   kept, so concurrent edits from two devices converge on one record everywhere. The store
   accepts an equal version; the engine's order decides.
+
+- **R7 Clocks.** One Lamport clock per space. An op stamped above
+  `logical_cap(e) = (e + 1) · 2^32` for the epoch e it was SENT in is dropped on receipt
+  (live, catch-up, relay, bundle) and never observed. The rule depends only on the op and
+  the agreed epoch, so every member decides alike (a cap relative to what each receiver has
+  seen would not). A forger can pin a space's clocks at the cap for one epoch: an honest send
+  past it waits and stages a self-update, and the next epoch raises the cap
+  (`Engine::dispatch_send`). TLA+ module `Clocks`.
+- **R8 One device per call.** A call op names an account; the device whose join is not the
+  account's newest call op hangs up WITHOUT logging a leave (`call_takeover`). A late leave
+  from a device that lost the call is answered by logging our join again.
+- **R9 Roles leave with the member.** A commit that removes an account's last leaf drops its
+  role assignments in the same commit (`without_roles_of_gone`); every member refuses one
+  that keeps them (`ContextRefusal::RolesKept`). Dropping them needs no Manage roles.
+- **R10 Private channels follow the parent.** A private channel's agreed context names its
+  parent (`SpaceContext::parent`, fixed at creation; never the folded link). Level-triggered
+  in the runner (`loop_state/private_follow.rs`): a device no longer in the parent hands
+  any private channel it owns to the highest-ranked member still in the parent, then leaves
+  it; a member missing from the parent is removed there (banned there too if the parent
+  banned them) by ONE designee among the members who may remove them, at once for a parent
+  ban and after a 10-minute grace otherwise (our view of the parent may lag). It is a normal
+  kick or ban of the private channel, checked by every member under its own roles; what no
+  member there may remove (a misbehaving owner) is reported, not forced.
+- **R11 Older builds never rewrite the context.** New context information is appended as new
+  fields at the END of `SpaceContext`. A build reads what it knows and refuses to edit a
+  context it cannot re-encode byte for byte (`context_fully_read`,
+  `EngineError::ContextNeedsUpdate`); its automatic removals wait for an updated member.
 
 ### Adopted, not yet built
 
@@ -226,7 +264,7 @@ adds it here and checks every obligation against it.
 
 ## 7. The TLA+ model
 
-[`spec/tla`](../spec/tla) has three modules. Each is checked at small bounds by TLC, in
+[`spec/tla`](../spec/tla) has four modules. Each is checked at small bounds by TLC, in
 several configurations: the configuration of the rule in force must hold, and the old or
 unsafe rule must still fail, which shows the model can tell them apart.
 `spec/tla/check.sh` runs them all and compares each outcome with the expected one.
@@ -236,6 +274,7 @@ unsafe rule must still fail, which shows the model can tell them apart.
 | `Delivery` | NoLoss (P3, safety form): an op sent is held everywhere or still buffered somewhere | acks per account (fails, F2); implicit per device (fails, F2b); explicit (holds, R2) | 2 accounts, 3 devices, 3 ops |
 | `Blobs` | Available (P5, liveness under Φ_blob) | edge-triggered (fails, F1); level-triggered (holds, R1) | 3 devices, 2 files |
 | `Commits` | Agreement (P1) for one epoch | gossip (fails, F8); mixed relay-only and gossip (fails, F9); relay folder as sequencer (holds, D2) | 3 members, 3 commits |
+| `Clocks` | Agreement on accepting an op, and no honest op dropped, against a member who stamps any time | fixed cap (fails, L1); cap relative to the receiver's highest time seen (fails); cap per sending epoch with a commit past a pinned clock (holds, R7) | 2 honest devices, times up to 7, 2 commits |
 
 What the model does not cover: MLS itself, the fold rules (tested by permutation in
 `harmony-model`), age-based retention (the documented fairness limit), and anything below

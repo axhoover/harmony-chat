@@ -1377,7 +1377,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     let handle = session.handle.clone();
                     spawn(async move { refresh_file_held(ui, &handle, icon.hash).await });
                 }
-                ui.contexts.write().insert(space, context);
+                ui.contexts.write().insert(space, *context);
             }
             EngineEvent::DepotStatusChanged { space, status } => {
                 ui.depot_status.write().insert(space, status);
@@ -1699,7 +1699,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 helpers::clear_call_ui(ui, &space);
                 show_notice(
                     ui,
-                    "This call ended here: another of your devices joined a call in a different channel."
+                    "This call moved to another of your devices: it joined a call there."
                         .to_string(),
                 );
             }

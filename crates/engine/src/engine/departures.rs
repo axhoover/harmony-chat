@@ -62,7 +62,7 @@ impl<S: EngineStore> Engine<S> {
             return Err(EngineError::OwnerMustTransfer);
         }
         let content = Content::Leave;
-        let logical = self.clock.tick();
+        let logical = self.tick_clock(space);
         let message = Message {
             id: message_id(&self.me, space, logical, &content)?,
             space: space.clone(),
