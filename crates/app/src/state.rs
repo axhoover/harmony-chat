@@ -116,6 +116,14 @@ pub(crate) struct InvitePrompt {
     pub(crate) link: Option<String>,
 }
 
+/// A channel's unsent message-box text and the members its `@Name`s were picked
+/// as (the ids a send notifies).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ChannelDraft {
+    pub(crate) text: String,
+    pub(crate) mentions: Vec<(String, IdentityId)>,
+}
+
 /// The message the composer is currently REPLYING to (a quoted-reply draft). Holds the
 /// target id plus a CACHED author name + one-line snippet so the composer banner renders
 /// without re-resolving the feed, and the `space` it belongs to so a space switch
@@ -398,6 +406,11 @@ pub(crate) struct Ui {
     /// any. Set by the ↩ hover affordance on a message; rendered as a banner above the
     /// composer textarea; cleared on send / ✕ / Esc / space switch.
     pub(crate) replying_to: Signal<Option<ReplyTarget>>,
+    /// Unsent message-box text per (space, channel), so switching channels keeps
+    /// what was being written (Discord-style). Session-only.
+    pub(crate) drafts: Signal<HashMap<(SpaceId, ChannelId), ChannelDraft>>,
+    /// The picture open in the full-size image viewer (clicked in a message).
+    pub(crate) image_viewer: Signal<Option<harmony_core_types::FileRef>>,
     /// The open thread panel, pinned-messages popover and poll dialog.
     pub(crate) community: Signal<crate::community::Panels>,
     /// The message being edited in place, if any. Cleared on save, Esc, or a
