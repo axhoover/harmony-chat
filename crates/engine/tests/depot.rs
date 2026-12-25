@@ -422,3 +422,126 @@ fn a_forged_commit_cannot_make_a_reader_discard_the_real_one() {
     assert_eq!(bob.engine.epoch(&ch), Some(before + 1));
     assert_eq!(bob.engine.space_context(&ch).unwrap().meta.name, "real");
 }
+
+// === The relay folder as commit sequencer (docs/sync-model.md D2) ===
+
+fn wire(mls: &[u8]) -> Vec<u8> {
+    [&[TAG_LIVE][..], mls].concat()
+}
+
+/// Two members commit at once; the LOWER-hash commit reaches the folder late
+/// (after the window). The committers also meet live. Returns, per device in
+/// [alice, bob, carol], its space context after everyone settled.
+fn race(sequenced: bool) -> Vec<harmony_core_types::SpaceContext> {
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    let mut carol = new_account("carol");
+    found_with(&mut alice, &mut [&mut bob, &mut carol]);
+    let ch = space();
+    for dev in [&mut alice, &mut bob, &mut carol] {
+        dev.engine.set_commit_sequencer(&ch, sequenced);
+    }
+    let a_commit = rename(&mut alice, "alice", 100_000);
+    let c_step = carol.engine.self_update(&ch, 100_000).unwrap();
+    let c_commit = live_frames(&c_step).pop().expect("carol's commit");
+    let a_low = harmony_relay::CommitId::of(&a_commit) < harmony_relay::CommitId::of(&c_commit);
+    // The higher-hash commit is stored first; the lower one after the window.
+    let (a_stored, c_stored) = if a_low {
+        (10_000 + DEPOT_COMMIT_WINDOW_MS + 1, 10_000)
+    } else {
+        (10_000, 10_000 + DEPOT_COMMIT_WINDOW_MS + 1)
+    };
+    // The committers meet live.
+    alice
+        .engine
+        .handle_inbound(&ch, &carol.id, &wire(&c_commit), 100_001)
+        .unwrap();
+    carol
+        .engine
+        .handle_inbound(&ch, &alice.id, &wire(&a_commit), 100_001)
+        .unwrap();
+    alice.engine.tick(200_000).unwrap();
+    carol.engine.tick(200_000).unwrap();
+    // Everyone reads the folder. A reader never fetches its own files; while
+    // the folder sequences, the runner hands its own commit back.
+    let server_now = 10_000 + 2 * DEPOT_COMMIT_WINDOW_MS + 10;
+    let all = [frame(&a_commit, a_stored), frame(&c_commit, c_stored)];
+    for (dev, own) in [(&mut alice, 0usize), (&mut bob, 2), (&mut carol, 1)] {
+        let frames: Vec<DepotFrame> = all
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != own || sequenced)
+            .map(|(_, f)| f.clone())
+            .collect();
+        dev.engine
+            .apply_depot_frames(&ch, &frames, server_now, 200_100)
+            .unwrap();
+        dev.engine.tick(300_000).unwrap();
+    }
+    [&alice, &bob, &carol]
+        .iter()
+        .map(|d| d.engine.space_context(&ch).unwrap())
+        .collect()
+}
+
+/// F9, kept as the residual of members on different rules: without the folder
+/// as sequencer, the committers settle live on the lower hash while a reader
+/// of the folder applies the one stored in the window, and the space forks.
+#[test]
+fn without_the_sequencer_a_late_lower_hash_forks_the_space() {
+    let contexts = race(false);
+    assert_eq!(
+        contexts[0], contexts[2],
+        "the committers agree with each other"
+    );
+    assert_ne!(contexts[0], contexts[1], "but not with the folder's reader");
+}
+
+/// D2: with the folder sequencing commits, every member applies the folder's
+/// winner (the commit stored within the window), even the committer whose own
+/// commit has the lower hash.
+#[test]
+fn with_the_sequencer_everyone_applies_the_folders_winner() {
+    let contexts = race(true);
+    assert_eq!(contexts[0], contexts[1]);
+    assert_eq!(contexts[1], contexts[2]);
+}
+
+/// While the folder sequences commits the settle timer never finalizes our
+/// own commit: only the folder does, once its window closes on it.
+#[test]
+fn with_the_sequencer_only_the_folder_finalizes_our_commit() {
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    found_with(&mut alice, &mut [&mut bob]);
+    let ch = space();
+    alice.engine.set_commit_sequencer(&ch, true);
+    let before = alice.engine.epoch(&ch).unwrap();
+    let commit = rename(&mut alice, "mine", 100_000);
+    alice.engine.tick(1_000_000).unwrap();
+    assert!(alice.engine.has_pending_commit(&ch), "no timer finalize");
+    let held = alice
+        .engine
+        .apply_depot_frames(&ch, &[frame(&commit, 50_000)], 50_000, 1_000_001)
+        .unwrap();
+    assert_eq!(held.settled, vec![false], "inside the window: held");
+    assert!(alice.engine.has_pending_commit(&ch));
+    alice
+        .engine
+        .apply_depot_frames(
+            &ch,
+            &[frame(&commit, 50_000)],
+            50_000 + DEPOT_COMMIT_WINDOW_MS,
+            1_000_002,
+        )
+        .unwrap();
+    assert!(!alice.engine.has_pending_commit(&ch));
+    assert_eq!(alice.engine.epoch(&ch), Some(before + 1));
+    // A commit from gossip is left for the folder.
+    bob.engine.set_commit_sequencer(&ch, true);
+    bob.engine
+        .handle_inbound(&ch, &alice.id, &wire(&commit), 1_000_003)
+        .unwrap();
+    bob.engine.tick(2_000_000).unwrap();
+    assert_eq!(bob.engine.epoch(&ch), Some(before));
+}

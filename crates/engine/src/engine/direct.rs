@@ -965,6 +965,7 @@ impl<S: EngineStore> Engine<S> {
                 group,
                 pending: None,
                 foreign_settle: None,
+                past_epoch_since: None,
                 call_keys: CallKeys::new(
                     self.config.call_cipher_suite,
                     self.config.call_epoch_bits,

@@ -157,6 +157,24 @@ pub fn resolve_epoch(
     }
 }
 
+/// Converge `group` onto a commit an outside SEQUENCER already chose for this
+/// epoch (the space's relay folder, docs/sync-model.md D2): our own pending
+/// commit, if any, LOST whatever its hash, because every member that reads the
+/// folder adopts the same winner. Rolls back our commit (not our intent) and
+/// applies the winner.
+pub fn adopt_sequenced(group: &mut SpaceGroup, winning: &[u8]) -> Result<Outcome, RelayError> {
+    let had_pending = group.has_pending_commit();
+    if had_pending {
+        group.discard_pending_commit()?;
+    }
+    apply_winning_commit(group, winning)?;
+    Ok(if had_pending {
+        Outcome::LocalLost
+    } else {
+        Outcome::NoConflict
+    })
+}
+
 /// Apply a commit we have decided is the winner. The group must have no pending
 /// commit of its own at this point, so `process_incoming` cleanly merges it.
 fn apply_winning_commit(group: &mut SpaceGroup, commit: &[u8]) -> Result<(), RelayError> {
