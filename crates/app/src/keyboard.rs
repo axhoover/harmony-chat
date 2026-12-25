@@ -8,7 +8,8 @@
 //!   message list, single-letter message actions click the focused line's own buttons,
 //!   and Escape from the message list returns to the composer.
 //! - **App actions** it posts back to Rust by name (see [`Action`]): settings, the
-//!   shortcut sheet, the quick switcher, channel and space stepping, mute, leave call,
+//!   shortcut sheet, the quick switcher, channel and space stepping, Ctrl/Cmd+1 for
+//!   Direct messages and Ctrl/Cmd+2..9 for the spaces in rail order, mute, leave call,
 //!   zoom.
 //!
 //! Single-letter keys act ONLY while focus is on a message line, never while typing,
@@ -33,6 +34,10 @@ pub(crate) enum Action {
     UnreadNext,
     SpacePrev,
     SpaceNext,
+    /// Ctrl/Cmd+1: Direct messages (the Home slot at the top of the rail).
+    Home,
+    /// Ctrl/Cmd+2..9: the rail's joined space at this 0-based position.
+    SpaceAt(usize),
     Mute,
     Deafen,
     LeaveCall,
@@ -55,13 +60,21 @@ impl Action {
             "unread-next" => Self::UnreadNext,
             "space-prev" => Self::SpacePrev,
             "space-next" => Self::SpaceNext,
+            "home" => Self::Home,
             "mute" => Self::Mute,
             "deafen" => Self::Deafen,
             "leave-call" => Self::LeaveCall,
             "zoom-in" => Self::ZoomIn,
             "zoom-out" => Self::ZoomOut,
             "zoom-reset" => Self::ZoomReset,
-            _ => return None,
+            other => {
+                // "space-1" ..= "space-8", counted from 1 like the keys after Home.
+                let n: usize = other.strip_prefix("space-")?.parse().ok()?;
+                if !(1..=8).contains(&n) {
+                    return None;
+                }
+                Self::SpaceAt(n - 1)
+            }
         })
     }
 }
@@ -96,6 +109,16 @@ pub(crate) const GLOBAL_KEYS_JS: &str = r#"
     if (mod && !e.altKey && (e.key === '=' || e.key === '+')) { e.preventDefault(); send('zoom-in'); return; }
     if (mod && !e.altKey && e.key === '-') { e.preventDefault(); send('zoom-out'); return; }
     if (mod && !e.altKey && e.key === '0') { e.preventDefault(); send('zoom-reset'); return; }
+    // Ctrl/Cmd+1 opens Direct messages, 2..9 the spaces in rail order. By physical key
+    // (e.code), so it also works where the digits need Shift (AZERTY).
+    if (mod && !e.altKey && !overlayOpen()) {
+      const digit = /^Digit([1-9])$/.exec(e.code || '');
+      if (digit) {
+        e.preventDefault();
+        const n = Number(digit[1]);
+        send(n === 1 ? 'home' : 'space-' + (n - 1)); return;
+      }
+    }
     if (e.altKey && mod && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
       e.preventDefault(); send(e.key === 'ArrowUp' ? 'space-prev' : 'space-next'); return;
     }
@@ -249,9 +272,37 @@ pub(crate) fn run(ui: Ui, action: Action) {
             step_channel(ui, action == Action::UnreadNext, true)
         }
         Action::SpacePrev | Action::SpaceNext => {
-            let spaces = ui.spaces.peek().clone();
-            let current = ui.selected.peek().clone();
+            // Step along what the rail shows: a private channel listed under its
+            // parent is not a stop, and while one is open we step from its parent.
+            let family = crate::private_channels::family_now(ui);
+            let spaces = crate::nav::rail_spaces(&ui.spaces.peek(), &family);
+            let current = ui
+                .selected
+                .peek()
+                .clone()
+                .map(|s| family.get(&s).cloned().unwrap_or(s));
             if let Some(space) = step(&spaces, current.as_ref(), action == Action::SpaceNext) {
+                crate::a11y::announce(
+                    ui,
+                    crate::a11y::Announcement::polite(format!(
+                        "Space {}",
+                        crate::helpers::space_label(ui, &space)
+                    )),
+                );
+                select_space(ui, space);
+            }
+        }
+        Action::Home => {
+            if in_session {
+                ui.show_settings.clone().set(false);
+                ui.selected.clone().set(None);
+                crate::a11y::announce(ui, crate::a11y::Announcement::polite("Direct messages"));
+            }
+        }
+        Action::SpaceAt(position) => {
+            let family = crate::private_channels::family_now(ui);
+            let spaces = crate::nav::rail_spaces(&ui.spaces.peek(), &family);
+            if let Some(space) = spaces.get(position).cloned() {
                 crate::a11y::announce(
                     ui,
                     crate::a11y::Announcement::polite(format!(
@@ -370,6 +421,11 @@ pub(crate) const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl/Cmd+K", "Jump to a space or channel"),
     ("Alt+Up / Alt+Down", "Previous / next channel"),
     ("Alt+Shift+Up / Down", "Previous / next unread channel"),
+    ("Ctrl/Cmd+1", "Direct messages"),
+    (
+        "Ctrl/Cmd+2 to 9",
+        "The first, second, ... eighth space in the list",
+    ),
     ("Ctrl/Cmd+Alt+Up / Down", "Previous / next space"),
     (
         "Alt+Up / Down on a space",
@@ -643,6 +699,7 @@ mod tests {
             "switcher",
             "space-prev",
             "space-next",
+            "home",
             "mute",
             "deafen",
             "leave-call",
@@ -663,6 +720,13 @@ mod tests {
         }
         assert!(GLOBAL_KEYS_JS.contains("'unread-' : 'channel-'"));
         assert_eq!(Action::parse("nope"), None);
+        // Ctrl/Cmd+2..9 are sent as "space-1" ..= "space-8".
+        assert!(GLOBAL_KEYS_JS.contains("'space-' + (n - 1)"));
+        assert_eq!(Action::parse("space-1"), Some(Action::SpaceAt(0)));
+        assert_eq!(Action::parse("space-8"), Some(Action::SpaceAt(7)));
+        for bad in ["space-0", "space-9", "space-", "space-x", "space--1"] {
+            assert_eq!(Action::parse(bad), None, "{bad}");
+        }
     }
 
     #[test]
