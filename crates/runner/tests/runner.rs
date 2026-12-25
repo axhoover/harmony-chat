@@ -1482,6 +1482,59 @@ async fn a_joiner_sees_history_from_before_it_joined() {
     );
 }
 
+/// Sync model F1 / rule R1: a file reaches a device by WHATEVER carried its
+/// message. A photo posted before the joiner arrived reaches it only in the state
+/// bundle beside the Welcome (not live gossip, not catch-up); the joiner must
+/// still download it without a click.
+#[tokio::test]
+async fn a_joiner_downloads_a_photo_from_before_it_joined() {
+    init_tracing();
+    let ch = space();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    timeout(T, found(&a.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    let bytes = make_test_png(8, 8, 3);
+    let hash = *blake3::hash(&bytes).as_bytes();
+    timeout(
+        T,
+        a.handle.send_file(
+            ch.clone(),
+            harmony_core_types::ChannelId::GENERAL,
+            RawFile {
+                bytes: bytes.clone(),
+                name: "photo.png".to_string(),
+            },
+            None,
+        ),
+    )
+    .await
+    .expect("send timeout")
+    .expect("send ok");
+    timeout(T, join(&b.handle, &ch, vec![a.handle.local_peer_addr()]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(
+        &mut b_events,
+        "B has the photo",
+        |e| matches!(e, EngineEvent::FileAvailable { hash: h } if *h == hash),
+    )
+    .await;
+    assert!(
+        timeout(T, b.handle.has_file(hash))
+            .await
+            .expect("has_file timeout")
+            .expect("has_file ok"),
+        "B holds the photo from before it joined"
+    );
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+}
+
 /// A member whose stored topic key is missing is REFUSED on rejoin with a typed
 /// error, never silently dropped onto some other (guessable) topic.
 #[tokio::test]
@@ -4119,7 +4172,7 @@ async fn wait_file_available(events: &mut StateEvents, what: &str, hash: [u8; 32
 /// device: live, it is fetched with no click (the bug: the auto-fetch skipped
 /// every message authored by our own account, so a picture sent from the
 /// laptop never showed on a newly linked phone), and one sent before the link
-/// (in the transferred history) downloads on request from the sibling.
+/// (in the transferred history) downloads by itself too.
 #[tokio::test]
 async fn a_linked_device_gets_the_files_its_sibling_sends() {
     use harmony_runner::link::{open_link, NewDeviceLink};
@@ -4227,24 +4280,23 @@ async fn a_linked_device_gets_the_files_its_sibling_sends() {
         .expect("the phone holds the photo");
     assert_eq!(read, live, "the photo reads back byte-identically");
 
-    // From the linked history: the Download button pulls it from the laptop.
-    assert!(
-        !timeout(T, phone.has_file(before_hash))
-            .await
-            .expect("has_file timeout")
-            .expect("has_file ok"),
-        "a file from the transferred history is not held yet"
-    );
+    // From the linked history: no click needed either (sync model rule R1: a
+    // file is wanted because a live message references it, whatever carried
+    // the message), and a click on Download still works.
+    timeout(T, async {
+        loop {
+            if phone.has_file(before_hash).await.expect("has_file ok") {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the phone downloads the photo from the transferred history");
     timeout(T, phone.fetch_file(ch.clone(), before_id))
         .await
         .expect("fetch timeout")
         .expect("fetch ok");
-    wait_file_available(
-        &mut phone_events,
-        "phone fetches the earlier photo",
-        before_hash,
-    )
-    .await;
 
     phone.shutdown().await;
     laptop.handle.shutdown().await;

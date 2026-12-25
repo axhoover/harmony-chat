@@ -1297,12 +1297,13 @@ impl ProfileStore for RedbStore {
         let key = record.identity.0;
         self.write(|txn| {
             let mut table = txn.open_table(PROFILES).map_err(backend)?;
-            // Last-writer-wins: only overwrite when strictly newer.
+            // Never go back a version; an equal version is the engine's
+            // tie-break (docs/sync-model.md, F6), already decided by the caller.
             let keep = match table.get(key.as_slice()).map_err(backend)? {
                 Some(existing) => {
                     let current: ProfileRecord =
                         postcard::from_bytes(existing.value()).map_err(serialization)?;
-                    record.version > current.version
+                    record.version >= current.version
                 }
                 None => true,
             };

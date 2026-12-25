@@ -408,7 +408,7 @@ fn section_relay() {
     for frames in [2_000usize, 8_000, 32_000] {
         let mut relay = Relay::new(relay_instance());
         let ch = SpaceId::from_label("general");
-        let origin = IdentityId([7; 32]);
+        let origin = harmony_core_types::DeviceId([7; 16]);
         // Cap = `frames` 1 KiB frames; we push 2x that, so the second half evicts.
         relay.set_max_buffered_bytes(frames * 1024);
         let t = Instant::now();

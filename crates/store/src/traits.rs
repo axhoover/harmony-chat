@@ -394,10 +394,11 @@ pub trait MembershipStore {
 /// announce (`Engine::new` reads back through this trait). Opaque to the relay/MLS
 /// layers.
 pub trait ProfileStore {
-    /// Insert or update a profile, last-writer-wins: the record is stored only if
-    /// no record exists for its identity yet, or its [`ProfileRecord::version`] is
-    /// strictly greater than the stored one. A stale (lower-or-equal version)
-    /// record is a silent no-op. One atomic write.
+    /// Insert or update a profile: the record is stored unless the stored one has a
+    /// strictly greater [`ProfileRecord::version`] (a silent no-op). Between two
+    /// records of the SAME version the caller (the engine) has already chosen by
+    /// its tie-break (docs/sync-model.md, F6), so the store takes what it is given.
+    /// One atomic write.
     fn upsert_profile(&mut self, record: ProfileRecord) -> Result<(), StoreError>;
 
     /// The cached profile for `identity`, or `None` if none is known.

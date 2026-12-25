@@ -44,10 +44,14 @@ impl<S: EngineStore> Engine<S> {
         online: bool,
         now_ms: u64,
     ) -> Result<EngineStep, EngineError> {
+        // THIS device's share only: a sibling's share (heard on its beat, filed
+        // under our own account) is the sibling's to announce.
+        let device = self.device_id();
         let sharing_screen = self
             .screen_share
             .get(space)
             .and_then(|members| members.get(&self.me))
+            .and_then(|devices| devices.get(&device))
             .is_some_and(|&(sharing, _)| sharing);
         let (availability, custom) = self.local_status.clone();
         self.send_signal(
@@ -121,7 +125,8 @@ impl<S: EngineStore> Engine<S> {
         }
         let mut own = EngineStep::default();
         let me = self.me.clone();
-        self.apply_screen_share(space, &me, sharing, now_ms, &mut own);
+        let device = self.device_id();
+        self.apply_screen_share(space, &me, device, sharing, now_ms, &mut own);
         let mut step = self.send_member_state(space, true, now_ms)?;
         step.append(own);
         Ok(step)
@@ -173,7 +178,10 @@ impl<S: EngineStore> Engine<S> {
                 channel: beat.channel,
                 identity: sender,
             }),
-            Signal::State(state) => self.apply_member_state(space, &sender, state, now_ms, step),
+            Signal::State(state) => {
+                let device = harmony_account::device_id(&opened.device.device_key);
+                self.apply_member_state(space, &sender, device, state, now_ms, step)
+            }
             Signal::Watching(beat) => {
                 // A beat naming more sharers than any honest client sends came from a
                 // broken sender: drop it whole.
@@ -204,6 +212,7 @@ impl<S: EngineStore> Engine<S> {
         &mut self,
         space: &SpaceId,
         sender: &IdentityId,
+        device: DeviceId,
         state: MemberState,
         now_ms: u64,
         step: &mut EngineStep,
@@ -217,17 +226,33 @@ impl<S: EngineStore> Engine<S> {
             )));
             return;
         }
-        self.apply_presence(space, sender, state.online, state.sent_ms, now_ms, step);
+        self.apply_presence(
+            space,
+            sender,
+            device,
+            state.online,
+            state.sent_ms,
+            now_ms,
+            step,
+        );
         self.apply_peer_version(space, sender, state.protocol, step);
         self.apply_status(
             space,
             sender,
+            device,
             state.availability,
             state.custom,
             state.sent_ms,
             step,
         );
-        self.apply_screen_share(space, sender, state.sharing_screen, state.sent_ms, step);
+        self.apply_screen_share(
+            space,
+            sender,
+            device,
+            state.sharing_screen,
+            state.sent_ms,
+            step,
+        );
     }
 
     /// A snapshot of `space`'s per-member presence: `(identity, online)` for every
@@ -239,7 +264,7 @@ impl<S: EngineStore> Engine<S> {
             .map(|members| {
                 members
                     .iter()
-                    .map(|(id, state)| (id.clone(), state.online))
+                    .map(|(id, devices)| (id.clone(), devices.values().any(|d| d.online)))
                     .collect()
             })
             .unwrap_or_default()
@@ -251,48 +276,87 @@ impl<S: EngineStore> Engine<S> {
     /// wall-clock stamp), so a late older-stamped signal never overrides a newer
     /// state — and emits [`EngineEvent::PresenceChanged`] when the resulting online
     /// state flips or the member is newly seen. Pure in-memory; never logs.
+    // The beat's source (space, account, device) plus its fields and the step.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_presence(
         &mut self,
         space: &SpaceId,
         sender: &IdentityId,
+        device: DeviceId,
         online: bool,
         stamp_ms: u64,
         now_ms: u64,
         step: &mut EngineStep,
     ) {
-        let members = self.presence.entry(space.clone()).or_default();
-        let changed = match members.get_mut(sender) {
+        // Per DEVICE, shown per account as a join (docs/sync-model.md, F4).
+        let devices = self
+            .presence
+            .entry(space.clone())
+            .or_default()
+            .entry(sender.clone())
+            .or_default();
+        let was = (!devices.is_empty()).then(|| devices.values().any(|d| d.online));
+        match devices.get_mut(&device) {
             Some(state) => {
                 // Any signal proves liveness now; only a newer-stamped one may flip
                 // the online flag.
                 state.last_seen_ms = state.last_seen_ms.max(now_ms);
                 if stamp_ms >= state.sent_ms {
-                    let flipped = state.online != online;
                     state.online = online;
                     state.sent_ms = stamp_ms;
-                    flipped
-                } else {
-                    false
                 }
             }
             None => {
-                members.insert(
-                    sender.clone(),
+                devices.insert(
+                    device,
                     MemberPresence {
                         online,
                         sent_ms: stamp_ms,
                         last_seen_ms: now_ms,
                     },
                 );
-                true
             }
-        };
-        if changed {
+        }
+        let account_online = devices.values().any(|d| d.online);
+        if was != Some(account_online) {
             step.events.push(EngineEvent::PresenceChanged {
                 space: space.clone(),
                 identity: sender.clone(),
-                online,
+                online: account_online,
             });
+        }
+        // Which devices count for the shown status depends on who is online.
+        self.refresh_status_view(space, sender, step);
+    }
+
+    /// Recompute the status `sender` shows on `space` from its devices' beats
+    /// ([`account_status_view`]) and emit [`EngineEvent::StatusChanged`] if it
+    /// differs from what was last shown.
+    pub(super) fn refresh_status_view(
+        &mut self,
+        space: &SpaceId,
+        sender: &IdentityId,
+        step: &mut EngineStep,
+    ) {
+        let presence = self.presence.get(space).and_then(|m| m.get(sender));
+        let Some(account) = self.status.get_mut(space).and_then(|m| m.get_mut(sender)) else {
+            return;
+        };
+        let view = account_status_view(&account.devices, |device| {
+            presence
+                .and_then(|p| p.get(device))
+                .is_some_and(|p| p.online)
+        });
+        if view != account.shown {
+            account.shown = view.clone();
+            if let Some((state, custom)) = view {
+                step.events.push(EngineEvent::StatusChanged {
+                    space: space.clone(),
+                    identity: sender.clone(),
+                    state,
+                    custom,
+                });
+            }
         }
     }
 
@@ -341,50 +405,44 @@ impl<S: EngineStore> Engine<S> {
     /// FLIP-ONLY [`EngineEvent::StatusChanged`] when the recorded value actually
     /// changes (or the member is newly seen). Mirrors [`Self::apply_presence`]'s flip
     /// guard. Pure in-memory; never logs/stores/relays.
+    // The beat's source (space, account, device) plus its fields and the step.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn apply_status(
         &mut self,
         space: &SpaceId,
         sender: &IdentityId,
+        device: DeviceId,
         state: PresenceState,
         custom: String,
         sent_ms: u64,
         step: &mut EngineStep,
     ) {
-        let members = self.status.entry(space.clone()).or_default();
-        let changed = match members.get_mut(sender) {
+        let account = self
+            .status
+            .entry(space.clone())
+            .or_default()
+            .entry(sender.clone())
+            .or_default();
+        match account.devices.get_mut(&device) {
+            // Only a newer-stamped beat of the same device may update it.
+            Some(prev) if sent_ms < prev.sent_ms => return,
             Some(prev) => {
-                // Only a newer-stamped beat may update; a change is a different
-                // (state, custom) pair.
-                if sent_ms >= prev.sent_ms {
-                    let flipped = prev.state != state || prev.custom != custom;
-                    prev.state = state;
-                    prev.custom = custom.clone();
-                    prev.sent_ms = sent_ms;
-                    flipped
-                } else {
-                    false
-                }
+                prev.state = state;
+                prev.custom = custom;
+                prev.sent_ms = sent_ms;
             }
             None => {
-                members.insert(
-                    sender.clone(),
+                account.devices.insert(
+                    device,
                     MemberStatus {
                         state,
-                        custom: custom.clone(),
+                        custom,
                         sent_ms,
                     },
                 );
-                true
             }
-        };
-        if changed {
-            step.events.push(EngineEvent::StatusChanged {
-                space: space.clone(),
-                identity: sender.clone(),
-                state,
-                custom,
-            });
         }
+        self.refresh_status_view(space, sender, step);
     }
 
     /// Apply `sender`'s screen-share state on `space` (from an inbound
@@ -398,22 +456,32 @@ impl<S: EngineStore> Engine<S> {
         &mut self,
         space: &SpaceId,
         sender: &IdentityId,
+        device: DeviceId,
         sharing: bool,
         sent_ms: u64,
         step: &mut EngineStep,
     ) {
-        let members = self.screen_share.entry(space.clone()).or_default();
-        let previous = match members.get(sender) {
-            Some(&(_, last_ms)) if sent_ms < last_ms => return,
-            Some(&(was, _)) => was,
-            None => false,
-        };
-        members.insert(sender.clone(), (sharing, sent_ms));
-        if sharing != previous {
+        // Per device; the account shares while ANY of its devices does, so a
+        // sibling's beat never ends another device's share (docs/sync-model.md, F4).
+        let devices = self
+            .screen_share
+            .entry(space.clone())
+            .or_default()
+            .entry(sender.clone())
+            .or_default();
+        if let Some(&(_, last_ms)) = devices.get(&device) {
+            if sent_ms < last_ms {
+                return;
+            }
+        }
+        let previous = devices.values().any(|&(on, _)| on);
+        devices.insert(device, (sharing, sent_ms));
+        let now = devices.values().any(|&(on, _)| on);
+        if now != previous {
             step.events.push(EngineEvent::ScreenShareChanged {
                 space: space.clone(),
                 identity: sender.clone(),
-                sharing,
+                sharing: now,
             });
         }
     }

@@ -286,7 +286,7 @@ sequenceDiagram
     participant B as Recipient
     A->>A: Transport::serve_blob(bytes) → hash = H(bytes) (BLAKE3)
     A->>B: gossip: MLS app message, Content::Post { attachments: [FileRef { hash, size, name, mime }] }
-    Note over B: resolve_provider(author) = first learned peer<br/>on a channel shared with the author
+    Note over B: download reconciler (docs/sync-model.md R1):<br/>relay file buffer, else learned peers in turn, with backoff
     B->>A: iroh-blobs: GET hash
     A->>B: BLAKE3-verified stream of the blob
     B->>B: store in blobs/, render via harmony-file://
