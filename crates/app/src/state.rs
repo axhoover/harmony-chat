@@ -402,6 +402,8 @@ pub(crate) struct Ui {
         Signal<HashMap<String, Option<Result<harmony_core_types::DomainRecords, String>>>>,
     /// The open emoji REACT picker popover (M3 reactions), if any.
     pub(crate) react_picker: Signal<Option<ReactPicker>>,
+    /// The open right-click menu on a message (`msg_menu`).
+    pub(crate) msg_menu: Signal<Option<crate::msg_menu::MsgMenu>>,
     /// The message the composer is currently replying to (a quoted-reply draft), if
     /// any. Set by the ↩ hover affordance on a message; rendered as a banner above the
     /// composer textarea; cleared on send / ✕ / Esc / space switch.
@@ -409,6 +411,12 @@ pub(crate) struct Ui {
     /// Unsent message-box text per (space, channel), so switching channels keeps
     /// what was being written (Discord-style). Session-only.
     pub(crate) drafts: Signal<HashMap<(SpaceId, ChannelId), ChannelDraft>>,
+    /// Files staged to go out with the next message, per (space, channel): the
+    /// upload tray (`upload_tray`). Session-only.
+    pub(crate) uploads: Signal<HashMap<(SpaceId, ChannelId), Vec<crate::upload_tray::StagedFile>>>,
+    /// Staged photos or videos that could not be fully cleaned, oldest first, each
+    /// waiting for "Attach anyway" or "Don't attach".
+    pub(crate) unclean_uploads: Signal<Vec<crate::upload_tray::UncleanUpload>>,
     /// The picture open in the full-size image viewer (clicked in a message).
     pub(crate) image_viewer: Signal<Option<harmony_core_types::FileRef>>,
     /// The open thread panel, pinned-messages popover and poll dialog.
@@ -477,6 +485,11 @@ pub(crate) struct Ui {
     /// UI mirror of the session's mute flag, so the Mute button re-renders on toggle.
     /// The authoritative flag is `Session::muted` (read by the cpal backend).
     pub(crate) muted: Signal<bool>,
+    /// Deafened: no call audio plays (`RunnerHandle::set_deafened`) and the mic is
+    /// muted too, as in Discord. Kept across calls for the session.
+    pub(crate) deafened: Signal<bool>,
+    /// Whether the mic was already muted when we deafened, so undeafening puts it back.
+    pub(crate) muted_before_deafen: Signal<bool>,
     /// Whether the local audio self-test ("hear myself") is running.
     pub(crate) self_test: Signal<bool>,
     /// Spaces WE are currently SCREEN-sharing on (milestone screen-share). Drives the

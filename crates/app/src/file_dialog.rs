@@ -41,6 +41,11 @@ mod ios {
             None
         }
 
+        pub(crate) async fn pick_files(self) -> Option<Vec<FileHandle>> {
+            tracing::info!("file picking is not available on iPhone yet");
+            None
+        }
+
         pub(crate) async fn save_file(self) -> Option<FileHandle> {
             tracing::info!("saving files is not available on iPhone yet");
             None

@@ -93,8 +93,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harmony_core_types::{
-    AvatarMime, ChannelId, Content, IdentityId, Message, MessageId, PresenceState, ProfileRecord,
-    SignatureKey, SpaceId, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
+    AvatarMime, ChannelId, Content, IdentityId, Message, MessageId, Post, PresenceState,
+    ProfileRecord, SignatureKey, SpaceId, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_transport::{IrohTransport, PeerAddr, TopicKey, Transport, TransportError};
@@ -991,6 +991,15 @@ pub(crate) enum Command {
         lifetime_ms: Option<u64>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
+    /// Send one post with `files` attached (text, mentions, reply and thread ride in
+    /// `post`; any attachments already in it are kept, the files are added after).
+    SendPostWithFiles {
+        space: SpaceId,
+        post: Box<Post>,
+        files: Vec<RawFile>,
+        lifetime_ms: Option<u64>,
+        reply: oneshot::Sender<Result<Option<MessageId>, RunnerError>>,
+    },
     /// Fetch (on click) the bytes of the file attached to `message` — used when the
     /// auto-fetch on receipt could not resolve a provider (sender was offline).
     FetchFile {
@@ -1156,6 +1165,13 @@ pub(crate) enum Command {
     SetVolume {
         identity: IdentityId,
         gain: f32,
+        reply: oneshot::Sender<()>,
+    },
+    /// Deafen (or undeafen) this device: while deafened the mix pump plays NOTHING
+    /// from any call. A purely local listening choice: capture, the wire and every
+    /// peer are untouched (the app mutes the mic itself). Produces no effects.
+    SetDeafened {
+        deafened: bool,
         reply: oneshot::Sender<()>,
     },
     /// Set the voice-processing stages (echo cancellation, noise suppression, auto gain)
@@ -1713,6 +1729,31 @@ impl RunnerHandle {
         .await?
     }
 
+    /// Send ONE post carrying `files` as its attachments, beside whatever text,
+    /// mentions, reply target or thread `post` holds (Discord-style: a message with
+    /// several files and a caption). The runner checks every file's size first, then
+    /// serves each as a blob and sends a post naming only their
+    /// [`FileRef`](harmony_core_types::FileRef)s; nothing is sent when any file is
+    /// empty or too large, or when the engine refuses the post (more than
+    /// [`MAX_POST_ATTACHMENTS`](harmony_core_types::MAX_POST_ATTACHMENTS) files, a
+    /// post over the size cap, …). Returns the post's id.
+    pub async fn send_post_with_files(
+        &self,
+        space: SpaceId,
+        post: Post,
+        files: Vec<RawFile>,
+        lifetime_ms: Option<u64>,
+    ) -> Result<Option<MessageId>, RunnerError> {
+        self.request(|reply| Command::SendPostWithFiles {
+            space,
+            post: Box::new(post),
+            files,
+            lifetime_ms,
+            reply,
+        })
+        .await?
+    }
+
     /// Fetch (on click) the bytes of the file attached to `message` — for when the
     /// sender was offline at receipt time. Resolves a provider from shared-space
     /// membership; a no-op if none is reachable. Bytes arriving emit
@@ -2132,6 +2173,14 @@ impl RunnerHandle {
         .await
     }
 
+    /// Deafen (`true`) or undeafen this device: while deafened no call audio is
+    /// played, though calls stay connected and speaking rings still show. Local only;
+    /// it does not mute the microphone (the app does that beside it, as Discord does).
+    pub async fn set_deafened(&self, deafened: bool) -> Result<(), RunnerError> {
+        self.request(|reply| Command::SetDeafened { deafened, reply })
+            .await
+    }
+
     /// Set (and broadcast) our own MANUAL presence status: the chosen `state`
     /// (Active/Away/Dnd) + an optional `custom` message. A PRESENTATION overlay on the
     /// automatic online/offline dot — peers colour our dot by `state` and show
@@ -2485,6 +2534,7 @@ impl Runner {
                 media_backend,
                 media_io: BTreeMap::new(),
                 volumes: BTreeMap::new(),
+                deafened: false,
                 voice_processing: VoiceProcessing::default(),
                 speaking: BTreeMap::new(),
                 self_vad: BTreeMap::new(),
