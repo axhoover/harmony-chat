@@ -82,11 +82,14 @@
 //!   between its add and its own first frame (the members' profile announces, and
 //!   any message sent in that window), and a quiet member lost everything sent
 //!   while it was offline. The roster is supplied per-prune as plain
-//!   [`IdentityId`]s (the relay never parses MLS); a frame's kind is tagged at
+//!   [`DeviceId`]s, one per LEAF (the relay never parses MLS). Per device, not
+//!   per account: when acks were per account, a laptop's reply acknowledged a
+//!   frame for its sibling phone, which was offline and never got it
+//!   (docs/sync-model.md, F2); a frame's kind is tagged at
 //!   [`Relay::observe`] by the engine.
 //! - **Application frames** differ in what happens WITHOUT a roster (a space the
 //!   caller gave none for): they fall back to the best-effort KNOWN-ORIGINATOR
-//!   rule (every identity the relay has seen originate has acked past them), and
+//!   rule (every device the relay has seen originate has acked past them), and
 //!   so do commits then. They are also evicted first under the byte cap, and are
 //!   never persisted.
 //! - **TTL backstop** — any frame older than [`Relay::ttl_ms`] (default
@@ -111,7 +114,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use harmony_core_types::{IdentityId, SpaceId};
+use harmony_core_types::{DeviceId, SpaceId};
 use harmony_store::{RelayMark, RelayMarkStore, StoreError};
 use thiserror::Error;
 
@@ -341,9 +344,11 @@ pub struct Relay {
     max_buffered_bytes: usize,
     /// Per-space ordered frame buffers (memory-only).
     spaces: HashMap<SpaceId, SpaceBuffer>,
-    /// Per space, the highest seq each known member has originated (their
-    /// implicit-ack mark). Inner-map keys are the space's known members.
-    acked: HashMap<SpaceId, HashMap<IdentityId, u64>>,
+    /// Per space, the highest seq each known DEVICE has originated (its
+    /// implicit-ack mark). Keyed per device, never per account: a sibling
+    /// device's sends say nothing about what an offline device of the same
+    /// account has received (docs/sync-model.md, F2).
+    acked: HashMap<SpaceId, HashMap<DeviceId, u64>>,
     /// This node's catch-up cursors: per space, at most
     /// [`MAX_CATCH_UP_CURSORS`] responder instances. Cached in memory; flushed to
     /// / warmed from a [`RelayMarkStore`].
@@ -450,7 +455,31 @@ impl Relay {
     pub fn observe(
         &mut self,
         space: &SpaceId,
-        origin: &IdentityId,
+        origin: &DeviceId,
+        now_ms: u64,
+        kind: FrameKind,
+        bytes: Vec<u8>,
+    ) -> u64 {
+        let seq = self.observe_unacked(space, now_ms, kind, bytes);
+        // Implicit ack: this device proved it had the space up to its own known
+        // point, so advance its acked mark. seq is monotonic, so this only grows.
+        let mark = self
+            .acked
+            .entry(space.clone())
+            .or_default()
+            .entry(*origin)
+            .or_insert(0);
+        *mark = (*mark).max(seq);
+        seq
+    }
+
+    /// [`Self::observe`] without advancing anyone's ack mark: for a frame whose
+    /// originating DEVICE the caller does not know (a foreign commit names only
+    /// the committer's account). Holding the frame a little longer is the safe
+    /// side; the committer's device acks with its next application frame.
+    pub fn observe_unacked(
+        &mut self,
+        space: &SpaceId,
         now_ms: u64,
         kind: FrameKind,
         bytes: Vec<u8>,
@@ -469,15 +498,6 @@ impl Relay {
             });
             evict_over_cap(buf, cap);
         }
-        // Implicit ack: this member proved it had the space up to its own known
-        // point, so advance its acked mark. seq is monotonic, so this only grows.
-        let mark = self
-            .acked
-            .entry(space.clone())
-            .or_default()
-            .entry(origin.clone())
-            .or_insert(0);
-        *mark = (*mark).max(seq);
         seq
     }
 
@@ -767,7 +787,7 @@ impl Relay {
     /// frames dropped across all spaces.
     ///
     /// `rosters` maps each space to its CURRENT MLS roster as plain
-    /// [`IdentityId`]s (the relay never derives this — the engine supplies it from
+    /// [`DeviceId`]s, one per leaf (the relay never derives this — the engine supplies it from
     /// its own group state). A frame of either kind survives until every roster
     /// member has acked past it, so a member that joined but has not yet
     /// originated still keeps the commits AND application frames it needs. A
@@ -777,7 +797,7 @@ impl Relay {
     /// `now_ms` is the current wall-clock time (ms); a frame's age is
     /// `now_ms - buffered_at_ms`, saturating so backwards clock skew never reaps
     /// a fresh frame. This is the ONLY GC entry point — no background timers.
-    pub fn prune(&mut self, now_ms: u64, rosters: &HashMap<SpaceId, Vec<IdentityId>>) -> usize {
+    pub fn prune(&mut self, now_ms: u64, rosters: &HashMap<SpaceId, Vec<DeviceId>>) -> usize {
         let ttl_ms = self.ttl_ms;
         let acked = &self.acked;
         let mut dropped = 0;

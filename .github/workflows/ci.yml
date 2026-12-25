@@ -97,3 +97,17 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories bans sources licenses
+  # The sync model (docs/sync-model.md): TLC checks every configuration of the
+  # TLA+ modules in spec/tla against its expected outcome (the adopted rules
+  # hold, the old rules still fail). Java is preinstalled on the runner; the
+  # TLA+ tools are pinned by version and SHA-256.
+  tla:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Fetch the TLA+ tools (v1.7.4)
+        run: |
+          curl -sSfL -o "$RUNNER_TEMP/tla2tools.jar" \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
+          echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+      - run: spec/tla/check.sh "$RUNNER_TEMP/tla2tools.jar"

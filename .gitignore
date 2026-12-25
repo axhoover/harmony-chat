@@ -11,3 +11,6 @@ test.sh
 THIRD-PARTY-LICENSES.html
 # Headless dispatch-runner logs (orchestration artifacts; see scripts/run-dispatch.sh).
 /.dispatch-runs
+# TLC model-checker output
+spec/tla/states/
+spec/tla/tla2tools.jar

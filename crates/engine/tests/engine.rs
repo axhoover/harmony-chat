@@ -2510,20 +2510,37 @@ fn pulled_profile_is_lww_and_triggers_avatar_fetch() {
         "an unknown avatar triggers a fetch from the same provider"
     );
 
-    // Equal seq (1) ignored: no ProfileUpdated, no new fetch.
-    let again = pulled_record(&alice, "alice-dup", 1, Some(avatar));
+    // The same record again is ignored: no ProfileUpdated, no new fetch.
     let step = bob
         .engine
-        .on_profile_record_received(&again, peer.clone())
+        .on_profile_record_received(&v1, peer.clone())
         .expect("ingest equal");
     assert!(
         !is_profile_update_for(&step, &alice.id),
-        "equal seq ignored"
+        "a repeated record is ignored"
     );
+
+    // A DIFFERENT record at the same seq (two devices edited at once) is decided
+    // by the content hash, the same way on every peer (docs/sync-model.md, F6).
+    let rival = pulled_record(&alice, "alice-dup", 1, Some(avatar));
+    let key = |name: &str| {
+        let record = alice
+            .engine
+            .keystore()
+            .sign_profile(name, "#112233", "hi", Some(avatar), 1, 1_000)
+            .expect("sign profile");
+        *blake3::hash(&record.signing_bytes()).as_bytes()
+    };
+    let rival_wins = key("alice-dup") > key("alice");
+    let step = bob
+        .engine
+        .on_profile_record_received(&rival, peer.clone())
+        .expect("ingest rival");
+    assert_eq!(is_profile_update_for(&step, &alice.id), rival_wins);
     assert_eq!(
         bob.engine.profile(&alice.id).unwrap().display_name,
-        "alice",
-        "the equal-seq record did not overwrite"
+        if rival_wins { "alice-dup" } else { "alice" },
+        "the greater (version, hash) wins"
     );
 
     // Strictly-newer seq (2) accepted.

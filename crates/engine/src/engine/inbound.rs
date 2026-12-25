@@ -135,12 +135,20 @@ impl<S: EngineStore> Engine<S> {
         // hold a frame (commit or application) until EVERY member (even one that
         // joined but never originated) has acked past it — only the TTL or the byte
         // cap reaps a vanished member's backlog. The roster crosses as plain
-        // IdentityIds; the relay never parses MLS.
-        let rosters: HashMap<SpaceId, Vec<IdentityId>> = self
+        // DeviceIds, one per LEAF (docs/sync-model.md, F2: per account, a sibling's
+        // sends acknowledged frames for an offline device); the relay never parses MLS.
+        let rosters: HashMap<SpaceId, Vec<DeviceId>> = self
             .spaces
             .iter()
             .filter_map(|(space, entry)| match entry {
-                SpaceEntry::Active(a) => Some((space.clone(), a.group.members())),
+                SpaceEntry::Active(a) => Some((
+                    space.clone(),
+                    a.group
+                        .devices()
+                        .iter()
+                        .map(|(_, d)| harmony_account::device_id(&d.device_key))
+                        .collect(),
+                )),
                 SpaceEntry::Joining(_) => None,
             })
             .collect();
@@ -161,27 +169,38 @@ impl<S: EngineStore> Engine<S> {
         // Sweep stale presence: a member whose last beat aged past the freshness
         // window flips offline (a silent death with no goodbye). Collect first so we
         // do not hold a borrow of `self.presence` while pushing events.
-        let mut stale: Vec<(SpaceId, IdentityId)> = Vec::new();
+        // Per device: the account goes offline only once its last online device
+        // does (docs/sync-model.md, F4).
+        let mut stale: Vec<(SpaceId, IdentityId, DeviceId)> = Vec::new();
         for (space, members) in &self.presence {
-            for (identity, state) in members {
-                if state.online && now_ms.saturating_sub(state.last_seen_ms) > PRESENCE_STALE_MS {
-                    stale.push((space.clone(), identity.clone()));
+            for (identity, devices) in members {
+                for (device, state) in devices {
+                    if state.online && now_ms.saturating_sub(state.last_seen_ms) > PRESENCE_STALE_MS
+                    {
+                        stale.push((space.clone(), identity.clone(), *device));
+                    }
                 }
             }
         }
-        for (space, identity) in stale {
-            if let Some(state) = self
+        for (space, identity, device) in stale {
+            let Some(devices) = self
                 .presence
                 .get_mut(&space)
                 .and_then(|m| m.get_mut(&identity))
-            {
+            else {
+                continue;
+            };
+            if let Some(state) = devices.get_mut(&device) {
                 state.online = false;
             }
-            step.events.push(EngineEvent::PresenceChanged {
-                space,
-                identity,
-                online: false,
-            });
+            if !devices.values().any(|d| d.online) {
+                step.events.push(EngineEvent::PresenceChanged {
+                    space: space.clone(),
+                    identity: identity.clone(),
+                    online: false,
+                });
+            }
+            self.refresh_status_view(&space, &identity, &mut step);
         }
 
         // Sweep auto-deleted (expired) messages from the durable log, throttled so
@@ -507,6 +526,7 @@ impl<S: EngineStore> Engine<S> {
                 // is removed. An account record is exempt, because a revoked
                 // device's own record cannot un-revoke it (the merge is a 2P-set)
                 // and may carry statements we still lack.
+                let sender_device_id = harmony_account::device_id(&sender_device);
                 if !self.device_is_valid(&sender, &sender_device) {
                     let is_account = is_account_frame(&plaintext);
                     if !is_account {
@@ -579,7 +599,7 @@ impl<S: EngineStore> Engine<S> {
                         }
                         self.store.append(message.clone())?;
                         self.relay
-                            .observe(space, &sender, now_ms, FrameKind::App, mls);
+                            .observe(space, &sender_device_id, now_ms, FrameKind::App, mls);
                         self.clock.observe(message.time.logical);
                         // A FRESH message is itself a liveness signal: mark its
                         // sender online (so a chatty member never needs an explicit
@@ -615,7 +635,15 @@ impl<S: EngineStore> Engine<S> {
                             self.erase_deleted(space, &target, step)?;
                         }
                         if recent {
-                            self.apply_presence(space, &sender, true, stamp, now_ms, step);
+                            self.apply_presence(
+                                space,
+                                &sender,
+                                sender_device_id,
+                                true,
+                                stamp,
+                                now_ms,
+                                step,
+                            );
                         }
                     }
                     // Profile and account announces are relay-buffered like chat,
@@ -625,12 +653,12 @@ impl<S: EngineStore> Engine<S> {
                     AppPayload::Profile(record) => {
                         self.handle_profile_record(space, record, &sender, step)?;
                         self.relay
-                            .observe(space, &sender, now_ms, FrameKind::App, mls);
+                            .observe(space, &sender_device_id, now_ms, FrameKind::App, mls);
                     }
                     AppPayload::Account(announce) => {
                         self.handle_account_announce(space, &announce.record, step)?;
                         self.relay
-                            .observe(space, &sender, now_ms, FrameKind::App, mls);
+                            .observe(space, &sender_device_id, now_ms, FrameKind::App, mls);
                     }
                 }
             }
@@ -647,7 +675,7 @@ impl<S: EngineStore> Engine<S> {
             } => {
                 // Our own commit won; buffer OUR commit bytes (not the loser's
                 // incoming frame) as the epoch-advancing frame.
-                self.observe_commit(space, &self.me.clone(), now_ms, commit_bytes)?;
+                self.observe_commit(space, Some(self.device_id()), now_ms, commit_bytes)?;
                 self.persist_group(space)?;
                 // Epoch advanced (our commit won): re-key the call plane.
                 self.epoch_advanced(space, step)?;
@@ -684,7 +712,7 @@ impl<S: EngineStore> Engine<S> {
                 }
                 // `mls` IS the winning foreign commit (crypto returns the inbound
                 // frame verbatim as foreign_commit); buffer it to serve onward.
-                self.observe_commit(space, &committer, now_ms, mls)?;
+                self.observe_commit(space, None, now_ms, mls)?;
                 self.persist_group(space)?;
                 // Epoch advanced (to the winner, though our commit lost): re-key the
                 // call plane so we hold the new epoch's base_key + KIDs too.

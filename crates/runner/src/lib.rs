@@ -2477,6 +2477,7 @@ impl Runner {
                 ..Default::default()
             },
             space_icons: crate::loop_state::space_icons::SpaceIconState::default(),
+            file_wants: crate::loop_state::file_wants::FileWantState::default(),
         };
 
         let peer: String = local_addr
