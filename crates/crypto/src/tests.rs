@@ -1737,3 +1737,135 @@ fn carried_bodies_open_only_under_their_key_and_aad() {
     assert!(open_carried_body(&key, b"aad", &bad).is_err());
     assert!(open_carried_body(&key, b"aad", &one[..10]).is_err());
 }
+
+// === Past-epoch keys (docs/sync-model.md D1) ===
+
+/// An application message sent in epoch E that reaches a member only after that
+/// member applied the commit to E+1 still decrypts, names its sender and its
+/// epoch (F3: before D1 it was lost while its sender saw it as sent).
+#[test]
+fn a_message_from_the_previous_epoch_still_decrypts() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let base = group_b.epoch();
+    // b sends at E; a self-update by a moves the group to E+1 before a sees it.
+    let late = group_b
+        .encrypt_app(&b.signer, b"sent during a commit")
+        .expect("encrypt");
+    let update = group_a.self_update(&a.signer).expect("update");
+    group_a.merge_pending().expect("merge");
+    group_b.process_incoming(&update).expect("b applies");
+    assert_eq!(group_a.epoch(), base + 1);
+    match group_a
+        .process_incoming(&late)
+        .expect("past-epoch message decrypts")
+    {
+        Incoming::Application {
+            plaintext,
+            sender,
+            epoch,
+            ..
+        } => {
+            assert_eq!(plaintext, b"sent during a commit");
+            assert_eq!(sender, b.identity);
+            assert_eq!(epoch, base);
+        }
+        other => panic!("expected application message, got {other:?}"),
+    }
+}
+
+/// Only the previous epoch is kept, and only until `forget_past_epochs`.
+#[test]
+fn past_epoch_keys_are_bounded_and_can_be_forgotten() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let (mut group_a, mut group_b) = two_member_group(&a, &b);
+    let advance = |group_a: &mut SpaceGroup, group_b: &mut SpaceGroup| {
+        let update = group_a.self_update(&a.signer).expect("update");
+        group_a.merge_pending().expect("merge");
+        group_b.process_incoming(&update).expect("b applies");
+    };
+    // Two epochs back: gone.
+    let old = group_b
+        .encrypt_app(&b.signer, b"two back")
+        .expect("encrypt");
+    advance(&mut group_a, &mut group_b);
+    advance(&mut group_a, &mut group_b);
+    assert!(matches!(
+        group_a.process_incoming(&old),
+        Err(CryptoError::DecryptFailed)
+    ));
+    // One epoch back, after forgetting: gone too.
+    let late = group_b
+        .encrypt_app(&b.signer, b"one back")
+        .expect("encrypt");
+    advance(&mut group_a, &mut group_b);
+    group_a.forget_past_epochs();
+    assert!(matches!(
+        group_a.process_incoming(&late),
+        Err(CryptoError::DecryptFailed)
+    ));
+}
+
+/// A message of the previous epoch is attributed by that epoch's roster, so
+/// every member reads it the same way whichever side of the commit it lands
+/// on: also one from a device the commit removed (the engine drops it if the
+/// account is banned). The previous context is available to judge it by.
+#[test]
+fn a_previous_epoch_message_is_bound_to_that_epochs_roster() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (mut group_a, mut group_b, mut group_c) = three_member_group(&a, &b, &c);
+    let base = group_b.epoch();
+    let late = group_c
+        .encrypt_app(&c.signer, b"just before my removal")
+        .expect("encrypt");
+    let remove = group_a
+        .remove_devices(&a.signer, &[c.device_key()])
+        .expect("remove c");
+    group_a.merge_pending().expect("merge");
+    group_b.process_incoming(&remove).expect("b applies");
+    let (epoch, context) = group_b.previous_space_context().expect("previous kept");
+    assert_eq!(epoch, base);
+    assert_eq!(context, Some(&b"ctx"[..]));
+    match group_b.process_incoming(&late).expect("decrypts") {
+        Incoming::Application { sender, epoch, .. } => {
+            assert_eq!(sender, c.identity);
+            assert_eq!(epoch, base);
+        }
+        other => panic!("expected application message, got {other:?}"),
+    }
+}
+
+/// The previous epoch is kept in memory only: a message right after a commit
+/// writes no more than one long after it (keeping it in OpenMLS's own store
+/// would add every leaf of that epoch, ~38 KB each, to every message's write).
+#[test]
+fn keeping_the_previous_epoch_costs_no_disk_writes() {
+    let a = Peer::new(1);
+    let b = Peer::new(2);
+    let c = Peer::new(3);
+    let (mut group_a, mut group_b, _group_c) = three_member_group(&a, &b, &c);
+    let full = group_a.state_delta().expect("delta");
+    group_a.mark_persisted(full);
+    let update = group_b.self_update(&b.signer).expect("update");
+    group_b.merge_pending().expect("merge");
+    group_a.process_incoming(&update).expect("apply");
+    assert!(group_a.holds_past_epoch());
+    let delta = group_a.state_delta().expect("delta");
+    group_a.mark_persisted(delta);
+    let size = |group: &mut SpaceGroup| {
+        group.encrypt_app(&a.signer, b"hi").expect("encrypt");
+        let delta = group.state_delta().expect("delta");
+        let bytes: usize = delta.put.iter().map(|(k, v)| k.len() + v.len()).sum();
+        group.mark_persisted(delta);
+        bytes
+    };
+    let with_past = size(&mut group_a);
+    group_a.forget_past_epochs();
+    assert!(!group_a.holds_past_epoch());
+    let without = size(&mut group_a);
+    assert!(with_past <= without + 64, "{with_past} vs {without}");
+}

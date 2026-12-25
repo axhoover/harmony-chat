@@ -74,6 +74,31 @@ impl<S: EngineStore> Engine<S> {
         self.batched(|engine| engine.tick_unbatched(now_ms))
     }
 
+    /// Drop the previous epoch's keys of every space whose current epoch this
+    /// device has seen for [`harmony_crypto::PAST_EPOCH_KEEP_MS`] (docs/sync-model.md
+    /// D1). Memory only: nothing is written.
+    fn forget_old_past_epochs(&mut self, now_ms: u64) {
+        for entry in self.spaces.values_mut() {
+            let SpaceEntry::Active(active) = entry else {
+                continue;
+            };
+            if !active.group.holds_past_epoch() {
+                active.past_epoch_since = None;
+                continue;
+            }
+            let epoch = active.group.epoch();
+            match active.past_epoch_since {
+                Some((seen, since)) if seen == epoch => {
+                    if now_ms.saturating_sub(since) >= harmony_crypto::PAST_EPOCH_KEEP_MS {
+                        active.group.forget_past_epochs();
+                        active.past_epoch_since = None;
+                    }
+                }
+                _ => active.past_epoch_since = Some((epoch, now_ms)),
+            }
+        }
+    }
+
     /// The body of [`Self::tick`], run inside its store write batch.
     pub(super) fn tick_unbatched(&mut self, now_ms: u64) -> Result<EngineStep, EngineError> {
         let mut step = EngineStep::default();
@@ -93,6 +118,7 @@ impl<S: EngineStore> Engine<S> {
                 }
             }
         }
+        self.forget_old_past_epochs(now_ms);
         let settle = self.config.settle_window_ms;
         let ready: Vec<SpaceId> = self
             .spaces
@@ -355,10 +381,12 @@ impl<S: EngineStore> Engine<S> {
                         plaintext,
                         sender,
                         sender_device,
+                        epoch,
                     }) => LiveAction::App {
                         plaintext,
                         sender,
                         sender_device,
+                        epoch,
                     },
                     Ok(Incoming::MembershipChanged { committer }) => {
                         LiveAction::Applied { committer }
@@ -512,6 +540,7 @@ impl<S: EngineStore> Engine<S> {
                 plaintext,
                 sender,
                 sender_device,
+                epoch,
             } => {
                 // Decrypting this frame advanced our receive ratchet for `sender`.
                 // Persist it so a restart does not rewind it and then have to
@@ -536,6 +565,15 @@ impl<S: EngineStore> Engine<S> {
                         });
                         return Ok(());
                     }
+                }
+                // A frame of the previous epoch (docs/sync-model.md D1) from an
+                // account banned since: the ban is meant to silence it at once.
+                if self.banned_since(space, &sender, epoch) {
+                    step.events.push(EngineEvent::Dropped {
+                        space: space.clone(),
+                        reason: format!("previous-epoch frame from banned {sender:?}"),
+                    });
+                    return Ok(());
                 }
                 // Route by payload. An envelope kind this build does not know (a
                 // newer peer's feature) decodes to `None`: skip it with one Warning.
@@ -586,11 +624,12 @@ impl<S: EngineStore> Engine<S> {
                             return Ok(());
                         }
                         // An op its author was not permitted to send, judged by the
-                        // roles of THIS epoch, which is the epoch it was sent in (an
-                        // application message only decrypts in its own epoch): never
-                        // log or surface it. Every member holds the same role table
-                        // in the same epoch, so every member drops the same ops.
-                        if !self.permitted(space, &sender, &message.content) {
+                        // roles of the epoch it was SENT in (this one, or the
+                        // previous one whose keys we still keep, D1): never log or
+                        // surface it. Every member holds the same role table for
+                        // that epoch, so every member drops the same ops whichever
+                        // side of a roles commit the op arrives on.
+                        if !self.permitted_at(space, &sender, &message.content, epoch) {
                             self.clock.observe(message.time.logical);
                             step.events.push(EngineEvent::Warning(format!(
                                 "dropped an op {sender:?} was not permitted to send"
@@ -763,6 +802,8 @@ pub(super) enum LiveAction {
         plaintext: Vec<u8>,
         sender: IdentityId,
         sender_device: SignatureKey,
+        /// The epoch the frame was sent in (ours, or the previous one, D1).
+        epoch: u64,
     },
     Applied {
         committer: IdentityId,
