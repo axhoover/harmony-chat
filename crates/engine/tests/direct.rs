@@ -525,6 +525,107 @@ fn a_linked_device_joins_the_conversation_and_the_note_to_self() {
     assert!(texts(&a, &DM).contains(&"from my phone".to_string()));
 }
 
+fn follow_entry(space: &SpaceId, joined: bool) -> Content {
+    Content::Personal(harmony_core_types::PersonalEntry {
+        key: harmony_core_types::PersonalKey::Space(space.clone()),
+        value: Some(harmony_core_types::PersonalValue::Space(
+            harmony_core_types::SpaceFollow {
+                joined,
+                name: "club".to_string(),
+                contacts: Vec::new(),
+                topic_check: None,
+            },
+        )),
+    })
+}
+
+/// R12: a person's own entries go only into their own note to self, where their
+/// other devices fold them; a space or a conversation with someone else refuses
+/// one.
+#[test]
+fn personal_entries_live_only_in_the_note_to_self() {
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let now = 1_000_000;
+    let space = shared_space(&mut [&mut a, &mut b], "club", now);
+    let (mut phone, certified) = link(&mut a, now + 5_000);
+    pump(&mut [&mut a, &mut b, &mut phone], 0, certified, now + 5_000);
+    let published = phone.engine.publish_key_package(&space).unwrap();
+    let add = a
+        .engine
+        .add_member(&space, &key_package(&published), now + 6_000)
+        .unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 0, add, now + 6_000);
+    let finalized = a.engine.tick(now + 8_000).unwrap();
+    let welcome = finalized
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 0, finalized, now + 8_000);
+    let joined = phone
+        .engine
+        .join_from_welcome(&space, &welcome, now + 8_000)
+        .unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 2, joined, now + 8_000);
+    tick_all(&mut [&mut a, &mut b, &mut phone], now + 10_000);
+
+    let t = now + 20_000;
+    let notes = SpaceId([5; 32]);
+    let start = a.engine.start_direct(&DM, KEY, &b.id, t).unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 0, start, t);
+    let accept = b.engine.accept_direct(&DM, t).unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 1, accept, t);
+    let start = a.engine.start_direct(&notes, [6; 32], &a.id, t).unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 0, start, t);
+    // The phone made its own note to self before it heard of the laptop's:
+    // each device joins the other's, so neither stays split (R12).
+    let phone_notes = SpaceId([7; 32]);
+    let start = phone
+        .engine
+        .start_direct(&phone_notes, [8; 32], &a.id, t)
+        .unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 2, start, t);
+
+    // Not in a space, not in a conversation with Bob.
+    for elsewhere in [&space, &DM] {
+        let refused = a
+            .engine
+            .send_op(elsewhere, follow_entry(&space, true), None, t);
+        assert!(
+            matches!(
+                refused,
+                Err(EngineError::NotPermitted { .. } | EngineError::NotInDirect)
+            ),
+            "{refused:?}"
+        );
+    }
+    let sent = a
+        .engine
+        .send_op(&notes, follow_entry(&space, true), None, t)
+        .unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 0, sent, t);
+    for k in 1..8 {
+        tick_all(
+            &mut [&mut a, &mut b, &mut phone],
+            t + k * 2 * 60 * 60 * 1000,
+        );
+    }
+    assert_eq!(status(&phone, &notes), Some(DirectStatus::Active));
+    assert_eq!(status(&a, &phone_notes), Some(DirectStatus::Active));
+    assert_eq!(phone.engine.direct_with(&a.id), Some(notes.clone()));
+    let folded = harmony_model::fold_personal(&phone.engine.history(&notes).unwrap(), &a.id);
+    assert_eq!(
+        folded.joined_spaces().len(),
+        1,
+        "the phone reads Alice's entry"
+    );
+    assert_eq!(folded.joined_spaces()[0].0, space);
+}
+
 #[test]
 fn with_no_shared_space_messages_wait_and_go_when_there_is_one_again() {
     let mut a = node("alice");

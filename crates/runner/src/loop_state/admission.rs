@@ -83,6 +83,17 @@ fn account_count(members: Vec<IdentityId>) -> u32 {
     u32::try_from(distinct.len()).unwrap_or(u32::MAX)
 }
 
+/// A stored [`JoinTicket`]. One written before `followed` existed (v0.3.2 and
+/// older) ends where it would start, and reads as not followed (postcard's
+/// `false` is one zero byte), so a join pending across the update survives it.
+pub(crate) fn decode_join_ticket(blob: &[u8]) -> Result<JoinTicket, postcard::Error> {
+    postcard::from_bytes::<JoinTicket>(blob).or_else(|e| {
+        let mut padded = blob.to_vec();
+        padded.push(0);
+        postcard::from_bytes::<JoinTicket>(&padded).map_err(|_| e)
+    })
+}
+
 impl LoopState {
     // === Joiner ===
 
@@ -124,7 +135,7 @@ impl LoopState {
     pub(crate) fn load_join_tickets<S: RunnerStore>(&mut self, engine: &Engine<S>) {
         for space in engine.joining_spaces() {
             match engine.join_ticket(&space) {
-                Ok(Some(blob)) => match postcard::from_bytes::<JoinTicket>(&blob) {
+                Ok(Some(blob)) => match decode_join_ticket(&blob) {
                     Ok(ticket) => {
                         self.admission.tickets.insert(space, ticket);
                     }
@@ -519,6 +530,40 @@ fn truncate_chars(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A join ticket stored by v0.3.2 (no `followed`) still loads after the
+    /// update, as a join of the person's own.
+    #[test]
+    fn a_join_ticket_from_before_followed_still_loads() {
+        #[derive(serde::Serialize)]
+        struct Old {
+            invite: Option<[u8; 32]>,
+            name: String,
+            note: String,
+            relay: Option<harmony_core_types::DepotAccess>,
+            topic_check: Option<[u8; 32]>,
+        }
+        let blob = postcard::to_allocvec(&Old {
+            invite: Some([4; 32]),
+            name: "sam".into(),
+            note: "from the meetup".into(),
+            relay: None,
+            topic_check: Some([9; 32]),
+        })
+        .unwrap();
+        let ticket = decode_join_ticket(&blob).unwrap();
+        assert_eq!(ticket.invite, Some([4; 32]));
+        assert_eq!(ticket.note, "from the meetup");
+        assert_eq!(ticket.topic_check, Some([9; 32]));
+        assert!(!ticket.followed);
+        // A current ticket round-trips as it is.
+        let followed = JoinTicket {
+            followed: true,
+            ..ticket
+        };
+        let again = decode_join_ticket(&postcard::to_allocvec(&followed).unwrap()).unwrap();
+        assert_eq!(again, followed);
+    }
 
     #[test]
     fn a_card_counts_accounts_not_devices() {

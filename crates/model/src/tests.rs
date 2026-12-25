@@ -1011,7 +1011,32 @@ fn mixed_log() -> Vec<Message> {
                 author: who(BOB),
             },
         ),
+        // Alice's own entries (her note to self): joined, then left later; a
+        // second space joined; Bob's entry about the same space is not hers.
+        follow(200, ALICE, 3, 1, true),
+        follow(201, ALICE, 9, 1, false),
+        follow(202, ALICE, 4, 2, true),
+        follow(203, BOB, 12, 2, false),
     ]
+}
+
+fn follow(tag: u8, author: u8, logical: u64, space: u8, joined: bool) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Personal(harmony_core_types::PersonalEntry {
+            key: harmony_core_types::PersonalKey::Space(SpaceId([space; 32])),
+            value: Some(harmony_core_types::PersonalValue::Space(
+                harmony_core_types::SpaceFollow {
+                    joined,
+                    name: format!("space {space}"),
+                    contacts: Vec::new(),
+                    topic_check: None,
+                },
+            )),
+        }),
+    )
 }
 
 const DAVE: u8 = 0xD0;
@@ -1133,9 +1158,22 @@ fn every_fold_is_independent_of_arrival_order() {
     );
     assert_eq!(reference.policy.history_stopped_by, Some(who(ALICE)));
     let me = who(ALICE);
+    let personal = fold_personal(&log, &me);
+    assert_eq!(personal.left_spaces(), vec![SpaceId([1; 32])]);
+    let joined: Vec<SpaceId> = personal
+        .joined_spaces()
+        .into_iter()
+        .map(|(s, _)| s)
+        .collect();
+    assert_eq!(
+        joined,
+        vec![SpaceId([2; 32])],
+        "only Alice's own entries count"
+    );
     for seed in 0..200 {
         let permuted = shuffled(&log, seed);
         assert_eq!(SpaceModel::build(&permuted), reference, "seed {seed}");
+        assert_eq!(fold_personal(&permuted, &me), personal, "seed {seed}");
         assert_eq!(
             unread_after(&permuted, 1, &me),
             unread_after(&log, 1, &me),

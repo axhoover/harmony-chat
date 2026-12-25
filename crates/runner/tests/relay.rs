@@ -224,6 +224,7 @@ async fn space_with_relay(
                 note: String::new(),
                 relay: None,
                 topic_check: None,
+                followed: false,
             },
         )
         .await
@@ -741,6 +742,7 @@ async fn a_newcomer_joins_through_the_relay_while_nobody_is_online() {
                 note: "from the relay".into(),
                 relay: Some(relay_config(DepotMode::DepotAndPeers).access()),
                 topic_check: Some(topic_check),
+                followed: false,
             },
         )
         .await
@@ -883,6 +885,7 @@ async fn an_approval_invite_through_the_relay_with_two_members_scanning() {
                 note: "let me in".into(),
                 relay: Some(relay_config(DepotMode::DepotOnly).access()),
                 topic_check: Some(topic_check),
+                followed: false,
             },
         )
         .await
@@ -983,6 +986,7 @@ async fn real_webdav_a_newcomer_joins_while_nobody_is_online() {
                 note: String::new(),
                 relay: None,
                 topic_check: None,
+                followed: false,
             },
         )
         .await
@@ -1064,6 +1068,7 @@ async fn real_webdav_a_newcomer_joins_while_nobody_is_online() {
                 note: "via the real relay".into(),
                 relay: Some(config.access()),
                 topic_check: Some(topic_check),
+                followed: false,
             },
         )
         .await

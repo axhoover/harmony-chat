@@ -57,9 +57,11 @@ pub(crate) mod direct;
 pub(crate) mod file_wants;
 mod files;
 pub(crate) mod invites;
+pub(crate) mod linked_spaces;
 pub(crate) mod membership;
 pub(crate) mod private_follow;
 mod profiles;
+pub(crate) mod reach;
 pub(crate) mod screen;
 pub(crate) mod signals;
 pub(crate) mod space_icons;
@@ -100,6 +102,8 @@ pub(crate) struct LoopState {
     pub(crate) membership: membership::MembershipState,
     /// Private channels following their parent's membership (L9).
     pub(crate) follow: private_follow::FollowState,
+    /// The person's spaces following them to every device (sync rule R12).
+    pub(crate) linked: linked_spaces::LinkedState,
     /// Invites v2 (DEFERRED.md #117): join tickets, queued context edits,
     /// logged join requests and space-card requests.
     pub(crate) admission: admission::AdmissionState,
@@ -1141,6 +1145,10 @@ impl LoopState {
         self.pump_deleted_spaces(engine).await;
         // Private channels follow their parent's membership (L9).
         self.pump_private_follow(engine).await;
+        // The person's spaces follow them to every device of the account (R12).
+        self.pump_linked_spaces(engine).await;
+        // Calls: say where to dial us, and dial call members we cannot reach yet.
+        self.pump_media_reach(engine).await;
         // Offline invites (DEFERRED.md #8): ask the next contact of each pending
         // join that is due, and redeliver each due undelivered Welcome.
         self.pump_joins(engine).await;
@@ -1259,6 +1267,12 @@ impl LoopState {
                     self.depot.dirty.extend(self.direct.spaces.iter().cloned());
                     self.space_icon_changed();
                 }
+                // A person's own entry landed: follow it soon (R12).
+                EngineEvent::MessageReceived(message)
+                    if matches!(message.content, Content::Personal(_)) =>
+                {
+                    self.linked.last_run_ms = 0;
+                }
                 EngineEvent::SpaceLeft(space) => {
                     self.forget_watch(space);
                     self.forget_depot(space);
@@ -1303,6 +1317,8 @@ impl LoopState {
         let mut step = step;
         // Watching beats steer our screen share's audience; they never reach the app.
         self.note_watch_beats(&mut step.events);
+        // Media address beats tell us where to dial call members; never forwarded.
+        self.note_media_reach(&mut step.events);
         self.note_call_ops(&step.events);
         self.drop_other_rooms(&mut step.events);
         self.play_media_events(&step.events);

@@ -6,10 +6,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use harmony_account::{AccountRecord, AccountState, DeviceStatus, MergeOutcome};
 use harmony_core_types::{
     validate_status_custom, AccountAnnounce, AppPayload, AvatarRef, CallEvent, ChannelChange,
-    ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId, MemberState, Message,
-    MessageId, PinChange, PolicyChange, Post, PresenceState, ProfileRecord, Reaction, SendTime,
-    Signal, SignatureKey, SpaceId, TypingBeat, Vote, WatchBeat, MAX_MESSAGE_CONTENT_BYTES,
-    MAX_WATCHED_SHARES,
+    ChannelId, Content, DeviceId, EmojiChange, FileRef, IdentityId, MediaReach, MemberState,
+    Message, MessageId, PinChange, PolicyChange, Post, PresenceState, ProfileRecord, Reaction,
+    SendTime, Signal, SignatureKey, SpaceId, TypingBeat, Vote, WatchBeat,
+    MAX_MESSAGE_CONTENT_BYTES, MAX_WATCHED_SHARES,
 };
 use harmony_crypto::{
     device_in_key_package, frame_meta, signer_from_device, CryptoError, DeviceCredential,
@@ -197,7 +197,11 @@ pub const fn logical_cap(epoch: u64) -> u64 {
 /// was sent in ([`logical_cap`], each space its own clock), a commit that removes an
 /// account's last leaf drops its roles, ownership goes only to a seated account,
 /// and `SpaceContext::parent` ties a private channel to its parent.
-pub const PROTOCOL_VERSION: u32 = 28;
+/// 29: the media address signal (`signal_kinds::REACH`, [`MediaReach`]): a call
+/// member says where to dial its device, so call members the overlay does not link
+/// still hear each other; and `Content::Personal`, a person's own entries (the
+/// spaces their devices follow) logged in their note to self.
+pub const PROTOCOL_VERSION: u32 = 29;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)

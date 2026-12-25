@@ -65,7 +65,7 @@ A carrier is any path by which state moves between devices.
 | Newcomer state bundle | space-state ops plus the newest 500 ops | the admitting member only | one-shot, at join |
 | Link history | the whole log | the linking device | one-shot, at link |
 | Direct-message route | conversation frames | the conversation's group, carried by route spaces | 14 days, 8 MiB per space |
-| Signal lane | member state, typing, watching | leaf signature, epoch e or e − 1 | none (repeated) |
+| Signal lane | member state, typing, watching, media reach | leaf signature, epoch e or e − 1 | none (repeated) |
 | Blob fetch | file, avatar, emoji and icon bytes | BLAKE3 hash | while referenced |
 | Relay file buffer | file bytes in sealed chunks | BLAKE3 hash | budget, oldest first |
 | Profile pull | one profile record | account signature | none |
@@ -118,7 +118,9 @@ missed in every configuration where the data comes by another.
 | Peer buffer acknowledgements | each device, implicitly by its sends | peer buffer | lowest mark across the roster's DEVICES (R2) | **fixed** per device (F2); implicit acks keep a narrow gap (F2b) |
 | Relay acknowledgements | each device | relay folder ack files | per device | sound |
 | Join requests, Welcome mailbox | joiner, admitter | direct, relay join folder | durable retry until delivered or 7 days | DEFERRED #8 |
-| Read marks, verified marks, declined invitations, volumes, notification levels | the person | none (device file) | none | per device only (F7, D3) |
+| The person's spaces (joined or left) | the person, from any of their devices | note-to-self ops (`Content::Personal`): its DM routes, relay, bundle | per space, the greatest key(o) wins (R12) | **fixed** (L11) |
+| Where to dial a device for a call (media reach) | each device in a call | signal lane | per device, newest `sent_ms`; forgotten after 35 s (R13) | **fixed** (L12) |
+| Read marks, verified marks, declined invitations, volumes, notification levels | the person | none (device file) | none | per device only (F7, D3); the carrier is R12's |
 | Delivery marks | local | none | set once per send outcome | not revised by later evidence (F5, D5) |
 
 ## 4. Which carrier triggers which follow-up
@@ -133,6 +135,8 @@ The same op can arrive by six carriers. A follow-up that is driven from the log 
 | Fetch a space icon | `pump_space_icons`, from the agreed context | any carrier |
 | Fetch avatar bytes | `auto_fetch_avatars` on gossip and catch-up steps | gossip, catch-up only |
 | Reply with our own beat | `reply_to_new_presence` on gossip; heartbeat | gossip, heartbeat |
+| Join or leave a space the person joined or left on another device | `loop_state/linked_spaces.rs`: the fold of the note to self, at start, every 15 s, and at once when a personal entry lands | any carrier of the note to self |
+| Dial a call member | `loop_state/reach.rs`: on a roster change, on every reach beat, and every 10 s for a call member we have no media connection to | signal lane, learned peers, gossip neighbours |
 
 **The download reconciler (rule R1).** The want set is a predicate over local state: every
 file a live, valid op of an active space references, that the policy π allows and that we
@@ -156,7 +160,7 @@ configuration that meets its fairness condition.
 | 1 | Relation of sender to receiver | same device; sibling device of the same account; another account |
 | 2 | Online overlap of a holder and the receiver | now; later, within the buffer's 3 days; later, after 3 days; never |
 | 3 | Relay folder | none; working; failing; replaced by a new link; relay-only mode on some members |
-| 4 | Receiver's membership at e(o) | member; joined later (newcomer); sibling linked later; removed; left; banned; removed, left or banned in the PARENT of a private channel |
+| 4 | Receiver's membership at e(o) | member; joined later (newcomer); sibling linked later; sibling that joined or left the space on another device of the account (R12); removed; left; banned; removed, left or banned in the PARENT of a private channel |
 | 4b | Builds in one space | one version; an older build that reads only part of the space context (it never rewrites it, R11) |
 | 5 | Carrier that delivers first | gossip; catch-up; relay folder; bundle; link history; DM route |
 | 6 | Concurrent commits at one epoch | 0; 1; 2; 3 or more; during a partition |
@@ -200,6 +204,8 @@ adds it here and checks every obligation against it.
 | L5 | Call ops name an account: one device leaving took the person out of a call another device was in | P4 | R8 | **fixed** |
 | L8 | Ownership could go to an account with no leaf: nobody could delete or hand on the space | P2 | `authorize_owner` | **fixed** |
 | L9 | Bans, kicks and leaves of the parent did not reach its private channels | P2 | R10 | **fixed** (honest clients; see R10) |
+| L11 | Linking copied the account's spaces once: spaces and private channels created, joined or left later stayed on one device | P8 | R12 | **fixed** |
+| L12 | A call member was dialed only at learned peers and current gossip neighbours, once: a device that was neither (a linked device, a member outside a 5-peer gossip view) never got voice to or from some members | P7 | R13 | **fixed** |
 
 ### Rules in force
 
@@ -243,6 +249,30 @@ adds it here and checks every obligation against it.
   context it cannot re-encode byte for byte (`context_fully_read`,
   `EngineError::ContextNeedsUpdate`); its automatic removals wait for an updated member.
 
+- **R12 The person's spaces follow them.** Each device records what the PERSON did in the
+  account's note to self as a logged `Content::Personal(PersonalEntry)` keyed by
+  `PersonalKey::Space`: joined (up to 3 contacts and the topic check) when it founds a space
+  or a join of the person's own completes, left on every leave (its own, a removal, a ban, a
+  forgotten deleted space, a private channel following its parent). The engine accepts such
+  an entry only in a note to self whose context names the author alone (send, inbound,
+  bundle); it travels in that conversation's newcomer bundle, so a device added later gets
+  every entry. Per space the entry with the greatest key(o) wins (`fold_personal`, in the
+  permutation test). `loop_state/linked_spaces.rs` closes the gap: an entry says joined and
+  this device is neither in the space nor joining it, so it joins with no invite (a new
+  device of a member account needs none), as a FOLLOWED join that records nothing on
+  completion; an entry says left and this device is in the space, so it leaves quietly. A
+  device never records "joined" for being in a space, so a stale device cannot undo a leave
+  made elsewhere, and a space with a write of ours still waiting is left alone. A device alone
+  in its account writes nothing (linking hands a new device the space list). Two notes to
+  self made before either device saw the other are both joined (a sibling notice for a note
+  to self is followed even when we hold one) and both read; writes go to the lowest id.
+  Residual: concurrent writes in two such notes are ordered by their separate clocks.
+- **R13 Calls dial where the member says it is.** Each device in a call beats its media
+  address on the signal lane (`Signal::Reach`, every 10 s while in a call; a relay url only
+  when it has a relay, direct addresses only without one, so no IP reaches members outside a
+  relayless network). Every call member we hold no media connection to is redialed at its
+  newest fresh address every 10 s, so one failed dial no longer leaves a pair silent.
+
 ### Adopted, not yet built
 
 - **D1 Past-epoch keys.** Keep the previous 1 to 2 epochs' secrets for at most 10 minutes,
@@ -250,7 +280,7 @@ adds it here and checks every obligation against it.
   epoch that no other device acknowledged.
 - **D2 The relay folder sequences commits.** When a space has a working relay, no member
   merges a commit until the folder's window has closed on it; gossip only speeds delivery.
-- **D3 Person settings follow the person.** Read marks, verified marks, declined
+- **D3 Person settings follow the person.** (Its carrier is built: R12.) Read marks, verified marks, declined
   invitations, notification levels, mutes and per-person volume ride the note-to-self
   conversation as ops: a max-register per read watermark, a last-writer-wins register per
   toggle keyed by (logical time, device), and a set with tombstones for verified marks,

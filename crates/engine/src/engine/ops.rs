@@ -49,6 +49,11 @@ impl<S: EngineStore> Engine<S> {
             return Err(EngineError::UnsendableContent(*kind));
         }
         content.validate()?;
+        // A person's own entry goes only into their own note to self (R12), which is
+        // active from its creation: check it before any request path.
+        if matches!(content, Content::Personal(_)) {
+            self.check_permitted(space, &content)?;
+        }
         if self.is_direct(space) {
             if !direct::allowed_in_direct(&content) {
                 return Err(EngineError::NotInDirect);

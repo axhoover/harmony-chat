@@ -76,6 +76,7 @@ pub(super) mod content_kinds {
     pub(in crate::engine) const VOTE: u32 = 10; // postcard(Vote)
     pub(in crate::engine) const POLICY: u32 = 11; // postcard(PolicyChange)
     pub(in crate::engine) const MODERATE: u32 = 12; // postcard(MessageId)
+    pub(in crate::engine) const PERSONAL: u32 = 13; // postcard(PersonalEntry), protocol v29
 }
 
 /// Body of a [`Content::Edit`].
@@ -117,6 +118,7 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
         Content::Leave => (k::LEAVE, Vec::new()),
         Content::Admission(op) => (k::ADMISSION, postcard_body(op)?),
         Content::Moderate { target, author } => (k::MODERATE, postcard_body(&(target, author))?),
+        Content::Personal(entry) => (k::PERSONAL, postcard_body(entry)?),
         Content::Unknown { kind, raw } => (*kind, raw.clone()),
     })
 }
@@ -126,31 +128,33 @@ pub(super) fn encode_content(content: &Content) -> Result<(u32, Vec<u8>), Engine
 /// [`Content::Unknown`] placeholder carrying the exact bytes.
 pub(super) fn decode_content(content_kind: u32, content_body: Vec<u8>) -> Content {
     use content_kinds as k;
-    let decoded = match content_kind {
-        k::POST => decode_body::<Post>(&content_body).map(Content::Post),
-        k::EDIT => decode_body::<EditBody>(&content_body).map(|b| Content::Edit {
-            target: b.target,
-            text: b.text,
-            mentions: b.mentions,
-        }),
-        k::DELETE => {
-            decode_body::<MessageId>(&content_body).map(|target| Content::Delete { target })
-        }
-        k::REACTION => decode_body::<Reaction>(&content_body).map(Content::Reaction),
-        k::EMOJI => decode_body::<EmojiChange>(&content_body).map(Content::Emoji),
-        k::CALL => decode_body::<CallEvent>(&content_body).map(Content::Call),
-        k::CHANNEL => decode_body::<ChannelChange>(&content_body).map(Content::Channel),
-        k::PIN => decode_body::<PinChange>(&content_body).map(Content::Pin),
-        k::VOTE => decode_body::<Vote>(&content_body).map(Content::Vote),
-        k::POLICY => decode_body::<PolicyChange>(&content_body).map(Content::Policy),
-        k::LEAVE => Ok(Content::Leave),
-        k::ADMISSION => {
-            decode_body::<harmony_core_types::AdmissionOp>(&content_body).map(Content::Admission)
-        }
-        k::MODERATE => decode_body::<(MessageId, IdentityId)>(&content_body)
-            .map(|(target, author)| Content::Moderate { target, author }),
-        _ => Err(EngineError::UnsendableContent(content_kind)),
-    };
+    let decoded =
+        match content_kind {
+            k::POST => decode_body::<Post>(&content_body).map(Content::Post),
+            k::EDIT => decode_body::<EditBody>(&content_body).map(|b| Content::Edit {
+                target: b.target,
+                text: b.text,
+                mentions: b.mentions,
+            }),
+            k::DELETE => {
+                decode_body::<MessageId>(&content_body).map(|target| Content::Delete { target })
+            }
+            k::REACTION => decode_body::<Reaction>(&content_body).map(Content::Reaction),
+            k::EMOJI => decode_body::<EmojiChange>(&content_body).map(Content::Emoji),
+            k::CALL => decode_body::<CallEvent>(&content_body).map(Content::Call),
+            k::CHANNEL => decode_body::<ChannelChange>(&content_body).map(Content::Channel),
+            k::PIN => decode_body::<PinChange>(&content_body).map(Content::Pin),
+            k::VOTE => decode_body::<Vote>(&content_body).map(Content::Vote),
+            k::POLICY => decode_body::<PolicyChange>(&content_body).map(Content::Policy),
+            k::LEAVE => Ok(Content::Leave),
+            k::ADMISSION => decode_body::<harmony_core_types::AdmissionOp>(&content_body)
+                .map(Content::Admission),
+            k::MODERATE => decode_body::<(MessageId, IdentityId)>(&content_body)
+                .map(|(target, author)| Content::Moderate { target, author }),
+            k::PERSONAL => decode_body::<harmony_core_types::PersonalEntry>(&content_body)
+                .map(Content::Personal),
+            _ => Err(EngineError::UnsendableContent(content_kind)),
+        };
     // Canonical form only: postcard ignores trailing bytes, so two different bodies
     // can decode to the same content. Accept a body only if it is exactly what we
     // would encode, so `message_id(content)` always equals the id hashed from the
@@ -325,6 +329,7 @@ pub(super) mod signal_kinds {
     pub(in crate::engine) const TYPING: u32 = 4; // postcard(TypingBeat)
     pub(in crate::engine) const STATE: u32 = 5; // postcard(MemberState)
     pub(in crate::engine) const WATCHING: u32 = 6; // postcard(WatchBeat), protocol v27
+    pub(in crate::engine) const REACH: u32 = 7; // postcard(MediaReach), protocol v29
 }
 
 /// Encode a [`Signal`] into the body the signal lane seals.
@@ -334,6 +339,7 @@ pub(super) fn encode_signal(signal: &Signal) -> Result<Vec<u8>, EngineError> {
         Signal::State(state) => (k::STATE, postcard_body(state)?),
         Signal::Typing(beat) => (k::TYPING, postcard_body(beat)?),
         Signal::Watching(beat) => (k::WATCHING, postcard_body(beat)?),
+        Signal::Reach(reach) => (k::REACH, postcard_body(reach)?),
     };
     let frame = postcard_body(&AppEnvelope { kind, body })?;
     let mut out = Vec::with_capacity(1 + frame.len());
@@ -355,6 +361,7 @@ pub(super) fn decode_signal(bytes: &[u8]) -> Result<Option<Signal>, EngineError>
         k::STATE => Signal::State(decode_body(body)?),
         k::TYPING => Signal::Typing(decode_body(body)?),
         k::WATCHING => Signal::Watching(decode_body(body)?),
+        k::REACH => Signal::Reach(decode_body(body)?),
         _ => return Ok(None),
     }))
 }
@@ -489,6 +496,17 @@ mod payload_codec_tests {
                 target: MessageId([7; 32]),
                 author: IdentityId([8; 32]),
             },
+            Content::Personal(harmony_core_types::PersonalEntry {
+                key: harmony_core_types::PersonalKey::Space(SpaceId([9; 32])),
+                value: Some(harmony_core_types::PersonalValue::Space(
+                    harmony_core_types::SpaceFollow {
+                        joined: true,
+                        name: "crew".to_string(),
+                        contacts: vec![vec![1, 2, 3]],
+                        topic_check: Some([4; 32]),
+                    },
+                )),
+            }),
         ]
     }
 
@@ -513,10 +531,11 @@ mod payload_codec_tests {
             .map(|c| encode_content(c).expect("encode").0)
             .collect();
         // The seven channel changes share 7; 8 is reserved for `Admission`; pins
-        // are 9, votes 10, policies 11 and moderator removals 12.
+        // are 9, votes 10, policies 11, moderator removals 12 and personal
+        // entries 13.
         assert_eq!(
             kinds,
-            vec![0, 9, 10, 11, 7, 7, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 5, 6, 12]
+            vec![0, 9, 10, 11, 7, 7, 7, 7, 7, 7, 7, 1, 2, 3, 4, 5, 5, 6, 12, 13]
         );
     }
 
@@ -653,6 +672,15 @@ mod payload_codec_tests {
                 Signal::Watching(WatchBeat {
                     sharers: vec![IdentityId([6; 32])],
                     sent_ms: 43,
+                }),
+            ),
+            (
+                signal_kinds::REACH,
+                Signal::Reach(harmony_core_types::MediaReach {
+                    endpoint: [7; 32],
+                    relay_url: Some("https://relay.example/".into()),
+                    direct_addrs: Vec::new(),
+                    sent_ms: 44,
                 }),
             ),
         ];

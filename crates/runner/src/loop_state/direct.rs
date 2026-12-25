@@ -180,7 +180,7 @@ impl LoopState {
         }
     }
 
-    async fn do_start_direct<S: RunnerStore>(
+    pub(crate) async fn do_start_direct<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
         peer: &IdentityId,

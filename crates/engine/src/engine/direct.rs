@@ -309,6 +309,8 @@ pub(super) fn allowed_in_direct(content: &Content) -> bool {
             | Content::Reaction(_)
             | Content::Pin(_)
             | Content::Vote(_)
+            // Only in the author's own note to self (`Engine::permitted`).
+            | Content::Personal(_)
     )
 }
 
@@ -1388,7 +1390,12 @@ impl<S: EngineStore> Engine<S> {
                     && r.carrier_key == carrier_key => {}
             Some(_) => return Ok(()),
             None => {
-                if self.direct_with(peer).is_some() || self.id_taken(conversation)? {
+                // One conversation per other person; but two devices of ours can
+                // each start a note to self before hearing of the other's, and
+                // both are joined so no device stays split from the rest (sync
+                // rule R12 reads every one; `direct_with` names the lowest id).
+                let taken = self.direct_with(peer).is_some() && *peer != self.me;
+                if taken || self.id_taken(conversation)? {
                     return Ok(());
                 }
             }

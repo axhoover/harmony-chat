@@ -826,6 +826,11 @@ pub struct JoinTicket {
     /// KeyPackage could welcome it into a group of its own (docs/relay.md §8).
     /// `None` only for joins with no invite (no check is made).
     pub topic_check: Option<[u8; 32]>,
+    /// The join follows another of our devices (sync rule R12, the person's
+    /// spaces in their note to self), not a choice made on this device: its
+    /// completion records nothing there, so a leave on another device made
+    /// meanwhile still wins.
+    pub followed: bool,
 }
 
 impl std::fmt::Debug for JoinTicket {
@@ -836,6 +841,7 @@ impl std::fmt::Debug for JoinTicket {
             .field("note", &self.note)
             .field("relay", &self.relay)
             .field("topic_check", &self.topic_check.is_some())
+            .field("followed", &self.followed)
             .finish()
     }
 }
@@ -2493,6 +2499,7 @@ impl Runner {
             avatar_dir: config.avatar_dir,
             last_protect_refresh_ms: 0,
             follow: crate::loop_state::private_follow::FollowState::default(),
+            linked: crate::loop_state::linked_spaces::LinkedState::default(),
             membership: crate::loop_state::membership::MembershipState {
                 welcome_dest: HashMap::new(),
                 deleted_seen: HashMap::new(),
@@ -2543,6 +2550,7 @@ impl Runner {
                 last_stats_log_ms: 0,
                 last_rtt_poll_ms: 0,
                 send_backlog: HashMap::new(),
+                reach: crate::loop_state::reach::ReachState::default(),
             },
             screen: crate::loop_state::screen::ScreenState {
                 screen_backend,
