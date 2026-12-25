@@ -665,8 +665,8 @@ pub enum EngineEvent {
     /// [`Self::SpeakingChanged`]; lets the app flip its Share button back and say why.
     ScreenShareEnded { space: SpaceId },
     /// OUR call on `space` ended on THIS device because another device of our account
-    /// joined a call in another channel of the space (an account is in one voice room
-    /// per space). RUNNER-emitted and LOCAL, like [`Self::ScreenShareEnded`]; lets the
+    /// logged a newer join, in this room or another (an account is in a call on ONE
+    /// device, `call::call_takeover`). RUNNER-emitted and LOCAL, like [`Self::ScreenShareEnded`]; lets the
     /// app clear its call controls and say why.
     CallMovedToAnotherDevice { space: SpaceId },
     /// A membership change on `space` (an add, removal or key update) was refused
