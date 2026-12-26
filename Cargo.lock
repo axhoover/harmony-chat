@@ -3655,6 +3655,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "harmony-sim"
+version = "0.2.0"
+dependencies = [
+ "harmony-core-types",
+ "harmony-engine",
+ "harmony-identity",
+ "harmony-store",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "harmony-store"
 version = "0.2.0"
 dependencies = [

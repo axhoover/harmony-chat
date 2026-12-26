@@ -202,6 +202,7 @@ adds it here and checks every obligation against it.
 | F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | research | DEFERRED #6 |
 | F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | **fixed** while every member reaches the relay; a member that cannot still follows gossip |
 | F10 | No repair of history older than the peer buffer | P3 | D4 | gaps detected and author resends built; repair from any member's log next |
+| F11 | A receiver keeps the key of a skipped message only until it has read 5 newer ones from that sender (OpenMLS `out_of_order_tolerance`, left at its default of 5), so one lost frame followed by five live ones is undecryptable when catch-up brings it. Found by the simulator (docs/simulator.md) | P3 | D4 | **fixed** by the author's resend (a new MLS generation); the tolerance stays 5 |
 | L1 | One op stamped at the fixed Lamport cap pinned every receiver's engine-wide clock; their later ops were dropped by everyone, in every space | P3 | R7 | **fixed** |
 | L2 | A read mark over Lamport time misses ops that arrive late with a low time (offline posts) | P8 | D3 (per-device receipt order) | adopted, sync thread |
 | L3 | Roles survived a kick or a leave, so rejoining restored them | P2 | R9 | **fixed** |

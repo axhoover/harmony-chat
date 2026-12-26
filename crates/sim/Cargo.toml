@@ -1,0 +1,25 @@
+[package]
+name = "harmony-sim"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# A deterministic multi-device SIMULATOR (docs/simulator.md): several REAL
+# engines (real MLS, real relay, in-memory stores) over an in-memory network
+# driven by a seeded schedule of sends, drops, reorders, offline gaps, restarts
+# and commits, then checked for the sync model's properties once it settles.
+# Test-only: nothing in the app depends on it.
+[dependencies]
+harmony-core-types.workspace = true
+harmony-engine.workspace = true
+harmony-identity.workspace = true
+harmony-store.workspace = true
+thiserror.workspace = true
+# Keystores persist to a file (certifying a linked device rewrites it), so each
+# simulated device keeps a temp dir for its life.
+tempfile = "3.27.0"
+
+[lints]
+workspace = true
