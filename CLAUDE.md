@@ -570,7 +570,9 @@ that still binds new work:
   `max_past_epochs` stays 0, so no message write grows), judged by THAT epoch's context and
   roster, so every member judges an op against the SAME table whichever side of a commit it
   arrives on: an op in the log WAS permitted, and `harmony-model` folds need no role knowledge.
-  A ban also drops the target's previous-epoch frames (`banned_since`).
+  A ban also drops the target's previous-epoch frames (`banned_since`), and a previous-epoch
+  op must ALSO come from an account still seated and be allowed by the CURRENT roles
+  (`Engine::still_permitted`, logic review L13), so a kick or demotion takes effect at once.
   NEVER derive authority from folded ops (a newcomer's history bundle carries no author
   signatures); authority is the MLS group context only. A moderator removes someone else's message
   with `Content::Moderate { target, author }` (kind `MODERATE`=12): `permitted` checks

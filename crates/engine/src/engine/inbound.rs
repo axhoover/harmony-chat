@@ -664,6 +664,16 @@ impl<S: EngineStore> Engine<S> {
                             )));
                             return Ok(());
                         }
+                        // An op of the previous epoch from someone kicked or
+                        // demoted since: the change takes effect at once (L13).
+                        if !self.still_permitted(space, &sender, &message.content, epoch) {
+                            self.observe_clock(space, message.time.logical);
+                            step.events.push(EngineEvent::Dropped {
+                                space: space.clone(),
+                                reason: format!("previous-epoch op {sender:?} may no longer send"),
+                            });
+                            return Ok(());
+                        }
                         self.store.append(message.clone())?;
                         self.relay
                             .observe(space, now_ms, FrameTag::app(epoch, op), mls);
