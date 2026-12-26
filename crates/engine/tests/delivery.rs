@@ -659,3 +659,30 @@ fn a_read_mark_from_another_device_clears_the_same_ops() {
         assert_eq!(unread[0].content.post().unwrap().text, "four");
     }
 }
+
+#[test]
+fn a_device_whose_acknowledgements_stop_counts_as_quiet() {
+    let (mut alice, mut bob) = pair();
+    let bob_device = bob.engine.device_id();
+    // Never heard: quiet (a split overlay may hide it).
+    assert_eq!(
+        alice.engine.quiet_devices(&space(), 2_000, 150_000),
+        vec![bob_device]
+    );
+    let ack = bob.engine.tick(3_000).unwrap();
+    deliver(&ack, &mut alice, &bob.id.clone(), 3_000);
+    // Heard within the window: not quiet; past it: quiet again.
+    assert!(alice
+        .engine
+        .quiet_devices(&space(), 153_000, 150_000)
+        .is_empty());
+    assert_eq!(
+        alice.engine.quiet_devices(&space(), 153_001, 150_000),
+        vec![bob_device]
+    );
+    // Our own device is never listed.
+    assert!(!bob
+        .engine
+        .quiet_devices(&space(), 4_000, 150_000)
+        .contains(&bob_device));
+}

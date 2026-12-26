@@ -314,6 +314,7 @@ fn App() -> Element {
         file_state: use_signal(HashMap::new),
         notice: use_signal(|| None),
         send_status: use_signal(HashMap::new),
+        sent_here: use_signal(HashSet::new),
         connections: use_signal(HashMap::new),
         joining: use_signal(Vec::new),
         contexts: use_signal(HashMap::new),
@@ -1231,7 +1232,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // Fold a call presence signal into the per-space participant set
                 // (drives the rail's active-call indicator + count).
                 if let Some(kind) = call_kind {
-                    let changed = fold_call_event(ui, &space, &author, kind);
+                    let (before, after) = refresh_call_participants(ui, &space, Some(&author));
+                    let changed = before != after;
                     // Tell a screen reader who came and went, while WE are in that call.
                     let my_room = ui.call_rooms.peek().get(&space).copied();
                     if changed && !is_own && !already_present && my_room == Some(kind.channel()) {
@@ -1265,7 +1267,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     .peek()
                     .get(&space)
                     .is_some_and(|d| d.peer == session.me);
-                if is_own && tracks_send && !already_present && !note_to_self {
+                // Only what THIS device sent: another device of our account has
+                // its own delivery marks (GUI test 2026-12-26).
+                let sent_here = ui.sent_here.write().remove(&id);
+                if is_own && sent_here && tracks_send && !already_present && !note_to_self {
                     // Greyed "sending…" until the runner confirms it reached a live
                     // overlay (MessageSent) or could not (MessageSendFailed).
                     ui.send_status.write().insert(id, SendStatus::Sending);
@@ -1327,6 +1332,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     }
                 }
                 ensure_space_listed(ui, &space);
+            }
+            EngineEvent::SentFromHere { message, .. } => {
+                ui.sent_here.write().insert(message);
             }
             EngineEvent::MessageSent { message, .. } => {
                 // Handed on (a live overlay or the relay took it): clear the
@@ -1649,14 +1657,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     watching::on_share_changed(ui, &space, &identity, false);
                 }
                 // A peer that drops offline can no longer be in a call (it may have
-                // crashed without sending a Leave). Evict it from every call set so a
-                // phantom participant does not linger in the indicator count.
+                // crashed without sending a Leave): the call list is recomputed below,
+                // from the log and presence.
                 if !online {
-                    let mut map = ui.call_participants.write();
-                    for set in map.values_mut() {
-                        set.remove(&identity);
-                    }
-                    map.retain(|_, set| !set.is_empty());
                     // An offline peer can no longer be screen-sharing either — hide its
                     // <video> immediately rather than wait for the idle prune.
                     {
@@ -1674,9 +1677,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
                 ui.presence
                     .write()
-                    .entry(space)
+                    .entry(space.clone())
                     .or_default()
                     .insert(identity, online);
+                refresh_call_participants(ui, &space, None);
             }
             // A member changed their MANUAL status overlay (Active/Away/Dnd + custom),
             // from the engine's flip-only StatusChanged. Record it per (space, member);

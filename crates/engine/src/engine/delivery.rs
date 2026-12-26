@@ -222,6 +222,26 @@ impl<S: EngineStore> Engine<S> {
         }
     }
 
+    /// The other roster devices of `space` whose acknowledgement we have not
+    /// received within `quiet_ms` before `now_ms` (never heard counts). Every
+    /// device acknowledges every [`ACK_REFRESH_MS`] over the overlay, so a quiet
+    /// one is offline, or on the other side of an overlay a network break split;
+    /// the runner rejoins the overlay from this (`loop_state/overlay_redial.rs`).
+    /// Presence is no help there: it stays online 11 minutes after a beat.
+    pub fn quiet_devices(&self, space: &SpaceId, now_ms: u64, quiet_ms: u64) -> Vec<DeviceId> {
+        let me = self.device_id();
+        let peers = self.delivery.get(space).map(|d| &d.peers);
+        self.roster_devices(space)
+            .into_iter()
+            .filter(|device| *device != me)
+            .filter(|device| {
+                peers
+                    .and_then(|p| p.get(device))
+                    .is_none_or(|ack| now_ms.saturating_sub(ack.received_ms) > quiet_ms)
+            })
+            .collect()
+    }
+
     /// `space`'s delivery bookkeeping, loaded from the store on first use (and
     /// its `joined` map seeded from the current roster).
     pub(super) fn delivery_mut(

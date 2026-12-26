@@ -297,7 +297,9 @@ struct BehindMark {
 /// [`roster`](Self::roster) at the last announce (a new joiner who must learn us).
 struct AnnounceMark {
     version: u64,
-    roster: HashSet<IdentityId>,
+    /// The DEVICES announced to: a new device of a member account needs the
+    /// profile too, so a roster of accounts would miss it.
+    roster: HashSet<DeviceId>,
 }
 
 /// One member's last-known presence on a space: the latest beat's `online`
@@ -642,7 +644,7 @@ pub struct Engine<S> {
     admitted_credentials: HashSet<[u8; 32]>,
     /// Per-space dedup for our account-record announce: the hash of the record
     /// last announced and the roster it reached (mirrors [`AnnounceMark`]).
-    account_announced: HashMap<SpaceId, ([u8; 32], HashSet<IdentityId>)>,
+    account_announced: HashMap<SpaceId, ([u8; 32], HashSet<DeviceId>)>,
     /// One Lamport clock per space ([`logical_cap`]): an op seen in one space
     /// never moves another space's clock.
     clocks: HashMap<SpaceId, LamportClock>,

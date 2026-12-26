@@ -140,6 +140,7 @@ The same op can arrive by seven carriers. A follow-up that is driven from the lo
 | Fetch avatar bytes | `auto_fetch_avatars` on gossip and catch-up steps | gossip, catch-up only |
 | Reply with our own beat | `reply_to_new_presence` on gossip; heartbeat | gossip, heartbeat |
 | Join or leave a space the person joined or left on another device | `loop_state/linked_spaces.rs`: the fold of the note to self, at start, every 15 s, and at once when a personal entry lands | any carrier of the note to self |
+| Rejoin the other half of an overlay after a network break | `loop_state/overlay_redial.rs`: while another device of a space has sent no acknowledgement for 2.5 minutes (`Engine::quiet_devices`; presence stays online 11 minutes), ask the overlay to join up to 3 remembered members that are not neighbours, then ask for catch-up; first try after 30 s, then doubling to 10 minutes, ±25 % jitter, reset once everyone is heard | gossip overlay, catch-up |
 | Count a channel's badges again after another device read it (R17) | `loop_state/read_marks.rs`: each linked-spaces run unions the person's marks into the engine's and emits `ReadMarkChanged` for a mark that grew | any carrier of the note to self |
 | Apply the person's settings (R17) | `loop_state/settings.rs`: each linked-spaces run reports each key's winner (`PersonalSettings`) when the list changed; the app re-applies a verified mark when it meets the account or sees its root rotate | any carrier of the note to self |
 | Dial a call member | `loop_state/reach.rs`: on a roster change, on every reach beat, and every 10 s for a call member we have no media connection to | signal lane, learned peers, gossip neighbours |
@@ -224,6 +225,10 @@ adds it here and checks every obligation against it.
 | L11 | Linking copied the account's spaces once: spaces and private channels created, joined or left later stayed on one device | P8 | R12 | **fixed** |
 | L12 | A call member was dialed only at learned peers and current gossip neighbours, once: a device that was neither (a linked device, a member outside a 5-peer gossip view) never got voice to or from some members | P7 | R13 | **fixed** |
 | L13 | With D1, a kicked or demoted member kept sending ops under the previous epoch's keys for 10 minutes, judged by its old roles (a kicked moderator could still erase posts) | P2 | D1 (`still_permitted`) | **fixed** |
+| L14 | Members re-announced their profile and account record only when a new ACCOUNT joined a space, so a new device of a member account never learned the others' names (GUI test 2026-12-26) | P6 | announce marks keyed by device | **fixed** |
+| L15 | Quitting during a call logged no leave, and the app folded call ops in arrival order and evicted people on presence, so devices disagreed on who was in a call and a restart showed nobody (GUI test 2026-12-26) | P4 | R8 (a quit leaves the call; the app shows the model's rooms less members known to be offline) | **fixed** |
+| L16 | The app showed "Sending…" on every device of the author's account, so a post sent from one device stayed "Sending…" forever on the others (GUI test 2026-12-26) | P9 | marks only for ops this device sent (`EngineEvent::SentFromHere`) | **fixed** |
+| L17 | After a network partition healed, two halves of a space that each kept a gossip neighbour never met again (gossip looks for peers only with none left): no message, beat or commit crossed until someone restarted (GUI test 2026-12-26) | P1, P3 | rejoin remembered members when a device's acknowledgements stop, with backoff and jitter (`IrohTransport::rejoin_space_peers`) | **fixed** |
 
 ### Rules in force
 
@@ -293,7 +298,10 @@ adds it here and checks every obligation against it.
   (`Engine::dispatch_send`). TLA+ module `Clocks`.
 - **R8 One device per call.** A call op names an account; the device whose join is not the
   account's newest call op hangs up WITHOUT logging a leave (`call_takeover`). A late leave
-  from a device that lost the call is answered by logging our join again.
+  from a device that lost the call is answered by logging our join again. Quitting the app
+  leaves its call first (a logged leave, bounded like the goodbye). The app shows a call's
+  people as the model's rooms (order-independent) less members known to be offline, plus
+  this device's own call (`helpers::live_call_rooms`).
 - **R9 Roles leave with the member.** A commit that removes an account's last leaf drops its
   role assignments in the same commit (`without_roles_of_gone`); every member refuses one
   that keeps them (`ContextRefusal::RolesKept`). Dropping them needs no Manage roles.

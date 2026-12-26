@@ -583,3 +583,78 @@ fn concurrent_profile_edits_from_two_devices_converge() {
     assert_eq!(l, b, "Bob shows a different profile than Alice's devices");
     let _ = ch;
 }
+
+/// GUI test 2026-12-26: a member's name showed as a hex id on the other device
+/// of an account that was already in the space, because members re-announced
+/// their profile only when a new ACCOUNT joined, not a new device of one.
+#[test]
+fn a_new_device_of_a_member_account_learns_the_other_members_names() {
+    let ch = space();
+    let mut laptop = new_account("alice");
+    let mut bob = new_account("bob");
+    laptop.engine.create_space(&ch, "test").unwrap();
+    add_device(&mut laptop, &mut [], &mut bob, 1_000);
+    let named = bob
+        .engine
+        .set_profile("Bob", "#336699", "", None, 2_000)
+        .unwrap();
+    deliver(&named, &mut laptop, &bob.id, 2_000);
+    assert_eq!(
+        laptop.engine.profile(&bob.id).map(|p| p.display_name),
+        Some("Bob".to_string())
+    );
+
+    let (mut phone, announce) = link(&mut laptop, 10_000);
+    deliver(&announce, &mut bob, &laptop.id, 10_000);
+    // The laptop adds the phone; Bob processes the commit and the tick after it,
+    // and whatever Bob sends then reaches the phone once it has joined.
+    let kp = key_package(&phone.engine.publish_key_package(&ch).unwrap());
+    let commit = laptop.engine.add_member(&ch, &kp, 20_000).unwrap();
+    let mut from_bob = deliver(&commit, &mut bob, &laptop.id, 20_000);
+    from_bob.append(bob.engine.tick(20_010).unwrap());
+    let finalized = laptop.engine.tick(25_000).unwrap();
+    phone
+        .engine
+        .join_from_welcome(&ch, &welcome(&finalized), 25_000)
+        .unwrap();
+    from_bob.append(bob.engine.tick(25_010).unwrap());
+    deliver(&from_bob, &mut phone, &bob.id, 25_020);
+
+    assert_eq!(
+        phone.engine.profile(&bob.id).map(|p| p.display_name),
+        Some("Bob".to_string()),
+        "the phone shows Bob's id instead of his name"
+    );
+}
+
+/// GUI test 2026-12-26: on the other device of the sender's account, a message
+/// sat under "Sending…" forever, because the app could not tell this device's
+/// local echo from a message another device of the account sent.
+#[test]
+fn only_the_sending_device_marks_a_message_as_sent_from_here() {
+    let ch = space();
+    let (mut laptop, mut phone, _bob) = alice_two_devices_and_bob();
+    let sent = phone
+        .engine
+        .send_op(
+            &ch,
+            Content::Post(Post::text("from my phone")),
+            None,
+            30_000,
+        )
+        .unwrap();
+    let sent_here = |step: &EngineStep| {
+        step.events
+            .iter()
+            .filter(|e| matches!(e, EngineEvent::SentFromHere { .. }))
+            .count()
+    };
+    assert_eq!(sent_here(&sent), 1, "the phone's own echo is marked");
+    let at_laptop = deliver(&sent, &mut laptop, &phone.id, 30_000);
+    assert!(text_from(&at_laptop).is_some(), "the laptop got the post");
+    assert_eq!(
+        sent_here(&at_laptop),
+        0,
+        "the laptop would show the phone's post as still sending"
+    );
+}

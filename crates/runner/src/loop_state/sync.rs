@@ -13,6 +13,8 @@ pub(crate) struct SyncState {
     pub(crate) connectivity_timeout: Duration,
     pub(crate) catch_up_attempts: u32,
     pub(crate) catch_up_interval: Duration,
+    /// When to try rejoining overlay halves a network break left apart.
+    pub(crate) overlay_redial: super::overlay_redial::OverlayRedial,
 }
 
 impl LoopState {
