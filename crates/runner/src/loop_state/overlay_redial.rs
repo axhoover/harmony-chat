@@ -2,27 +2,31 @@
 //!
 //! iroh-gossip looks for peers only when a topic has NO neighbour left. When a
 //! network partition heals, two halves of a space that each kept a neighbour
-//! never meet again: each sees the other's members as offline, no message, beat
-//! or commit crosses, and the split heals only when someone restarts (found with
-//! four instances, 2026-12-26).
+//! never meet again: no message, beat or commit crosses, and the split heals
+//! only when someone restarts (found with four instances, 2026-12-26).
 //!
-//! The rule is level-triggered: while some other member account of a space is not
-//! heard online, ask the overlay to join a few remembered members of the space
-//! that are not neighbours now (`IrohTransport::rejoin_space_peers`), then ask
-//! for catch-up, which brings the other half's commits (R18 heals a split from
-//! them) and messages. The first try waits [`REDIAL_FIRST_MS`] (presence takes
-//! about a minute to fill after a start), each later one doubles the wait up to
+//! The rule is level-triggered: while some other device of a space has sent no
+//! acknowledgement for [`REDIAL_QUIET_MS`] (every device sends one a minute over
+//! the overlay; presence is no help, it stays online for 11 minutes), ask the
+//! overlay to join a few remembered members of the space that are not neighbours
+//! now (`IrohTransport::rejoin_space_peers`), then ask for catch-up, which brings
+//! the other half's commits (R18 heals a split from them) and messages. The first
+//! try waits [`REDIAL_FIRST_MS`], each later one doubles the wait up to
 //! [`REDIAL_MAX_MS`], every wait is jittered by ±25 %, and each try asks at most
-//! [`REDIAL_PEERS_PER_TRY`] peers, taken in turn from the remembered list. So a
-//! large space with members who are really offline costs a few dials every ten
-//! minutes, and once everyone is heard again the wait starts over.
+//! [`REDIAL_PEERS_PER_TRY`] remembered peers, taken in turn. So a large space
+//! with devices that are really offline costs a few dials every ten minutes, and
+//! once every device is heard again the wait starts over.
 
 use harmony_transport::PeerAddr;
 
 use super::*;
 
-/// Wait (ms) before the first try once a member is not heard.
-pub(crate) const REDIAL_FIRST_MS: u64 = 60_000;
+/// A device with no acknowledgement for this long (ms) is not heard: two and a
+/// half of its one-a-minute acknowledgements missed.
+pub(crate) const REDIAL_QUIET_MS: u64 = 150_000;
+
+/// Wait (ms) before the first try once a device is not heard.
+pub(crate) const REDIAL_FIRST_MS: u64 = 30_000;
 
 /// Longest wait (ms) between two tries.
 pub(crate) const REDIAL_MAX_MS: u64 = 10 * 60_000;
@@ -104,34 +108,19 @@ pub(crate) fn peers_for_try(peers: &[PeerAddr], tries: usize) -> Vec<PeerAddr> {
         .collect()
 }
 
-/// Whether some other member account of `space` is not heard online: a device
-/// of it is in the roster and its account is absent from presence or offline.
-pub(crate) fn someone_missing(
-    roster: &[(DeviceId, IdentityId)],
-    presence: &[(IdentityId, bool)],
-    me: &IdentityId,
-) -> bool {
-    roster.iter().any(|(_, account)| {
-        account != me
-            && !presence
-                .iter()
-                .any(|(heard, online)| heard == account && *online)
-    })
-}
-
 impl LoopState {
-    /// For each space with a member we do not hear, rejoin a few remembered
+    /// For each space with a device we do not hear, rejoin a few remembered
     /// members that are not neighbours and ask for catch-up, on the backoff above.
     pub(crate) async fn pump_overlay_redial<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
         use rand_core::RngCore as _;
         let now = now_ms();
-        let me = engine.identity().clone();
         for space in engine.active_spaces() {
             if engine.is_direct(&space) {
                 continue;
             }
-            let missing =
-                someone_missing(&engine.peer_devices(&space), &engine.presence(&space), &me);
+            let missing = !engine
+                .quiet_devices(&space, now, REDIAL_QUIET_MS)
+                .is_empty();
             let jitter = u64::from(rand_core::OsRng.next_u32());
             let Some(tries) = self.sync.overlay_redial.due(&space, missing, now, jitter) else {
                 continue;
@@ -148,7 +137,7 @@ impl LoopState {
             match self.transport.rejoin_space_peers(&space, &peers).await {
                 Ok(0) => {}
                 Ok(asked) => {
-                    tracing::debug!(space = ?space, asked, tries, "asked the overlay to rejoin members we do not hear");
+                    tracing::debug!(space = ?space, asked, tries, "asked the overlay to rejoin devices we do not hear");
                     self.schedule_catch_up(space);
                 }
                 Err(e) => {
@@ -179,18 +168,19 @@ mod tests {
     fn a_member_not_heard_is_redialed_with_a_doubling_jittered_wait() {
         let mut redial = OverlayRedial::default();
         let s = space();
-        // Missing from t = 0: the first try waits ~a minute, never at once.
+        // Missing from t = 0: the first try waits, never at once.
         assert_eq!(redial.due(&s, true, 0, 250), None);
         assert_eq!(redial.due(&s, true, REDIAL_FIRST_MS - 1, 250), None);
         assert_eq!(redial.due(&s, true, REDIAL_FIRST_MS, 250), Some(0));
-        // Then 2, 4, 8 minutes (jitter 250 = exactly 100 %), capped at 10.
+        // Then doubling (jitter 250 = exactly 100 %), capped at 10 minutes.
         let mut t = REDIAL_FIRST_MS;
         for (n, wait) in [
-            (1, 120_000),
-            (2, 240_000),
-            (3, 480_000),
-            (4, 600_000),
+            (1, 60_000),
+            (2, 120_000),
+            (3, 240_000),
+            (4, 480_000),
             (5, 600_000),
+            (6, 600_000),
         ] {
             assert_eq!(redial.due(&s, true, t + wait - 1, 250), None);
             t += wait;
@@ -238,21 +228,5 @@ mod tests {
         assert_eq!(seen, (0..7).collect::<Vec<u8>>());
         // A short list is asked whole.
         assert_eq!(peers_for_try(&peers[..2], 5).len(), 2);
-    }
-
-    #[test]
-    fn only_another_account_not_heard_online_counts_as_missing() {
-        let me = IdentityId([1; 32]);
-        let bob = IdentityId([2; 32]);
-        let device = |b: u8| DeviceId([b; 16]);
-        let roster = vec![(device(10), me.clone()), (device(20), bob.clone())];
-        assert!(someone_missing(&roster, &[], &me), "never heard");
-        assert!(
-            someone_missing(&roster, &[(bob.clone(), false)], &me),
-            "offline"
-        );
-        assert!(!someone_missing(&roster, &[(bob.clone(), true)], &me));
-        // Our own other device is not a reason to redial.
-        assert!(!someone_missing(&roster[..1], &[], &me));
     }
 }
