@@ -584,8 +584,8 @@ pub(crate) fn drop_space_messages(mut ui: Ui, space: &SpaceId) {
 
 /// Who is in which call of a space, as shown: the space model's rooms (folded from
 /// the logged call ops in `(logical, id)` order, so every device and every restart
-/// agrees) without members who are not online (one who crashed out of a call logged
-/// no leave), plus THIS device's own call. Our account counts in a room the log puts
+/// agrees) without members known to be offline (one who crashed out of a call
+/// logged no leave), plus THIS device's own call. Our account counts in a room the log puts
 /// it in only when this device is not in a call itself: another device of ours may
 /// hold that call (a newer join there took it over). Pure.
 pub(crate) fn live_call_rooms(
@@ -636,7 +636,9 @@ pub(crate) fn refresh_call_participants(
         let presence = ui.presence.peek();
         let known = presence.get(space);
         live_call_rooms(&rooms, &me, my_room, |who| {
-            known.and_then(|m| m.get(who)).copied().unwrap_or(false)
+            // Unknown (just started, no beat yet) counts: only someone we KNOW
+            // is offline is left out.
+            known.and_then(|m| m.get(who)).copied().unwrap_or(true)
         })
     };
     let mut map = ui.call_participants.write();

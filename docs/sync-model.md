@@ -225,7 +225,7 @@ adds it here and checks every obligation against it.
 | L12 | A call member was dialed only at learned peers and current gossip neighbours, once: a device that was neither (a linked device, a member outside a 5-peer gossip view) never got voice to or from some members | P7 | R13 | **fixed** |
 | L13 | With D1, a kicked or demoted member kept sending ops under the previous epoch's keys for 10 minutes, judged by its old roles (a kicked moderator could still erase posts) | P2 | D1 (`still_permitted`) | **fixed** |
 | L14 | Members re-announced their profile and account record only when a new ACCOUNT joined a space, so a new device of a member account never learned the others' names (GUI test 2026-12-26) | P6 | announce marks keyed by device | **fixed** |
-| L15 | Quitting during a call logged no leave, and the app folded call ops in arrival order and evicted people on presence, so devices disagreed on who was in a call and a restart showed nobody (GUI test 2026-12-26) | P4 | R8 (a quit leaves the call; the app shows the model's rooms less offline members) | **fixed** |
+| L15 | Quitting during a call logged no leave, and the app folded call ops in arrival order and evicted people on presence, so devices disagreed on who was in a call and a restart showed nobody (GUI test 2026-12-26) | P4 | R8 (a quit leaves the call; the app shows the model's rooms less members known to be offline) | **fixed** |
 | L16 | The app showed "Sending…" on every device of the author's account, so a post sent from one device stayed "Sending…" forever on the others (GUI test 2026-12-26) | P9 | marks only for ops this device sent (`EngineEvent::SentFromHere`) | **fixed** |
 
 ### Rules in force
@@ -298,7 +298,7 @@ adds it here and checks every obligation against it.
   account's newest call op hangs up WITHOUT logging a leave (`call_takeover`). A late leave
   from a device that lost the call is answered by logging our join again. Quitting the app
   leaves its call first (a logged leave, bounded like the goodbye). The app shows a call's
-  people as the model's rooms (order-independent) less members who are not online, plus
+  people as the model's rooms (order-independent) less members known to be offline, plus
   this device's own call (`helpers::live_call_rooms`).
 - **R9 Roles leave with the member.** A commit that removes an account's last leaf drops its
   role assignments in the same commit (`without_roles_of_gone`); every member refuses one
