@@ -119,7 +119,7 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         };
         let current = active.group.epoch();
-        let Some((epoch, entries)) = active.group.previous_state_entries() else {
+        let Some((epoch, _)) = active.group.previous_space_context() else {
             return Ok(());
         };
         if epoch.checked_add(1) != Some(current) {
@@ -130,6 +130,18 @@ impl<S: EngineStore> Engine<S> {
             .group
             .last_commit_changed_roster_or_context()
             .unwrap_or(true);
+        // A point left by a change of leaves or context is never revived (a
+        // rollback may only undo key refreshes): it only has to say so. Its
+        // epoch's state, which grows with the member count and holds that
+        // epoch's secrets, is kept only where a switch could use it.
+        let entries = if changed {
+            StateEntries::new()
+        } else {
+            match active.group.previous_state_entries() {
+                Some((_, entries)) => entries,
+                None => return Ok(()),
+            }
+        };
         let point = ForkPoint {
             left_by: *CommitId::of(commit).as_bytes(),
             author,
@@ -355,6 +367,10 @@ impl<S: EngineStore> Engine<S> {
             point.left_by = *CommitId::of(&commit).as_bytes();
             point.author = author.clone();
             point.own = None;
+            if point.changed {
+                // Never revived again (see `record_fork_point`).
+                point.entries = StateEntries::new();
+            }
             self.store
                 .save_fork_point(space, epoch, &point.encode(at_ms)?)?;
         }

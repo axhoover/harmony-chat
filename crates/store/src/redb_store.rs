@@ -355,8 +355,8 @@ impl RedbStore {
     }
 
     /// A shared counter of the bytes of the engine's bookkeeping records written
-    /// since `open`: every [`MembershipStore::save_membership`] blob and every
-    /// [`SentOpStore::save_sent_op`] row. What one send costs in records, which
+    /// since `open`: every [`MembershipStore::save_membership`] blob, every
+    /// [`SentOpStore::save_sent_op`] row and every [`ForkPointStore`] point. What one send costs in records, which
     /// must not grow with the number of ops still tracked. Diagnostic only, like
     /// [`Self::durable_commit_counter`].
     pub fn record_bytes_counter(&self) -> Arc<AtomicU64> {
@@ -1072,6 +1072,8 @@ impl ForkPointStore for RedbStore {
         blob: &[u8],
     ) -> Result<(), StoreError> {
         let key = fork_point_key(&space.0, epoch);
+        self.record_bytes
+            .fetch_add(blob.len() as u64, Ordering::Relaxed);
         self.write(|txn| {
             let mut table = txn.open_table(FORK_POINTS).map_err(backend)?;
             table.insert(key.as_slice(), blob).map_err(backend)?;

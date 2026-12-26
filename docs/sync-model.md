@@ -431,7 +431,9 @@ adds it here and checks every obligation against it.
 - **R18 Heal a split by rolling back to a fork point (F8, DEFERRED #6; Alex 2026-12-26).**
   Every device keeps, durably, a FORK POINT for each of its last 4 epochs (table
   `fork_points`, `space ‖ epoch`; a new table, so no schema bump): the group's state as the
-  epoch began, taken from the previous-epoch copy D1 keeps, the commit it left the epoch by
+  epoch began, taken from the previous-epoch copy D1 keeps (only when the commit that left it
+  was a key refresh: a point left by any other commit is never revived, so it keeps none,
+  which spares a membership change writing the whole state again), the commit it left the epoch by
   and its author, whether that commit changed the group's leaves or the space context, our
   own intent if it was ours, and whether the relay folder sequenced the space then. Fork
   points older than the peer buffer's TTL (3 days) are dropped on the tick, and all of a

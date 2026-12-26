@@ -481,3 +481,46 @@ fn a_batch_that_fails_to_commit_forces_a_full_state_rewrite() {
     deliver(&mut b, &sent, 14_000);
     assert_eq!(b.engine.history(&ch).expect("history").len(), 4);
 }
+
+/// A fork point (rule R18) is revived only to undo key refreshes, so the one an
+/// add, a removal or a context change leaves keeps no group state: it only says
+/// what left the epoch. Only a key refresh's point holds the state (which grows
+/// with the member count and carries that epoch's secrets). Before, every
+/// membership change wrote the whole state again, about 13 KB per member.
+#[test]
+fn only_a_key_refresh_keeps_its_epochs_state_in_a_fork_point() {
+    let ch = SpaceId::from_label("general");
+    let mut a = node("alice");
+    let mut others: Vec<Node> = (0..6).map(|i| node(&format!("m{i}"))).collect();
+    let mut now = found_and_add(&mut a, &ch, &mut others[..5]);
+
+    // One more member: an add.
+    let before = a.record_bytes.load(Ordering::Relaxed);
+    let kp = key_exchange(
+        &others[5].engine.publish_key_package(&ch).expect("kp"),
+        false,
+    );
+    a.engine.add_member(&ch, &kp, now).expect("add");
+    now += 5_000;
+    a.engine.tick(now).expect("tick");
+    let add = delta(&a.record_bytes, before);
+
+    // A key refresh.
+    let before = a.record_bytes.load(Ordering::Relaxed);
+    a.engine.self_update(&ch, now).expect("self update");
+    now += 5_000;
+    a.engine.tick(now).expect("tick");
+    let refresh = delta(&a.record_bytes, before);
+
+    let (_, state) = stored_state_bytes(a, &ch);
+    assert!(
+        refresh as usize >= state / 2,
+        "the key refresh's fork point holds the state: {refresh} of {state} bytes"
+    );
+    // The add still writes its other records (the Welcome mailbox and the
+    // like), but not the group state.
+    assert!(
+        (add as usize) < state / 10,
+        "the add's fork point holds the state: the add wrote {add} record bytes, the state is {state}"
+    );
+}
