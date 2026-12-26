@@ -37,7 +37,7 @@ rather than renumbered. Shipped-feature design rationale lives in
 
 ## Robustness / scale
 
-6. **Multi-commit partition healing / same-epoch fork detection is unsolved (the documented boundary).**
+6. **Multi-commit partition healing / same-epoch fork detection (mostly DONE by (d) below, 2026-12-26).**
    Two subgroups that each build several commits during a real partition won't reconcile — only single
    concurrent commits converge. The unifying gap is that a peer cannot detect it is on a DIVERGENT branch
    that shares the same epoch NUMBER as the canonical one: catch-up keys off the epoch number, so a
@@ -59,8 +59,15 @@ rather than renumbered. Shipped-feature design rationale lives in
        Residual: a state with a staged commit but no readable record (a corrupt store) is still discarded,
        with the old fork risk; and a resumed commit that meets a competitor resolves by the usual hash
        tie-break, so a competitor the network finalized while we were down is the (b)/late-arrival case.
-   Until fork detection lands, (a) and (b) are accepted, documented boundaries (single concurrent commits
-   under honest, timely delivery DO converge).
+     - **(d) DONE (2026-12-26, docs/sync-model.md R18) — fork detection and healing.** Two sides at the
+       same epoch number are told apart by the MLS epoch authenticator (the simulator's P1 check), and a
+       device that receives a commit for an epoch it already left checks it at a durable FORK POINT (the
+       group state as that epoch began, kept for the last 4 epochs and at most 3 days, table
+       `fork_points`) and, if it wins that epoch (a removal of the other's author first, else min hash),
+       rolls back and replays it; the winning side's later commits follow by catch-up. This heals (a)
+       and (b) when the split is found within that window. Residuals: an older split stays split; the
+       relay folder's pick is never overturned (F9 residual); a winner whose author we have since
+       removed or banned is refused; up to 4 epochs' secrets stay on disk for up to 3 days.
 7. **DONE (A3, blob-ify)** — Gossip's ~4 KiB frame cap. A chat message whose framed bytes would
    exceed the cap can't be broadcast live, so an over-cap message now rides the SAME proven
    iroh-blobs rail as a file (Discord-style): the app sends a long paste as a `message.txt`

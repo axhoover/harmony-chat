@@ -210,6 +210,7 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         }
         // Observe the WINNER so catch-up serves the converged commit, not a loser.
+        self.record_fork_point(space, &commit_bytes, committer.clone(), None, now_ms)?;
         self.observe_commit(space, now_ms, commit_bytes)?;
         self.persist_group(space)?;
         // Epoch advanced: re-key the call plane and recompute KIDs from the new roster.
@@ -385,7 +386,7 @@ impl<S: EngineStore> Engine<S> {
         now_ms: u64,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
-        let (commit_bytes, welcome, welcome_route, invitee) = {
+        let (commit_bytes, welcome, welcome_route, invitee, intent) = {
             let active = match self.spaces.get_mut(space) {
                 Some(SpaceEntry::Active(a)) => a,
                 _ => return Err(EngineError::NotJoined(space.clone())),
@@ -401,8 +402,10 @@ impl<S: EngineStore> Engine<S> {
                 pending.welcome,
                 pending.welcome_route,
                 invitee,
+                pending.intent,
             )
         };
+        self.record_fork_point(space, &commit_bytes, self.me.clone(), Some(intent), now_ms)?;
         self.observe_commit(space, now_ms, commit_bytes)?;
         self.persist_group(space)?;
         // Epoch advanced (uncontested commit finalized): re-key the call plane.

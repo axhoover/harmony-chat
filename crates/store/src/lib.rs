@@ -245,6 +245,21 @@ pub(crate) fn op_link_key(space: &[u8; 32], device: &[u8; 16], seq: u64) -> Vec<
     key
 }
 
+/// The epoch of a [`fork_point_key`].
+pub(crate) fn fork_point_epoch(key: &[u8]) -> Option<u64> {
+    key.get(32..40)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .map(u64::from_be_bytes)
+}
+
+/// `space ‖ epoch BE`: a fork point's key, so one space's points sort by epoch.
+pub(crate) fn fork_point_key(space: &[u8; 32], epoch: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(32 + 8);
+    key.extend_from_slice(space);
+    key.extend_from_slice(&epoch.to_be_bytes());
+    key
+}
+
 pub(crate) fn membership_key(slot: MembershipSlot, space: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(1 + space.len());
     key.push(slot.tag());

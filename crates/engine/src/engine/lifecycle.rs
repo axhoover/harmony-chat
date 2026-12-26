@@ -313,6 +313,7 @@ impl<S: EngineStore> Engine<S> {
         self.dirty_groups.remove(space);
         self.behind.remove(space);
         self.witnessed_epoch.remove(space);
+        self.witnessed_at.remove(space);
         self.sync_emitted.remove(space);
         self.announced.remove(space);
         self.presence.remove(space);
@@ -323,6 +324,7 @@ impl<S: EngineStore> Engine<S> {
         // Keep only our op counter, so a rejoin never reuses a number (D4).
         self.forget_delivery(space)?;
         self.forget_repair(space)?;
+        self.forget_fork_points(space)?;
         // Drop the relay's in-memory state (buffer, ack marks, catch-up cursors).
         self.relay.forget_space(space);
         // Purge the durable per-space records. Each delete is idempotent.

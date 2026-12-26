@@ -18,11 +18,11 @@
 
 use std::collections::HashMap;
 
-use harmony_core_types::SpaceId;
+use harmony_core_types::{IdentityId, SpaceId};
 use openmls::prelude::{GroupId, MlsGroup, OpenMlsProvider};
 
 use crate::error::CryptoError;
-use crate::group::SpaceGroup;
+use crate::group::{ContextGuard, Incoming, SpaceGroup};
 
 /// A group's OpenMLS storage entries, `(key, value)`, in key order: the whole
 /// persisted state.
@@ -128,6 +128,51 @@ impl SpaceGroup {
         let mut entries: Vec<_> = values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Ok(entries)
+    }
+
+    /// The state of the epoch before the current one, as kept for D1 (the
+    /// group as it was just before the last commit merged), with that epoch's
+    /// number: the engine saves it as a FORK POINT (docs/sync-model.md R18).
+    /// `None` when no previous epoch is kept (a fresh join, or after
+    /// [`Self::forget_past_epochs`]).
+    pub fn previous_state_entries(&self) -> Option<(u64, StateEntries)> {
+        let previous = self.previous_epoch()?;
+        let values = previous.provider.storage().values.read().ok()?;
+        let mut entries: StateEntries =
+            values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Some((previous.epoch, entries))
+    }
+
+    /// Go back to a FORK POINT and apply `commit` there (docs/sync-model.md
+    /// R18): revive the group from `entries` (the state as an epoch began),
+    /// drop any commit of ours that was staged in it, and process `commit` with
+    /// every check a live commit gets (signatures, membership tag, leaf
+    /// bindings, commit shape and `guard`). Returns the group at the epoch after
+    /// and the commit's authenticated committer; `self` is not touched, so the
+    /// caller decides whether to switch. The result counts as never persisted:
+    /// its first save is a full write.
+    ///
+    /// Errors if `commit` is not a commit for that epoch, or fails any check (a
+    /// commit of another branch fails the membership tag).
+    pub fn fork_from(
+        space: &SpaceId,
+        entries: StateEntries,
+        guard: ContextGuard,
+        commit: &[u8],
+    ) -> Result<(Self, IdentityId), CryptoError> {
+        let mut group = Self::load_state(space, entries)?;
+        group.persisted = None;
+        group.set_context_guard(guard);
+        if group.has_pending_commit() {
+            group.discard_pending_commit()?;
+        }
+        match group.process_incoming(commit)? {
+            Incoming::MembershipChanged { committer } => Ok((group, committer)),
+            Incoming::Application { .. } | Incoming::Conflict { .. } => Err(CryptoError::Mls(
+                "a fork point can only be left by a commit".into(),
+            )),
+        }
     }
 
     /// Revive a [`SpaceGroup`] from its persisted entries (the full state, as

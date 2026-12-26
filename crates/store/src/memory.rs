@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use harmony_core_types::{DeviceId, IdentityId, Message, MessageId, ProfileRecord, SpaceId};
 
 use crate::{
-    media_counter_key, membership_key, membership_space, message_blob_hashes, message_key,
-    op_link_key, space_bounds, AccountStore, GroupStateEntries, GroupStateStore, GroupStateWrite,
-    MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, OpLinkStore, ProfileStore,
-    RelayMark, RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch,
+    fork_point_epoch, fork_point_key, media_counter_key, membership_key, membership_space,
+    message_blob_hashes, message_key, op_link_key, space_bounds, AccountStore, ForkPointStore,
+    GroupStateEntries, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipSlot,
+    MembershipStore, MessageLog, OpLinkStore, ProfileStore, RelayMark, RelayMarkStore,
+    SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch,
 };
 
 /// In-memory implementation of every persistence trait, for tests.
@@ -34,6 +35,8 @@ pub struct MemoryStore {
     membership: BTreeMap<Vec<u8>, Vec<u8>>,
     /// Keyed by the same `op_link_key` as `RedbStore`.
     op_links: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Keyed by the same `fork_point_key` as `RedbStore`.
+    fork_points: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl MemoryStore {
@@ -270,6 +273,45 @@ impl MembershipStore for MemoryStore {
             .take_while(|(key, _)| key.first() == Some(&slot.tag()))
             .map(|(key, blob)| Ok((membership_space(key)?, blob.clone())))
             .collect()
+    }
+}
+
+impl ForkPointStore for MemoryStore {
+    fn save_fork_point(
+        &mut self,
+        space: &SpaceId,
+        epoch: u64,
+        blob: &[u8],
+    ) -> Result<(), StoreError> {
+        self.fork_points
+            .insert(fork_point_key(&space.0, epoch), blob.to_vec());
+        Ok(())
+    }
+
+    fn load_fork_point(&self, space: &SpaceId, epoch: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
+            .fork_points
+            .get(&fork_point_key(&space.0, epoch))
+            .cloned())
+    }
+
+    fn fork_point_epochs(&self, space: &SpaceId) -> Result<Vec<u64>, StoreError> {
+        Ok(self
+            .fork_points
+            .range(fork_point_key(&space.0, 0)..=fork_point_key(&space.0, u64::MAX))
+            .filter_map(|(key, _)| fork_point_epoch(key))
+            .collect())
+    }
+
+    fn delete_fork_point(&mut self, space: &SpaceId, epoch: u64) -> Result<(), StoreError> {
+        self.fork_points.remove(&fork_point_key(&space.0, epoch));
+        Ok(())
+    }
+
+    fn delete_fork_points(&mut self, space: &SpaceId) -> Result<(), StoreError> {
+        self.fork_points
+            .retain(|key, _| key.get(..32) != Some(space.0.as_slice()));
+        Ok(())
     }
 }
 

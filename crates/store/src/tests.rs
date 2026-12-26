@@ -1837,3 +1837,49 @@ fn op_links_survive_reopen_and_are_deleted_per_space() {
         Some(&b"y"[..])
     );
 }
+
+fn exercise_fork_points<S: ForkPointStore>(store: &mut S, reopen: impl FnOnce(&mut S)) {
+    let (a, b) = (SpaceId([1; 32]), SpaceId([2; 32]));
+    store.save_fork_point(&a, 9, b"a-9").expect("save");
+    store.save_fork_point(&a, 3, b"a-3").expect("save");
+    store.save_fork_point(&a, u64::MAX, b"a-max").expect("save");
+    store.save_fork_point(&b, 4, b"b-4").expect("save");
+    store
+        .save_fork_point(&a, 3, b"a-3 again")
+        .expect("overwrite");
+    reopen(store);
+    assert_eq!(
+        store.fork_point_epochs(&a).expect("epochs"),
+        vec![3, 9, u64::MAX]
+    );
+    assert_eq!(
+        store.load_fork_point(&a, 3).expect("load").as_deref(),
+        Some(&b"a-3 again"[..])
+    );
+    assert_eq!(store.load_fork_point(&a, 4).expect("load"), None);
+    store.delete_fork_point(&a, 9).expect("delete one");
+    store.delete_fork_point(&a, 9).expect("idempotent");
+    assert_eq!(
+        store.fork_point_epochs(&a).expect("epochs"),
+        vec![3, u64::MAX]
+    );
+    store.delete_fork_points(&a).expect("delete space");
+    assert!(store.fork_point_epochs(&a).expect("epochs").is_empty());
+    assert_eq!(store.fork_point_epochs(&b).expect("epochs"), vec![4]);
+}
+
+/// Fork points (rule R18) are kept per space in epoch order, survive a
+/// reopen, and leaving a space deletes only that space's.
+#[test]
+fn fork_points_are_kept_per_space_in_epoch_order_and_survive_reopen() {
+    exercise_fork_points(&mut MemoryStore::new(), |_| {});
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    let mut store = RedbStore::open(&path).expect("open");
+    exercise_fork_points(&mut store, |store| {
+        let fresh = RedbStore::open(dir.path().join("other.redb")).expect("open other");
+        let old = std::mem::replace(store, fresh);
+        drop(old);
+        *store = RedbStore::open(&path).expect("reopen");
+    });
+}

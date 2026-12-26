@@ -14,7 +14,7 @@ model"). CI runs the model checker on every PR (`.github/workflows/ci.yml`, job 
 
 Status (2026-12-25): rules R1, R2 (per device, implicit), R4 and R6 are built; decisions D1
 to D6 are adopted (Alex, 2026-12-24) and D1, D2 and D6 are built; the rest are listed under
-[Adopted, not yet built](#adopted-not-yet-built).
+[Adopted, not yet built](#adopted-not-yet-built). 2026-12-26: R18 (healing a split) is built.
 
 ## 1. System model and notation
 
@@ -101,7 +101,7 @@ missed in every configuration where the data comes by another.
 
 | Datum | Who may write | Carriers | Merge rule | Status |
 |---|---|---|---|---|
-| Commits and space context | committer, checked by every member (`authorize_commit`, `authorize_context_change`) | gossip, peer buffer (durable), relay folder, Welcome | one chain; while the relay works its folder alone decides: min-hash within its window (D2); otherwise two-way race by BLAKE3 min-hash (`relay::winner`) | 3 or more racing commits and a late lower hash fork without a relay (F8, DEFERRED #6); members that cannot reach a working relay still follow gossip (F9 residual) |
+| Commits and space context | committer, checked by every member (`authorize_commit`, `authorize_context_change`) | gossip, peer buffer (durable), relay folder, Welcome | one chain; while the relay works its folder alone decides: min-hash within its window (D2); otherwise two-way race by BLAKE3 min-hash (`relay::winner`) | a split without a relay (3 or more racing commits, a lost or late lower hash, F8) heals by rolling back to a fork point (R18) when found within 4 epochs and 3 days; members that cannot reach a working relay still follow gossip, and R18 never overturns a commit the folder picked (F9 residual) |
 | Chat ops: posts, polls, votes, pins | author account, gated by roles at e(o) | gossip, peer buffer, relay folder, bundle, link history, DM route, repair | grow-only set; fold by key(o) | numbered and linked per device (D4): a receiver sees a gap and asks for catch-up, the author resends an op a device's acknowledgement lacks, under the current epoch, and any member that holds an op in an inner gap serves it from its log, checked against the next op's link (R16); still lost when the missed op is the author's newest and the author has given up, or when no holder is reachable (F10 residual) |
 | Edits, deletes, moderation | target's author, or a higher-ranked moderator | as chat ops | newest edit by key wins; delete permanent, in either order | sound (permutation-tested) |
 | Reactions | reactor | as chat ops | newest op per (target, emoji, reactor) | sound |
@@ -189,8 +189,10 @@ adds it here and checks every obligation against it.
   its LOG can serve it, at any later time (R16).
 - **Φ_blob for files.** The devices that hold f (or the relay file buffer) and d are
   reachable together infinitely often while f is wanted.
-- **Agreement** needs no fairness for safety in the two-way race, and is not guaranteed for
-  three or more concurrent commits or a late lower hash (DEFERRED #6).
+- **Agreement** needs no fairness for safety in the two-way race. For three or more
+  concurrent commits or a late lower hash it is reached EVENTUALLY (R18): members may
+  disagree until every commit of the epoch reaches every member, which needs Φ for the
+  commits within 4 epochs and 3 days of the split.
 
 ## 6. Findings and rules
 
@@ -199,12 +201,12 @@ adds it here and checks every obligation against it.
 | F1 | Files fetched only on live arrival, from one peer, once | P5 | R1 + D6 | **fixed**: one download reconciler |
 | F2 | Peer buffer acknowledged per account, so a sibling's sends let frames be pruned before the other device got them | P3 | R2 | **fixed**: per device |
 | F2b | Acknowledgements are implicit (a device's send acknowledges everything buffered), so a device that sends before its catch-up finished acknowledges ops it never got | P3 | R2, explicit | **fixed**: explicit acknowledgements in D4's numbers |
-| F3 | No past-epoch keys: an op decrypted after the next commit is lost, its sender sees Sent | P3, P9 | D1 | **fixed** for the previous epoch, 10 minutes; older stays lost (D4 repairs) |
+| F3 | No past-epoch keys: an op decrypted after the next commit is lost, its sender sees Sent | P3, P9 | D1, R2, R18 | **fixed** for the previous epoch, 10 minutes; older: the author resends it under the current epoch (D4). A post queued behind our own commit is numbered when queued, so a restart no longer loses it; commits are on in the simulator's must-hold run |
 | F4 | Member state keyed per account: two devices overwrite each other | P7 | R4 | **fixed** |
 | F5 | Delivery mark set once, never revised | P9 | D5 | **fixed**: an acknowledgement marks it Received |
 | F6 | Profile versions tie across devices and stay divergent | P6 | R6 | **fixed** |
 | F7 | Person-level settings stay on one device | P8 | D3 | adopted |
-| F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | research | DEFERRED #6 |
+| F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | R18 | **fixed** within 4 epochs and 3 days (fork points); a split found later stays split, see R18 for the residuals |
 | F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | **fixed** while every member reaches the relay; a member that cannot still follows gossip |
 | F10 | No repair of history older than the peer buffer | P3 | D4, R16 | **fixed** for inner gaps: any member serves from its log, checked by links; a lost NEWEST op of a device that is gone for good, and history from before a device joined, stay out of reach |
 | F11 | OpenMLS keeps a sender's message key for only 4 newer messages from that sender (`out_of_order_tolerance` 5), so a frame lost on gossip and read later by catch-up or the relay folder, after 5 live ones, can never be decrypted. Found by the simulator (docs/simulator.md) | P3 | R2, R16 | kept at 5 on purpose: the author's resend under the current generation (R2) and repair from any member's copy (R16) deliver the op anyway. Measured for a window of 64 (PQ suite, two members): a message write grows from ~2.35 KB to ~2.65 KB with no loss, up to ~9.3 KB (vs ~2.8 KB) with every other frame lost and ~15.7 KB (vs ~3.2 KB) right after 64 lost in a row, per lossy sender, and the skipped keys would sit on disk until used (forward secrecy, RFC 9420 §9.2) |
@@ -380,6 +382,39 @@ adds it here and checks every obligation against it.
   module does not model it: its safety rests on the hash chain, checked by unit tests
   (`engine::repair`), and the end-to-end case is `tests/delivery.rs`.
 
+- **R18 Heal a split by rolling back to a fork point (F8, DEFERRED #6; Alex 2026-12-26).**
+  Every device keeps, durably, a FORK POINT for each of its last 4 epochs (table
+  `fork_points`, `space ‖ epoch`; a new table, so no schema bump): the group's state as the
+  epoch began, taken from the previous-epoch copy D1 keeps, the commit it left the epoch by,
+  that commit's author, the accounts it removed, our own intent if it was ours, and whether
+  the relay folder sequenced the space then. Fork points older than the peer buffer's TTL
+  (3 days) are dropped on the tick, and all of a space's with the space. A commit for an
+  epoch we already left (`CommitConflict`, from gossip or catch-up) that is not the one we
+  left it by is checked at that epoch's fork point exactly like a live commit
+  (`SpaceGroup::fork_from`: it must authenticate there, so a commit of another branch or a
+  forgery is refused, and `authorize_commit` runs). It WINS the epoch if it removes the
+  author of ours (and ours does not remove its author), else if its hash is smaller: the
+  settle window's tie-break, so every device holding both picks the same. A winner is
+  refused when its author is not seated in our current epoch or is banned in our current
+  context (a member removed since must not undo its removal with an old commit), and when
+  the folder picked the commit we took (members still following the folder would not
+  switch). Otherwise the device SWITCHES: it continues from the fork point plus the
+  winner, forgets the later fork points, hands back the intents of its abandoned commits
+  (`CommitRejected`) and of a pending one, re-buffers the winner for catch-up, clears
+  "behind", and re-dates the ops it sent after the fork with a fresh resend budget, so the
+  winning side's acknowledgements make it resend them (R2). The later commits of the
+  winning side then arrive by catch-up and apply normally. Our own side's devices learn the
+  switch the same way, by the winner. "Behind" from a frame of the other side is cleared
+  once every other roster device has acknowledged at our epoch since that frame
+  (`clear_unconfirmed_behind`). Cost: up to 4 epochs' group secrets stay on disk for up to
+  3 days (forward secrecy for those epochs is that long, not one epoch). Residuals: a split
+  found more than 4 epochs or 3 days later stays split (warning); a device added, or a
+  departure recorded, only on the losing side must be redone; a kick on the losing side is
+  rolled back with it (its intent goes back to the kicker as `CommitRejected`); the folder rule wins over
+  R18, so a member that missed the folder can stay split (F9 residual). The TLA+ `Commits`
+  module checks that switching converges (`MCCommits_heal`); `tests/fork.rs` and the
+  simulator's directed and seeded runs check the engine.
+
 ### Adopted, not yet built
 
 - **D3 Person settings follow the person.** (Its carrier is built: R12.) Read marks, verified marks, declined
@@ -400,7 +435,7 @@ unsafe rule must still fail, which shows the model can tell them apart.
 |---|---|---|---|
 | `Delivery` | NoLoss (P3, safety form): an op sent is held everywhere or still buffered somewhere | acks per account (fails, F2); implicit per device (fails, F2b); explicit (holds, R2, built) | 2 accounts, 3 devices, 3 ops |
 | `Blobs` | Available (P5, liveness under Φ_blob) | edge-triggered (fails, F1); level-triggered (holds, R1) | 3 devices, 2 files |
-| `Commits` | Agreement (P1) for one epoch | gossip (fails, F8); mixed: some members cannot reach the relay and follow gossip (fails, the F9 residual); relay folder as sequencer for every member (holds, D2, built) | 3 members, 3 commits |
+| `Commits` | Agreement (P1) for one epoch; Converges (P1 eventually, under fairness) | gossip (fails, F8); mixed: some members cannot reach the relay and follow gossip (fails, the F9 residual); relay folder as sequencer for every member (holds, D2, built); gossip, eventually (fails: a split stays split); gossip with rollback to the fork point (holds, R18, built) | 3 members, 3 commits |
 | `Clocks` | Agreement on accepting an op, and no honest op dropped, against a member who stamps any time | fixed cap (fails, L1); cap relative to the receiver's highest time seen (fails); cap per sending epoch with a commit past a pinned clock (holds, R7) | 2 honest devices, times up to 7, 2 commits |
 
 What the model does not cover: MLS itself, the fold rules (tested by permutation in

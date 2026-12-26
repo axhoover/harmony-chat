@@ -119,6 +119,13 @@ impl<S: EngineStore> Engine<S> {
             }
         }
         self.forget_old_past_epochs(now_ms);
+        if self
+            .fork_pruned_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= fork::FORK_PRUNE_INTERVAL_MS)
+        {
+            self.fork_pruned_ms = Some(now_ms);
+            self.prune_fork_points(now_ms)?;
+        }
         let settle = self.config.settle_window_ms;
         let ready: Vec<SpaceId> = self
             .spaces
@@ -415,6 +422,7 @@ impl<S: EngineStore> Engine<S> {
                         match (outcome, pending) {
                             (Outcome::LocalWon, Some(p)) => LiveAction::Won {
                                 invitee: welcome_invitee(&p.intent),
+                                intent: p.intent,
                                 commit_bytes: p.commit_bytes,
                                 welcome: p.welcome,
                                 welcome_route: p.welcome_route,
@@ -428,14 +436,10 @@ impl<S: EngineStore> Engine<S> {
                             (_, _) => LiveAction::Applied { committer },
                         }
                     }
-                    // Stale / wrong-epoch commit with nothing pending: the deferred
-                    // late-arrival boundary. Log and ignore; state is unchanged.
-                    Err(CryptoError::CommitConflict) => {
-                        step.events.push(EngineEvent::Warning(format!(
-                            "ignored a stale / wrong-epoch commit on channel {space:?}"
-                        )));
-                        LiveAction::Nothing
-                    }
+                    // A commit for an epoch we already left: the late arrival
+                    // from the other side of a split, or a replay. Phase 2 decides
+                    // whether it wins that epoch (rule R18).
+                    Err(CryptoError::CommitConflict) => LiveAction::StaleCommit,
                     // We have been evicted; drop the frame, don't crash.
                     Err(CryptoError::NotAMember(ch)) => {
                         step.events.push(EngineEvent::Warning(format!(
@@ -524,6 +528,7 @@ impl<S: EngineStore> Engine<S> {
                 {
                     let mark = self.witnessed_epoch.entry(space.clone()).or_insert(0);
                     *mark = (*mark).max(witnessed);
+                    self.witnessed_at.insert(space.clone(), now_ms);
                 }
             }
         }
@@ -744,6 +749,9 @@ impl<S: EngineStore> Engine<S> {
                     }
                 }
             }
+            LiveAction::StaleCommit => {
+                self.consider_fork(space, mls, now_ms, step)?;
+            }
             LiveAction::Applied { committer } => {
                 // `mls` IS the applied commit's wire bytes. Shared with the passive
                 // settle resolve (see [`Self::apply_foreign_commit_effects`]).
@@ -754,9 +762,17 @@ impl<S: EngineStore> Engine<S> {
                 welcome,
                 welcome_route,
                 invitee,
+                intent,
             } => {
                 // Our own commit won; buffer OUR commit bytes (not the loser's
                 // incoming frame) as the epoch-advancing frame.
+                self.record_fork_point(
+                    space,
+                    &commit_bytes,
+                    self.me.clone(),
+                    Some(intent),
+                    now_ms,
+                )?;
                 self.observe_commit(space, now_ms, commit_bytes)?;
                 self.persist_group(space)?;
                 // Epoch advanced (our commit won): re-key the call plane.
@@ -794,6 +810,7 @@ impl<S: EngineStore> Engine<S> {
                 }
                 // `mls` IS the winning foreign commit (crypto returns the inbound
                 // frame verbatim as foreign_commit); buffer it to serve onward.
+                self.record_fork_point(space, &mls, committer.clone(), None, now_ms)?;
                 self.observe_commit(space, now_ms, mls)?;
                 self.persist_group(space)?;
                 // Epoch advanced (to the winner, though our commit lost): re-key the
@@ -854,6 +871,8 @@ pub(super) enum LiveAction {
     },
     Won {
         commit_bytes: Vec<u8>,
+        /// What our winning commit was for (kept with its fork point, R18).
+        intent: CommitIntent,
         welcome: Option<Vec<u8>>,
         welcome_route: Option<PeerHint>,
         invitee: Option<SignatureKey>,
@@ -865,4 +884,6 @@ pub(super) enum LiveAction {
         committer: IdentityId,
         intent: CommitIntent,
     },
+    /// A commit for an epoch we already left (rule R18).
+    StaleCommit,
 }

@@ -20,11 +20,19 @@
 (*                                                                          *)
 (* Mode "gossip": every member gossips; "folder": the space has a working   *)
 (* relay and every member follows the folder (decision D2); "mixed": some   *)
-(* members are relay-only and the others still follow gossip (F9).          *)
+(* members are relay-only and the others still follow gossip (F9); "heal":  *)
+(* gossip, plus rule R18: a member that already applied a commit and later  *)
+(* sees a lower one for the epoch goes back to its fork point and applies   *)
+(* that one instead (Switch). The removal-beats-the-removed refinement of   *)
+(* R18 is left out: it only reorders two commits, the same on every member. *)
 (*                                                                          *)
 (* Safety property Agreement (P1): no two members apply different commits   *)
 (* for the epoch. "gossip" and "mixed" are expected to FAIL: they are the   *)
 (* documented boundary (DEFERRED.md #6) and finding F9; "folder" holds.     *)
+(* Under "heal" members can disagree for a while; the liveness property     *)
+(* Converges (under FairSpec: every commit is eventually gossiped to every  *)
+(* member, who decides and switches) says they end up agreeing for good.    *)
+(* It holds for "heal" and fails for plain "gossip".                        *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -34,14 +42,14 @@ CONSTANTS
     Mode,       \* "gossip", "folder" or "mixed"
     relayOnly   \* in "mixed": the members that only read the folder
 
-ASSUME Mode \in {"gossip", "folder", "mixed"}
+ASSUME Mode \in {"gossip", "folder", "mixed", "heal"}
 ASSUME Commit \subseteq Nat /\ Commit # {}
 ASSUME relayOnly \subseteq Member
 
 None == 0
 ASSUME None \notin Commit
 
-Rule(m) == IF Mode = "gossip" THEN "gossip"
+Rule(m) == IF Mode \in {"gossip", "heal"} THEN "gossip"
            ELSE IF Mode = "folder" THEN "folder"
            ELSE IF m \in relayOnly THEN "folder" ELSE "gossip"
 
@@ -117,17 +125,38 @@ Decide(m) ==
             /\ decided' = [decided EXCEPT ![m] = Min(stored)]
     /\ UNCHANGED <<staged, seen, stored, closed>>
 
+\* R18: m applied a commit, then saw a lower one for the same epoch (late,
+\* by catch-up): it goes back to the epoch's fork point and applies the lowest.
+Switch(m) ==
+    /\ Mode = "heal"
+    /\ decided[m] # None
+    /\ Min(seen[m]) < decided[m]
+    /\ decided' = [decided EXCEPT ![m] = Min(seen[m])]
+    /\ UNCHANGED <<staged, seen, stored, closed>>
+
 Next ==
     \/ \E m \in Member, c \in Commit : Stage(m, c)
     \/ \E c \in Commit, n \in Member : Gossip(c, n)
     \/ \E c \in Commit : Upload(c)
     \/ CloseWindow
     \/ \E m \in Member : Decide(m)
+    \/ \E m \in Member : Switch(m)
 
 Spec == Init /\ [][Next]_vars
+
+\* Catch-up eventually hands every staged commit to every member, and every
+\* member eventually decides and, under "heal", switches.
+FairSpec ==
+    /\ Spec
+    /\ \A c \in Commit, n \in Member : WF_vars(Gossip(c, n))
+    /\ \A m \in Member : WF_vars(Decide(m))
+    /\ \A m \in Member : WF_vars(Switch(m))
 
 \* P1: every two members that applied a commit for the epoch applied the same.
 Agreement ==
     \A m, n \in Member :
         (decided[m] # None /\ decided[n] # None) => decided[m] = decided[n]
+
+\* P1 once the network heals: from some point on, the members agree for good.
+Converges == <>[]Agreement
 =============================================================================

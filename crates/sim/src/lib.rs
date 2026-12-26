@@ -141,6 +141,9 @@ pub enum Violation {
     ContextsDiffer(Vec<String>),
     /// P1: a commit is still pending after the network settled.
     CommitStillPending(String),
+    /// P1: devices sit in different groups (their epoch authenticators differ),
+    /// listed by group. Usually the same epoch number on both sides of a fork.
+    Forked(Vec<Vec<String>>),
     /// P3: an op its sender saw sent is missing on some devices.
     OpLost {
         op: String,
@@ -162,6 +165,7 @@ impl fmt::Display for Violation {
             Violation::EpochsDiffer(e) => write!(f, "P1: epochs differ: {e:?}"),
             Violation::ContextsDiffer(d) => write!(f, "P1: space contexts differ on {d:?}"),
             Violation::CommitStillPending(d) => write!(f, "P1: commit still pending on {d}"),
+            Violation::Forked(groups) => write!(f, "P1: forked into groups {groups:?}"),
             Violation::OpLost {
                 op,
                 sent_by,
@@ -492,6 +496,24 @@ impl Sim {
         self.trace.push(format!("[t={}] {line}", self.now));
     }
 
+    /// " (epoch N, group abcd)" for commit lines: the group is the first bytes
+    /// of the epoch authenticator, so the trace shows a fork as it happens.
+    fn group_tag(&self, d: usize) -> String {
+        let Ok(engine) = self.engine_ref(d) else {
+            return String::new();
+        };
+        match (
+            engine.epoch(&self.space),
+            engine.epoch_authenticator(&self.space),
+        ) {
+            (Some(epoch), Some(auth)) => {
+                let tag: String = auth.iter().take(2).map(|b| format!("{b:02x}")).collect();
+                format!(" (epoch {epoch}, group {tag})")
+            }
+            _ => String::new(),
+        }
+    }
+
     fn label(&self, d: usize) -> String {
         self.devices
             .get(d)
@@ -519,7 +541,12 @@ impl Sim {
                 _ => None,
             };
             if let Some(note) = note {
-                let line = format!("{}: {note}", self.label(from));
+                let tag = if note.starts_with("commit") || note.starts_with("applied") {
+                    self.group_tag(from)
+                } else {
+                    String::new()
+                };
+                let line = format!("{}: {note}{tag}", self.label(from));
                 self.log(line);
             }
             if matches!(event, EngineEvent::BehindDetected { .. }) {
@@ -715,6 +742,16 @@ impl Sim {
             Action::Offline
         };
         self.act(action, d)
+    }
+
+    /// How many different groups the devices sit in (1 when none is split
+    /// off; a fork keeps the epoch number but not the epoch authenticator).
+    pub fn groups(&self) -> Result<usize, SimError> {
+        let mut seen = BTreeSet::new();
+        for d in 0..self.devices.len() {
+            seen.insert(self.engine_ref(d)?.epoch_authenticator(&self.space));
+        }
+        Ok(seen.len())
     }
 
     /// Whether device `d` holds op `id`.
@@ -969,6 +1006,21 @@ impl Sim {
         let first = epochs.values().next().copied().flatten();
         if epochs.values().any(|e| *e != first || e.is_none()) {
             violations.push(Violation::EpochsDiffer(epochs));
+        }
+        // Same epoch number, different group: a fork (DEFERRED.md #6).
+        let groups: BTreeMap<Vec<u8>, Vec<String>> = (0..n).try_fold(
+            BTreeMap::new(),
+            |mut acc: BTreeMap<Vec<u8>, Vec<String>>, d| {
+                let key = self
+                    .engine_ref(d)?
+                    .epoch_authenticator(&self.space)
+                    .unwrap_or_default();
+                acc.entry(key).or_default().push(self.label(d));
+                Ok::<_, SimError>(acc)
+            },
+        )?;
+        if groups.len() > 1 {
+            violations.push(Violation::Forked(groups.into_values().collect()));
         }
         let reference = self.engine_ref(0)?.space_context(&self.space);
         let differ: Vec<String> = (1..n)

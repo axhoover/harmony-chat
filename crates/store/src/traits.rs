@@ -401,6 +401,33 @@ pub trait MembershipStore {
     fn list_membership(&self, slot: MembershipSlot) -> Result<Vec<(SpaceId, Vec<u8>)>, StoreError>;
 }
 
+/// The engine's durable FORK POINTS (docs/sync-model.md rule R18): per
+/// `(space, epoch)` one opaque blob holding the group's state as it was when that
+/// epoch began and the commit we left it by, so a device that finds it went down
+/// the losing side of a split can go back to that epoch and apply the winner.
+/// Added without a schema bump: an older database just has none yet.
+pub trait ForkPointStore {
+    /// Persist (overwriting) `space`'s fork point for `epoch`.
+    fn save_fork_point(
+        &mut self,
+        space: &SpaceId,
+        epoch: u64,
+        blob: &[u8],
+    ) -> Result<(), StoreError>;
+
+    /// `space`'s fork point for `epoch`, if kept.
+    fn load_fork_point(&self, space: &SpaceId, epoch: u64) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// The epochs of `space` that have a fork point, ascending.
+    fn fork_point_epochs(&self, space: &SpaceId) -> Result<Vec<u64>, StoreError>;
+
+    /// Delete `space`'s fork point for `epoch`. Idempotent.
+    fn delete_fork_point(&mut self, space: &SpaceId, epoch: u64) -> Result<(), StoreError>;
+
+    /// Delete every fork point of `space`. Idempotent.
+    fn delete_fork_points(&mut self, space: &SpaceId) -> Result<(), StoreError>;
+}
+
 /// The engine's durable record of each numbered op's LINK (docs/sync-model.md
 /// rule R16): per `(space, device, seq)` one opaque blob (the op's id, its link
 /// to the device's previous op, its Lamport time and author), so this device can

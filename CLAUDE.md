@@ -58,6 +58,8 @@ Message plane:
                   A channel's group state is saved TOGETHER with the engine's record of any commit
                   staged in it (`save_state(space, GroupStateWrite, pending_commit)`, one txn), so a
                   restart RESUMES an in-flight commit instead of discarding it (DEFERRED.md #6c).
+                  `fork_points` (`space ‖ epoch` → the group state as that epoch began, the last 4
+                  epochs, ≤ 3 days) lets the engine roll back to heal a split (sync rule R18).
                   `blob_refs` (`space ‖ hash` → count) answers `MessageLog::blob_hashes` for the
                   blob GC keep-set without decoding the history.
 - `relay`       — commit-conflict RESOLVER + store-and-forward (every online peer =
@@ -1466,9 +1468,8 @@ write it down before building anything that could violate it:
 - **Engine:** a second local commit is refused while one is pending (`EngineError::
   CommitInFlight`) — this peer never has two of its own commits in flight at once.
 - **Resolver:** `winner` / `resolve_epoch` converge exactly TWO competitors at one epoch
-  (local vs one foreign) by hash tie-break. A multi-commit pile-up during a real partition
-  is the UNSOLVED boundary (DEFERRED.md #6); a late lower-hash arrival after finalize is
-  dropped (the deferred boundary below).
+  (local vs one foreign) by hash tie-break. A pile-up or a late lower-hash arrival after
+  finalize splits the space for a while; R18 heals it afterwards (the boundary below).
 - **KeyExchange routing ("exactly one inviter"):** the KeyPackage → add-commit → Welcome
   flow assumes a SINGLE inviter completes a given add; two inviters concurrently adding the
   same member is not reconciled.
@@ -1501,9 +1502,18 @@ a different thing from the `harmony-relay` crate above.
   distinct from the MLS credential). A self-hosted/pinned relay set and onion-style metadata
   hardening are later work; for now this is an accepted, documented exposure.
 
-### Deferred boundary (documented, NOT handled — do not "fix" silently)
+### Late commits: healing a split (sync rule R18, DEFERRED.md #6d, Alex 2026-12-26)
 A competing commit for epoch E that arrives AFTER this peer finalized E (it is
-already at E+1) is treated as stale (wrong-epoch `CommitConflict`) and dropped.
-Correct for a single concurrent conflict. The case where that late arrival had a
-LOWER hash — and would have won had we waited — is the multi-commit /
-partition-healing scenario this design explicitly does NOT solve.
+already at E+1) is NOT simply dropped any more (`LiveAction::StaleCommit` →
+`Engine::consider_fork`, `engine/fork.rs`). Every device keeps a durable FORK POINT
+(group state as the epoch began + the commit it left by) for its last
+`FORK_KEEP_EPOCHS` (4) epochs, ≤ `FORK_KEEP_MS` (3 days), in the store's
+`fork_points` table. The late commit is checked at E's fork point like a live one
+(`SpaceGroup::fork_from`, guard included); if it wins E (`fork_winner`: one that
+removes the other's author first, else min hash) the device rolls back to E and
+replays it, abandoned own commits come back as `CommitRejected`, and ops sent after
+E are re-dated so the D4 resend delivers them. NEVER let it win when its author is
+not seated now or is banned (a kicked member would undo its kick), or when the relay
+folder picked the commit we took (`ForkPoint::by_folder`, D2 stays authoritative).
+Residual boundary: a split found later than 4 epochs / 3 days stays split. The fork
+points keep those epochs' secrets on disk (forward-secrecy cost, accepted by Alex).

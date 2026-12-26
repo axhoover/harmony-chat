@@ -481,6 +481,14 @@ impl SpaceGroup {
         self.group.epoch().as_u64()
     }
 
+    /// The epoch authenticator (RFC 9420 §8.7): a secret every member of THIS
+    /// epoch derives alike, and members of a forked group with the same epoch
+    /// number do not. For a fork check that compares devices (the simulator);
+    /// never send it anywhere.
+    pub fn epoch_authenticator(&self) -> Vec<u8> {
+        self.group.epoch_authenticator().as_slice().to_vec()
+    }
+
     /// This space's MLS group id as raw bytes (RFC 9420 §6). The engine compares an
     /// inbound frame's cleartext group id ([`FrameMeta::group_id`]) against this to
     /// reject a frame aimed at a different (or fabricated) group BEFORE trusting its
@@ -1141,6 +1149,28 @@ impl SpaceGroup {
         })
     }
 
+    /// The accounts seated in the kept previous epoch (D1), so the caller can
+    /// tell whom the last commit removed. `None` when no previous epoch is kept.
+    pub fn previous_members(&self) -> Option<BTreeSet<IdentityId>> {
+        let previous = self.previous.as_ref()?;
+        Some(
+            previous
+                .group
+                .members()
+                .filter_map(|m| {
+                    self.verify_leaf(&m.credential, &m.signature_key)
+                        .ok()
+                        .map(|d| d.identity)
+                })
+                .collect(),
+        )
+    }
+
+    /// The kept previous epoch (D1), for [`Self::previous_state_entries`].
+    pub(crate) fn previous_epoch(&self) -> Option<&PreviousEpoch> {
+        self.previous.as_deref()
+    }
+
     /// Whether the previous epoch's keys are still kept.
     pub fn holds_past_epoch(&self) -> bool {
         self.previous.is_some()
@@ -1554,10 +1584,10 @@ pub const SPACE_CONTEXT_EXTENSION: u16 = 0xF0A1;
 pub const PAST_EPOCH_KEEP_MS: u64 = 10 * 60 * 1000;
 
 /// The group as it was in the epoch before the current one (D1).
-struct PreviousEpoch {
-    epoch: u64,
+pub(crate) struct PreviousEpoch {
+    pub(crate) epoch: u64,
     group: MlsGroup,
-    provider: HarmonyProvider,
+    pub(crate) provider: HarmonyProvider,
 }
 
 /// The leaf capabilities every device advertises: the defaults plus
