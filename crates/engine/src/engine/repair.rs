@@ -48,6 +48,10 @@ pub(super) struct OpLink {
     pub(super) prev: Option<[u8; 32]>,
     pub(super) logical: u64,
     pub(super) author: IdentityId,
+    /// The epoch the op was SENT in, when we know it (a live op or our own);
+    /// `None` for a repaired op. Only an op sent once every current roster
+    /// device was seated is served to others (see `all_seated_since`).
+    pub(super) epoch: Option<u64>,
 }
 
 /// Whether `op` (device op `seq`) may be taken on the word of `anchor`, the
@@ -128,6 +132,7 @@ impl<S: EngineStore> Engine<S> {
                 prev,
                 logical: message.time.logical,
                 author: message.author.clone(),
+                epoch: self.epoch(space),
             },
         )?;
         Ok(OpNumber { seq, prev })
@@ -141,8 +146,15 @@ impl<S: EngineStore> Engine<S> {
         device: DeviceId,
         number: OpNumber,
         message: &Message,
+        epoch: u64,
     ) -> Result<(), EngineError> {
-        if self.direct.contains_key(space) || self.op_link(space, &device, number.seq)?.is_some() {
+        // An op past its send epoch's cap is dropped by every member: it must
+        // not vouch for a served op either, or that op could carry a time near
+        // the cap's limit past every gate (F8, L1).
+        if self.direct.contains_key(space)
+            || message.time.logical > logical_cap(epoch)
+            || self.op_link(space, &device, number.seq)?.is_some()
+        {
             return Ok(());
         }
         self.save_op_link(
@@ -154,6 +166,7 @@ impl<S: EngineStore> Engine<S> {
                 prev: number.prev,
                 logical: message.time.logical,
                 author: message.author.clone(),
+                epoch: Some(epoch),
             },
         )
     }
@@ -288,10 +301,19 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         }
         r.served.insert(from, now_ms);
+        // Every current member reads what we serve, so serve only ops sent once
+        // all of them were seated: a newcomer must not pull history from before
+        // it joined (what MLS and the history policy keep from it).
+        let Some(seated) = self.all_seated_since(space)? else {
+            return Ok(());
+        };
         for seq in (ask.from..ask.below).rev() {
             let Some(link) = self.op_link(space, &ask.device, seq)? else {
                 break;
             };
+            if !link.epoch.is_some_and(|e| e >= seated) {
+                break;
+            }
             let Some(message) = self.store.get(space, &link.id)? else {
                 break;
             };
@@ -354,6 +376,7 @@ impl<S: EngineStore> Engine<S> {
                 prev: op.prev,
                 logical: message.time.logical,
                 author: message.author.clone(),
+                epoch: None,
             },
         )?;
         self.note_op_received(space, op.device, op.seq, now_ms, step)?;
@@ -372,8 +395,12 @@ impl<S: EngineStore> Engine<S> {
         if message.is_expired(now_ms) || self.store.get(space, &message.id)?.is_some() {
             return Ok(());
         }
-        // Its time is below the linking op's, which passed its own epoch's cap,
-        // so it can pin no clock (F8, L1).
+        // Its time is below the linking op's, which passed its own epoch's cap
+        // (`record_op_link`), so it can pin no clock (F8, L1). Checked again
+        // against the current epoch's cap, which bounds every send epoch.
+        if message.time.logical > logical_cap(self.epoch(space).unwrap_or(0)) {
+            return Ok(());
+        }
         if self.already_deleted(space, &message)? {
             self.observe_clock(space, message.time.logical);
             return Ok(());
@@ -414,6 +441,26 @@ impl<S: EngineStore> Engine<S> {
         Ok(())
     }
 
+    /// The latest epoch in which a device of the current roster was seated
+    /// (`None` while any of them is untracked): an op sent in it or later was
+    /// readable by every current member, so serving it shows nobody anything new.
+    fn all_seated_since(&mut self, space: &SpaceId) -> Result<Option<u64>, EngineError> {
+        let roster = self.roster_devices(space);
+        self.delivery_mut(space)?;
+        self.note_roster(space)?;
+        let Some(d) = self.delivery.get(space) else {
+            return Ok(None);
+        };
+        let mut latest = 0;
+        for device in &roster {
+            match d.out.joined.get(device) {
+                Some(epoch) => latest = latest.max(*epoch),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(latest))
+    }
+
     /// Forget `space`'s links and repair bookkeeping on leaving it.
     pub(super) fn forget_repair(&mut self, space: &SpaceId) -> Result<(), EngineError> {
         self.repair.remove(space);
@@ -452,6 +499,7 @@ mod tests {
             prev: Some(prev),
             logical: next.time.logical,
             author: next.author.clone(),
+            epoch: Some(0),
         }
     }
 

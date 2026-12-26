@@ -64,6 +64,37 @@ impl<S: EngineStore> Engine<S> {
         self.encrypt_plaintext_for_test(space, &plaintext)
     }
 
+    /// Test-only: mint a live NUMBERED op frame carrying `message` as our op
+    /// `seq` with the link `prev` (rule R16), with any time and link a modified
+    /// client could choose. `#[doc(hidden)]`; production never calls it.
+    #[doc(hidden)]
+    pub fn encrypt_linked_op_for_test(
+        &mut self,
+        message: &Message,
+        seq: u64,
+        prev: Option<[u8; 32]>,
+    ) -> Result<Outbound, EngineError> {
+        let plaintext = encode_numbered(
+            &AppPayload::Chat(message.clone()),
+            Some(OpNumber { seq, prev }),
+        )?;
+        self.encrypt_plaintext_for_test(&message.space, &plaintext)
+    }
+
+    /// Test-only: the chain value an op's successor carries (rule R16).
+    /// `#[doc(hidden)]`; production never calls it.
+    #[doc(hidden)]
+    pub fn op_chain_for_test(id: &MessageId, seq: u64, prev: Option<&[u8; 32]>) -> [u8; 32] {
+        op_chain(id, seq, prev)
+    }
+
+    /// Test-only: `message`'s wire bytes, as a [`RepairOp`] carries them.
+    /// `#[doc(hidden)]`; production never calls it.
+    #[doc(hidden)]
+    pub fn wire_bytes_for_test(message: &Message) -> Result<Vec<u8>, EngineError> {
+        encode_wire(message)
+    }
+
     /// Test-only: mint a live chat frame with a synthetic `content_kind` and
     /// `content_body`, MLS-authenticated as us, to exercise the receiver's
     /// [`Content::Unknown`] placeholder. Only `header`'s space, time and lifetime

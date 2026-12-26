@@ -617,7 +617,7 @@ impl<S: EngineStore> Engine<S> {
                     // Its link (rule R16), authenticated by MLS: it lets us check
                     // the device's earlier ops when any member serves them, and
                     // serve this one in turn.
-                    self.record_op_link(space, sender_device_id, number, message)?;
+                    self.record_op_link(space, sender_device_id, number, message, epoch)?;
                     let new =
                         self.note_op_received(space, sender_device_id, number.seq, now_ms, step)?;
                     // A resend of an op we already hold (its author did not see

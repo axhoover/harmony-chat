@@ -142,7 +142,7 @@ The same op can arrive by seven carriers. A follow-up that is driven from the lo
 | Dial a call member | `loop_state/reach.rs`: on a roster change, on every reach beat, and every 10 s for a call member we have no media connection to | signal lane, learned peers, gossip neighbours |
 | Ask for ops a device numbered and we lack (D4) | `Engine::note_op_received` (a gap in a device's numbers, on any carrier that decrypts the op) and `on_ack_beat` (the device's own acknowledgement shows a tail), at most every 10 s per space | any carrier |
 | Ask a member for ops in an inner gap (R16) | `Engine::repair_tick`, from every tick: an inner gap in a device's numbers above its floor, whose next op we hold with a link, asked of one member whose acknowledgement holds it (rotating), at most every 30 s per space and 16 ops per ask | any carrier (the gap and the link are recorded on every carrier that decrypts an op) |
-| Serve ops a member asked for (R16) | `Engine::on_repair_ask`: ops of the range we hold, from our log, newest first, one per signal; at most once per 5 s per asker | signal lane |
+| Serve ops a member asked for (R16) | `Engine::on_repair_ask`: ops of the range we hold, from our log, newest first, one per signal, only ops sent once every current member was seated; at most once per 5 s per asker | signal lane |
 | Resend our op a device lacks (D4) | `Engine::review_sent`, on every acknowledgement and every tick: a device whose acknowledgement, made 30 s or more after the send and at or past the op's epoch, lacks it | acknowledgements |
 | Learn that a space was deleted while away | `loop_state/deletion_query.rs`: every space we hold, 3 s after we first see it, then every 6 hours, asks up to 8 remembered peers | deletion query (a former member's tombstone) |
 
@@ -362,10 +362,17 @@ adds it here and checks every obligation against it.
   misses a served op takes it only if the op above it, which it holds, links to it: the
   served op's id (recomputed from its bytes, so it binds author, space, time and content),
   number and own link hash to that op's `prev`, its author is that op's author, and its
-  Lamport time is lower (so it fits under that op's epoch cap). The member serving it
+  Lamport time is lower (so it fits under that op's epoch cap: a link is recorded only from
+  an op that passed its send epoch's cap, and a taken op is checked against the current
+  epoch's cap too). The member serving it
   therefore cannot invent or change an op, and a taken op's own link checks the next one
   down. A taken op passes the usual gates (expiry, erasure) and is judged by the CURRENT
-  roles, since its send epoch is unknown; an account banned now is refused. Residuals: the
+  roles, since its send epoch is unknown; an account banned now is refused. A served op is
+  sealed to the whole current epoch, so a member serves only ops whose send epoch (kept in
+  the link; unknown, so never served on, for an op it took by repair) is at or after the
+  epoch in which EVERY current roster device was seated (`DeliveryOut::joined`): a newcomer
+  can never pull history from before it joined, whatever the space's history policy
+  (security review of PR 84, 2026-12-26). Residuals: the
   roles of the send epoch are not re-checked (an op its author was not allowed to send can
   only be served by a member that kept it against the rule), and an author that equivocates
   in its own links can show different members different versions of its own op. The
