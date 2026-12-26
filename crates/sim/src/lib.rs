@@ -243,6 +243,10 @@ pub fn run(config: &Config, seed: u64) -> Result<Report, SimError> {
     })
 }
 
+/// How long the healed network runs at least, so that repairs driven by
+/// acknowledgements and resends (minutes apart) get their turn.
+const HEAL_MIN_MS: u64 = 180_000;
+
 /// SplitMix64: a tiny, well-mixed, seedable generator, so the schedule is a pure
 /// function of the seed with no extra dependency.
 struct Rng(u64);
@@ -920,7 +924,8 @@ impl Sim {
         }
         self.log("network heals".into());
         let mut last = None;
-        for _ in 0..30 {
+        let start = self.now;
+        for _ in 0..60 {
             self.now += self.config.engine.settle_window_ms + 1;
             self.tick_all()?;
             self.flush()?;
@@ -929,12 +934,13 @@ impl Sim {
                 self.flush()?;
             }
             let fingerprint = self.fingerprint()?;
-            if last.as_ref() == Some(&fingerprint) {
+            // Repairs that wait on acknowledgements need minutes, not rounds.
+            if last.as_ref() == Some(&fingerprint) && self.now - start >= HEAL_MIN_MS {
                 return Ok(());
             }
             last = Some(fingerprint);
         }
-        self.log("did not settle within 30 rounds".into());
+        self.log("did not settle within 60 rounds".into());
         Ok(())
     }
 

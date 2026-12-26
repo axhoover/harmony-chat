@@ -19,23 +19,16 @@ fn seeds(default: std::ops::RangeInclusive<u64>) -> std::ops::RangeInclusive<u64
         .unwrap_or(default)
 }
 
-/// What must hold TODAY: concurrent posting on interleaved links, catch-ups,
-/// time passing, and a linked device. Each open gap keeps a dimension out, and
-/// the PR that closes it switches that dimension on here:
-/// - lost frames and offline gaps: the MLS out-of-order window
-///   (`known_gaps.rs`; one lost post followed by five more from the same person);
-/// - posting before catching up: F2b (`catch_up_before_send`);
-/// - restarts: F10, peer buffers live in memory only (D4);
-/// - commits: the F3 residual (a post two epochs old) and forks when a
-///   competing commit is lost (DEFERRED.md #6).
+/// What must hold TODAY: concurrent posting on interleaved links, lost
+/// frames, offline gaps, restarts, posting before catching up, time passing and
+/// a linked device. Commits stay out while their gaps are open: the F3 residual
+/// (a post two epochs old) and forks when a competing commit is lost
+/// (DEFERRED.md #6). The PR that closes them switches `commit` on here.
 fn must_hold() -> Config {
     Config {
-        drop_permille: 0,
-        catch_up_before_send: true,
+        drop_permille: 50,
+        catch_up_before_send: false,
         weights: Weights {
-            offline: 0,
-            online: 0,
-            restart: 0,
             commit: 0,
             ..Weights::default()
         },
@@ -61,7 +54,6 @@ fn explore_every_dimension() {
         ..Config::default()
     };
     config.reorder = std::env::var_os("SIM_REORDER").is_some();
-    config.catch_up_before_send = std::env::var_os("SIM_NO_F2B").is_some();
     let mut failed = 0;
     for seed in seeds(1..=20) {
         let report = run(&config, seed).unwrap();

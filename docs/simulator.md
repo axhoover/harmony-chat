@@ -45,7 +45,7 @@ to fail again. Directed tests (below) do not depend on it.
 | File | What it holds | When it changes |
 |---|---|---|
 | `tests/seeded.rs` | `seeded_runs_deliver_every_post_to_every_device_today`: seeds 1 to 3 (more with `SIM_SEEDS=a..b`) of the configuration that must hold now. `explore_every_dimension` (ignored) runs everything and reports | A PR that closes a gap switches its dimension on in `must_hold()` |
-| `tests/known_gaps.rs` | One test per gap open today, asserting the loss STILL happens (as `spec/tla/check.sh` expects a failing configuration) | The PR that closes the gap makes it fail: flip it into a guard |
+| `tests/known_gaps.rs` | One test per gap the simulator found. While a gap is open its test asserts the loss STILL happens (as `spec/tla/check.sh` expects a failing configuration); F2b and F11 are closed and their tests now guard the fix | The PR that closes a gap makes its test fail: flip it into a guard |
 | `tests/directed.rs` | Situations driven step by step with `Sim` (`send`, `lose_where`, `deliver_where`, `self_update`, `advance`, `set_online`, `restart_device`, `catch_up_from_all`, `settle_and_check`) | Add one with every sync bug fix: the failing test it starts from |
 
 Commands:
@@ -56,24 +56,31 @@ SIM_SEEDS=1..50 cargo test -p harmony-sim --test seeded -- --ignored --nocapture
 SIM_SEED=8 SIM_FULL_TRACE=1 cargo test -p harmony-sim --test seeded replay -- --ignored --nocapture
 ```
 
-`explore_every_dimension` also takes `SIM_REORDER=1` (any delivery order) and
-`SIM_NO_F2B=1` (a device receives what is in flight to it and catches up before it
-posts, which keeps F2b out so other losses show).
+`explore_every_dimension` also takes `SIM_REORDER=1` (any delivery order). `Config::
+catch_up_before_send` (a device receives what is in flight to it and catches up before
+it posts) is still there for keeping posting-before-catch-up out of a directed run.
 
-## What the first runs found (2026-12-25)
+The heal runs at least `HEAL_MIN_MS` (3 minutes) of simulated time, so that repairs
+driven by acknowledgements and resends (D4: an ack 2 s after a change, a resend once an
+ack made 30 s after the send still lacks the op) get their turn.
+
+## What the runs found (2026-12-25, rerun on D4 + D5 2026-12-26)
 
 Every loss in roughly 60 runs was traced to one of these. Single-dimension runs first
 (drops only, offline only, restarts only, commits only), then everything at once.
 
 | Finding | How it shows | Status |
 |---|---|---|
-| **F11 (new)**: OpenMLS keeps a skipped message's key only until the receiver has read 5 newer messages from that sender (`out_of_order_tolerance`, default 5; `crypto` never sets it) | One lost frame, then five live posts from the same person, then catch-up: the holders serve the frame but it can never be decrypted. Also after an offline gap when live frames beat the catch-up. Raising the tolerance in a local experiment made every such loss go away | open; `known_gaps.rs`; the fix trades stored skipped keys (part of the per-message group-state write) against loss, so it is a design choice |
-| **F2b** (known) | A device posts after losing a frame: its post acknowledges the frame, holders prune it. Also when the frame was still in flight to it, or arrived at an epoch it had not reached yet | open; `known_gaps.rs`; explicit acknowledgements with D4/D5 |
-| **F3 residual** (known) | A member two commits behind posts; members two epochs ahead cannot read it (one past epoch is kept, D1) | adopted D1; D4 repairs |
-| **F10** (known) | Peer buffers are memory only: when every holder of a post restarts before the device that missed it comes back, catch-up has nothing to serve | adopted D4 |
+| **F11 (new)**: OpenMLS keeps a skipped message's key only until the receiver has read 5 newer messages from that sender (`out_of_order_tolerance`, default 5; `crypto` never sets it) | One lost frame, then five live posts from the same person, then catch-up: the holders serve the frame but it can never be decrypted. Also after an offline gap when live frames beat the catch-up. Raising the tolerance in a local experiment made every such loss go away | **fixed** by D4 + D5 (PR 82, protocol 30): the author resends an op a device's acknowledgement lacks, as a new MLS generation; the tolerance stays 5. `known_gaps.rs` guards it |
+| **F2b** (known) | A device posts after losing a frame: its post acknowledges the frame, holders prune it. Also when the frame was still in flight to it, or arrived at an epoch it had not reached yet | **fixed** by explicit acknowledgements (a device acknowledges only what it decrypted); `known_gaps.rs` guards it |
+| **F3 residual** (known) | A member two commits behind posts; members two epochs ahead cannot read it (one past epoch is kept, D1) | D1 keeps one past epoch; the D4 resend repairs it while the author keeps the op |
+| **F10** (known) | Peer buffers are memory only: when every holder of a post restarts before the device that missed it comes back, catch-up has nothing to serve | the D4 resend repairs it while the author keeps the op (up to 5 resends in 3 days) |
 | **F8 / DEFERRED #6** (known) | Two members self-update at one epoch and one competing commit is lost during the settle window: each finalizes its own and the space forks for good ("Membership tag is invalid" on every later catch-up). Reached with 5% loss | deferred; the relay folder sequences commits when present (D2) |
 
-What did NOT fail: lossless runs with interleaved links, linked devices and catch-ups;
+Since D4 + D5, `must_hold()` (what CI runs) has lost frames, offline gaps, restarts
+and posting before catching up switched on; only commits stay out, for F3 and #6.
+
+What did NOT fail before D4: lossless runs with interleaved links, linked devices and catch-ups;
 a committer's settle window against posts made before, during and after others applied
 its commit (`directed.rs`, four situations, including the real 30 s / 3 s windows and
 a committer that goes offline mid-commit).
