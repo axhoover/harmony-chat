@@ -331,3 +331,76 @@ fn a_member_cannot_roll_back_someone_elses_removal() {
         "no run where Bob's commit had the smaller hash (1 in 65536)"
     );
 }
+
+/// A frame that looks like a winning commit for the fork epoch but does not
+/// apply there (here: a damaged copy) arrives just before the real winner.
+/// The failed revive must not make the device drop the real winner for good:
+/// catch-up does not hand a commit over twice, so it would stay split. The
+/// winner is kept and tried again on a later tick.
+#[test]
+fn a_winning_commit_right_after_a_bad_one_still_heals_the_split() {
+    let (mut a, mut b) = (node("alice"), node("bob"));
+    let mut now = 1_000;
+    found(&mut a, &mut [&mut b], &mut now);
+    let (a_commit, b_commit) = split(&mut a, &mut b, &mut now);
+    let a_lost = hash(&b_commit) < hash(&a_commit);
+    let (loser, winner, winning, losing) = if a_lost {
+        (&mut a, &mut b, b_commit, a_commit)
+    } else {
+        (&mut b, &mut a, a_commit, b_commit)
+    };
+    // A damaged copy of the winner (one byte of its tail flipped) that still
+    // reads as a commit for the epoch and has a smaller hash than ours.
+    let damaged = (0..=255u8)
+        .flat_map(|x| (1..64usize).map(move |back| (x, back)))
+        .map(|(x, back)| {
+            let mut bad = winning.clone();
+            let at = bad.len() - back;
+            bad[at] ^= x | 1;
+            bad
+        })
+        .find(|bad| hash(bad) < hash(&losing) && harmony_crypto::frame_meta(bad).is_ok())
+        .expect("a damaged copy with a smaller hash");
+
+    now += 100;
+    hand(&damaged, loser, &winner.id, now);
+    assert!(!same_group(loser, winner));
+    hand(&winning, loser, &winner.id, now);
+    now += 5_000;
+    loser.engine.tick(now).unwrap();
+    assert!(same_group(loser, winner), "the split never healed");
+}
+
+/// The winning side moved on: its commit for the split epoch (`won`) and its
+/// next commit (`next`) reach the losing device in the wrong order, `next`
+/// first. `next` cannot apply anywhere yet, and catch-up hands neither over
+/// again, so dropping it would leave the device one epoch behind for good. It
+/// is kept and applied once the device has switched to the winning side.
+#[test]
+fn a_later_commit_of_the_winning_side_that_came_first_is_not_lost() {
+    let ch = space();
+    let (mut a, mut b) = (node("alice"), node("bob"));
+    let mut now = 1_000;
+    found(&mut a, &mut [&mut b], &mut now);
+    let (a_commit, b_commit) = split(&mut a, &mut b, &mut now);
+    let a_lost = hash(&b_commit) < hash(&a_commit);
+    let (loser, winner, won) = if a_lost {
+        (&mut a, &mut b, b_commit)
+    } else {
+        (&mut b, &mut a, a_commit)
+    };
+    // The winning side commits again (no one else hears it live).
+    let next = commit_bytes(&winner.engine.self_update(&ch, now).unwrap());
+    now += 2_000;
+    winner.engine.tick(now).unwrap();
+
+    now += 100;
+    hand(&next, loser, &winner.id, now);
+    hand(&won, loser, &winner.id, now);
+    for _ in 0..4 {
+        now += 5_000;
+        loser.engine.tick(now).unwrap();
+    }
+    assert_eq!(loser.engine.epoch(&ch), winner.engine.epoch(&ch));
+    assert!(same_group(loser, winner), "the split never healed");
+}

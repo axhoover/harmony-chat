@@ -1535,5 +1535,8 @@ resend delivers them. A rollback ONLY EVER UNDOES KEY REFRESHES (security review
 context (`ForkPoint::changed`), since any seated member can grind an old-epoch commit;
 NEVER let it win when its committing DEVICE has no leaf now or is revoked, its account
 is banned, or the relay folder picked the commit we took (`ForkPoint::by_folder`, D2
-stays authoritative). Residual boundary: a split found later than 4 epochs / 3 days, or whose losing side changed members, roles or settings, stays split. The fork
+stays authoritative). Never DROP an old-epoch commit that could not be judged or placed
+yet (a revive within `FORK_RETRY_MS`, no applicable fork point, a failed settle window):
+keep it (`fork_deferred` / `fork_unplaced`, ≤ 16 per space) and replay it after the wait or
+a switch, oldest epoch first, since catch-up hands a commit over only once. Residual boundary: a split found later than 4 epochs / 3 days, or whose losing side changed members, roles or settings, stays split. The fork
 points keep those epochs' secrets on disk (forward-secrecy cost, accepted by Alex).
