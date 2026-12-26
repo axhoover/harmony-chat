@@ -11,7 +11,11 @@ impl<S: EngineStore> Engine<S> {
     /// write, never logged, never relay-observed. A no-op (empty step) for a
     /// space we are not an active member of, so the runner can beat every space
     /// without a membership pre-check.
-    fn send_signal(&mut self, space: &SpaceId, signal: &Signal) -> Result<EngineStep, EngineError> {
+    pub(super) fn send_signal(
+        &mut self,
+        space: &SpaceId,
+        signal: &Signal,
+    ) -> Result<EngineStep, EngineError> {
         let body = encode_signal(signal)?;
         let frame = match self.spaces.get_mut(space) {
             Some(SpaceEntry::Active(a)) => a.group.seal_signal(&self.signer, &body)?,
@@ -215,6 +219,10 @@ impl<S: EngineStore> Engine<S> {
                     device: harmony_account::device_id(&opened.device.device_key),
                     sent_ms: beat.sent_ms,
                 });
+            }
+            Signal::Ack(beat) => {
+                let device = harmony_account::device_id(&opened.device.device_key);
+                self.on_ack_beat(space, device, beat, now_ms, step)?;
             }
             Signal::Reach(reach) => {
                 if !reach.is_valid() {

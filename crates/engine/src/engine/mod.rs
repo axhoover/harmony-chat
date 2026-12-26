@@ -28,11 +28,12 @@ use harmony_media_sframe::{CipherSuite, Kid, SframeProtector};
 use harmony_ordering::LamportClock;
 use harmony_relay::{
     decode_frame, frame_live, frame_relay, frame_signal, resolve_epoch, winner, CommitId,
-    FrameKind, InboundFrame, Outcome, Relay, RelayInstance, RelayMsg,
+    FrameKind, FrameTag, InboundFrame, OpRef, Outcome, Relay, RelayInstance, RelayMsg,
 };
 use harmony_store::{
-    AccountStore, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipStore, MessageLog,
-    ProfileStore, RelayMarkStore, SpacePeerStore, SpaceTopicStore, WriteBatch,
+    AccountStore, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipSlot,
+    MembershipStore, MessageLog, ProfileStore, RelayMarkStore, SpacePeerStore, SpaceTopicStore,
+    WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -201,7 +202,12 @@ pub const fn logical_cap(epoch: u64) -> u64 {
 /// member says where to dial its device, so call members the overlay does not link
 /// still hear each other; and `Content::Personal`, a person's own entries (the
 /// spaces their devices follow) logged in their note to self.
-pub const PROTOCOL_VERSION: u32 = 29;
+/// 30: per-device op numbering and explicit acknowledgements (docs/sync-model.md
+/// D4, D5): every chat op travels as a `KIND_OP` frame carrying its sender
+/// device's sequence number, and devices say what they hold with the ack signal
+/// (`signal_kinds::ACK`, [`AckBeat`]); buffers prune by those acks, never by what
+/// a device sent (F2b).
+pub const PROTOCOL_VERSION: u32 = 30;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -751,6 +757,9 @@ pub struct Engine<S> {
     direct_policy: direct::DirectPolicy,
     /// In-memory routing state for direct envelopes.
     direct_rt: direct::DirectRuntime,
+    /// Per-device op numbering and acknowledgements per space
+    /// (docs/sync-model.md D4/D5), loaded lazily from the store.
+    delivery: HashMap<SpaceId, delivery::SpaceDelivery>,
     config: EngineConfig,
 }
 
@@ -802,7 +811,9 @@ impl<S: EngineStore> Engine<S> {
         relay.load_cursors(&store)?;
         // Commits we buffered before a restart (DEFERRED.md #119), so a member
         // who missed one can still pull it from us.
-        relay.load_commits(&store)?;
+        relay.load_commits(&store, |b| {
+            harmony_crypto::frame_meta(b).ok().map(|m| m.epoch)
+        })?;
 
         let mut clocks: HashMap<SpaceId, LamportClock> = HashMap::new();
         let mut spaces = HashMap::new();
@@ -922,6 +933,7 @@ impl<S: EngineStore> Engine<S> {
             direct,
             direct_policy: direct::DirectPolicy::default(),
             direct_rt: direct::DirectRuntime::default(),
+            delivery: HashMap::new(),
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified
@@ -1491,6 +1503,7 @@ mod call;
 mod codec;
 mod commit;
 mod deletion;
+mod delivery;
 mod departures;
 mod depot;
 mod direct;
@@ -1518,6 +1531,7 @@ pub use bundle::NEWCOMER_HISTORY_OPS;
 use call::*;
 use codec::*;
 use commit::*;
+use delivery::app_frame_tag;
 use inbound::*;
 
 /// One-line helper: an [`EngineStep`] that broadcasts a live MLS frame.

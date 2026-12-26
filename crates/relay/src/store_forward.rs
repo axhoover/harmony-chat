@@ -68,37 +68,36 @@
 //! [`RelayInstance`], nobody's cursor for the old run is ever compared against
 //! the new run's numbering.
 //!
-//! # Garbage collection: implicit-ack + TTL backstop, caller-driven
-//! [`Relay::prune`] drops a buffered frame when EITHER its acked-by-all threshold
-//! OR the TTL fires — but the acked-by-all rule differs by [`FrameKind`]:
-//! - **Both kinds** are dropped only once every CURRENT ROSTER member has acked
-//!   past them, counting a member who joined but has never originated as 0. A peer
-//!   that missed a commit MUST still be able to pull it (pruning it the moment the
-//!   talkers ack past it is the epoch-divergence bug this guards against), and a
-//!   member who missed an application frame must be able to pull that too. The
-//!   multi-instance GUI test found the application-frame half: when only the
-//!   talkers counted, a member's own frames were collectable the moment it sent
-//!   them (it was the only originator), so a newcomer's catch-up found nothing
-//!   between its add and its own first frame (the members' profile announces, and
-//!   any message sent in that window), and a quiet member lost everything sent
-//!   while it was offline. The roster is supplied per-prune as plain
-//!   [`DeviceId`]s, one per LEAF (the relay never parses MLS). Per device, not
-//!   per account: when acks were per account, a laptop's reply acknowledged a
-//!   frame for its sibling phone, which was offline and never got it
-//!   (docs/sync-model.md, F2); a frame's kind is tagged at
-//!   [`Relay::observe`] by the engine.
-//! - **Application frames** differ in what happens WITHOUT a roster (a space the
-//!   caller gave none for): they fall back to the best-effort KNOWN-ORIGINATOR
-//!   rule (every device the relay has seen originate has acked past them), and
-//!   so do commits then. They are also evicted first under the byte cap, and are
-//!   never persisted.
+//! # Garbage collection: explicit acknowledgements + TTL backstop, caller-driven
+//! [`Relay::prune`] drops a buffered frame when EITHER every device that needs
+//! it HOLDS it, OR the TTL fires. Whether every device holds a frame is the
+//! caller's judgement (the `held` predicate), made from each roster device's
+//! EXPLICIT acknowledgement: the engine's ack beat names, per originating
+//! device, the op sequence numbers the acknowledging device holds, and the
+//! epoch it has reached (docs/sync-model.md, D4/R2). The relay only tags each
+//! frame at [`Relay::observe`] with what that judgement needs ([`FrameTag`]: its
+//! kind, the epoch it was sent in, and for a numbered op its originating device
+//! and sequence number); it never parses MLS and keeps no acknowledgement state.
+//!
+//! Acks used to be IMPLICIT: a device's own send advanced its mark past every
+//! frame buffered before it. That lost frames twice over. When marks were per
+//! account, a laptop's reply acknowledged a frame for its offline sibling phone
+//! (F2); and even per device, a device that posts while its catch-up is still
+//! running has not thereby received what was buffered before its post (F2b,
+//! found by the TLA+ `Delivery` model). An explicit ack says only what the device
+//! holds.
+//!
 //! - **TTL backstop** — any frame older than [`Relay::ttl_ms`] (default
-//!   [`DEFAULT_TTL_MS`], 3 days) is reaped regardless of acks. For commits this is
-//!   the ONLY bound on a roster member who never acks (vanished / silent); a member
-//!   offline past the TTL is the deferred remove/re-add case, NOT handled here.
+//!   [`DEFAULT_TTL_MS`], 3 days) is reaped regardless of acks, so a device that
+//!   never acknowledges (an older build, a vanished device) costs memory only up
+//!   to the TTL and the byte cap. A member offline past the TTL is the deferred
+//!   remove/re-add case, NOT handled here; the op's author repairs a frame it
+//!   knows a device lacks by sending the op again (the engine's resend).
+//! - **Direct envelopes** are anonymous to their carriers: only their own TTL
+//!   ([`DIRECT_TTL_MS`]) and byte budget reap them.
 //!
 //! GC is an EXPLICIT [`Relay::prune`] call — there are NO background timers or
-//! tasks in this crate. WHEN to prune (and the current roster) is the caller's
+//! tasks in this crate. WHEN to prune (and the judgement) is the caller's
 //! (engine's) policy.
 //!
 //! # Threat model (consistent with CLAUDE.md)
@@ -212,30 +211,89 @@ pub enum StoreForwardError {
 
 /// Whether a buffered frame is an epoch-advancing handshake COMMIT or an ordinary
 /// application frame. The relay never parses MLS — the engine, which already
-/// classified the frame while processing it, tags it at [`Relay::observe`]. The
-/// two kinds have different retention rules (see [`Relay::prune`]).
+/// classified the frame while processing it, tags it at [`Relay::observe`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameKind {
-    /// An epoch-advancing handshake commit. Retained until every CURRENT ROSTER
-    /// member has acked past it (so a member that missed it can still pull it),
-    /// with the TTL as the only backstop for a vanished member.
+    /// An epoch-advancing handshake commit. Retained until every device that
+    /// needs it holds it (so a member that missed it can still pull it), with
+    /// the TTL as the only backstop for a vanished member; durable (#119).
     Commit,
-    /// An ordinary application frame. Retained like a commit (until every current
-    /// roster member has acked past it, or the TTL expires), but evicted first under
-    /// the byte cap and never persisted.
+    /// An ordinary application frame. Retained like a commit, but evicted first
+    /// under the byte cap and never persisted.
     App,
     /// A direct-message envelope carried through the space
     /// ([`Relay::observe_direct`]): no ack, its own TTL and byte budget.
     Direct,
 }
 
-/// One buffered frame: opaque bytes, its per-space seq, its kind (for the
-/// retention rule), and when we buffered it (for the TTL backstop).
+/// One op's identity across every holder: the DEVICE that originated it and
+/// that device's own sequence number for it in the space (docs/sync-model.md,
+/// D4). Unlike a buffer seq, which only means something within the run that
+/// assigned it, this names the same op at every holder and on every carrier, so
+/// a device can acknowledge an op it got live, by catch-up or from the relay
+/// folder alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct OpRef {
+    /// The originating device.
+    pub device: DeviceId,
+    /// That device's sequence number for the op in this space (from 1).
+    pub seq: u64,
+}
+
+/// What [`Relay::prune`]'s caller needs to judge whether every device holds a
+/// buffered frame: its kind, the epoch it was sent in (`None` when the engine
+/// could not tell), and, for a numbered op, which op it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameTag {
+    /// Commit or application frame.
+    pub kind: FrameKind,
+    /// The epoch the frame was sent in: a commit's is the epoch it closes.
+    pub epoch: Option<u64>,
+    /// The op an application frame carries, when it is a numbered op.
+    pub op: Option<OpRef>,
+}
+
+impl FrameTag {
+    /// A commit sent in (closing) `epoch`.
+    pub fn commit(epoch: Option<u64>) -> Self {
+        Self {
+            kind: FrameKind::Commit,
+            epoch,
+            op: None,
+        }
+    }
+
+    /// An application frame sent in `epoch`, carrying `op` when numbered.
+    pub fn app(epoch: u64, op: Option<OpRef>) -> Self {
+        Self {
+            kind: FrameKind::App,
+            epoch: Some(epoch),
+            op,
+        }
+    }
+
+    fn direct() -> Self {
+        Self {
+            kind: FrameKind::Direct,
+            epoch: None,
+            op: None,
+        }
+    }
+}
+
+/// One buffered frame: opaque bytes, its per-space seq, its tag (for the
+/// retention judgement), and when we buffered it (for the TTL backstop).
 struct Entry {
     seq: u64,
     buffered_at_ms: u64,
-    kind: FrameKind,
+    tag: FrameTag,
     bytes: Vec<u8>,
+}
+
+impl Entry {
+    fn kind(&self) -> FrameKind {
+        self.tag.kind
+    }
 }
 
 /// A space's ordered buffer plus its seq counter. `entries` is append-only in
@@ -269,8 +327,12 @@ fn evict_over_cap(buf: &mut SpaceBuffer, cap: usize) {
         let idx = buf
             .entries
             .iter()
-            .position(|e| e.kind == FrameKind::App)
-            .or_else(|| buf.entries.iter().position(|e| e.kind == FrameKind::Commit));
+            .position(|e| e.kind() == FrameKind::App)
+            .or_else(|| {
+                buf.entries
+                    .iter()
+                    .position(|e| e.kind() == FrameKind::Commit)
+            });
         let Some(idx) = idx else {
             break;
         };
@@ -285,7 +347,11 @@ fn evict_over_cap(buf: &mut SpaceBuffer, cap: usize) {
 /// `cap`.
 fn evict_direct_over_cap(buf: &mut SpaceBuffer, cap: usize) {
     while buf.direct_bytes > cap {
-        let Some(idx) = buf.entries.iter().position(|e| e.kind == FrameKind::Direct) else {
+        let Some(idx) = buf
+            .entries
+            .iter()
+            .position(|e| e.kind() == FrameKind::Direct)
+        else {
             break;
         };
         let Some(removed) = buf.entries.remove(idx) else {
@@ -321,9 +387,9 @@ pub struct AppliedBatch {
     pub cursors_changed: bool,
 }
 
-/// A node's store-and-forward state: per-space buffers, per-(member, space)
-/// implicit-ack marks, this node's per-(space, responder instance) catch-up
-/// cursors, and the relay opt-out / TTL settings.
+/// A node's store-and-forward state: per-space buffers, this node's
+/// per-(space, responder instance) catch-up cursors, and the relay opt-out / TTL
+/// settings.
 ///
 /// All methods are synchronous and network-free; the only outside contact is the
 /// injected [`RelayMarkStore`] in [`Relay::load_marks`] / [`Relay::persist_marks`],
@@ -344,11 +410,6 @@ pub struct Relay {
     max_buffered_bytes: usize,
     /// Per-space ordered frame buffers (memory-only).
     spaces: HashMap<SpaceId, SpaceBuffer>,
-    /// Per space, the highest seq each known DEVICE has originated (its
-    /// implicit-ack mark). Keyed per device, never per account: a sibling
-    /// device's sends say nothing about what an offline device of the same
-    /// account has received (docs/sync-model.md, F2).
-    acked: HashMap<SpaceId, HashMap<DeviceId, u64>>,
     /// This node's catch-up cursors: per space, at most
     /// [`MAX_CATCH_UP_CURSORS`] responder instances. Cached in memory; flushed to
     /// / warmed from a [`RelayMarkStore`].
@@ -374,7 +435,6 @@ impl Relay {
             ttl_ms,
             max_buffered_bytes: DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE,
             spaces: HashMap::new(),
-            acked: HashMap::new(),
             cursors: HashMap::new(),
             touch_clock: 0,
         }
@@ -427,22 +487,18 @@ impl Relay {
             .unwrap_or(0)
     }
 
-    /// Buffer a live frame, assign it the space's next seq, and advance the
-    /// originating member's implicit-ack mark. Returns the assigned seq.
+    /// Buffer a frame and assign it the space's next seq. Returns the seq.
     ///
     /// `now_ms` is the buffer timestamp (wall-clock ms), used only by the TTL
     /// backstop in [`Relay::prune`]; it is caller-supplied so this layer stays
-    /// deterministic with no ambient clock. `origin` is the member that
-    /// originated the frame (a forged origin only costs the forger a bit of GC
-    /// liveness; the bytes are never trusted here).
+    /// deterministic with no ambient clock. `tag` is what the engine learned
+    /// while processing the frame (kind, epoch, op): [`Relay::prune`] hands it
+    /// back to the caller's judgement. Observing a frame acknowledges nothing:
+    /// acknowledgements are explicit (see the module docs, F2b).
     ///
     /// When `relay_enabled == false` the frame is NOT buffered, but the seq
-    /// counter still advances and the origin still acks — so opting out costs only
-    /// the willingness to SERVE history, not local bookkeeping.
-    ///
-    /// `kind` tags the frame as a commit or an application frame so [`Relay::prune`]
-    /// can apply the right retention rule. The caller (engine) already knows which
-    /// it is from processing it; the relay never parses MLS to find out.
+    /// counter still advances, so opting out costs only the willingness to SERVE
+    /// history.
     ///
     /// After buffering, the per-space memory cap
     /// ([`Relay::set_max_buffered_bytes`], default
@@ -450,40 +506,8 @@ impl Relay {
     /// OLDEST-first — preferring best-effort application frames over commits (see
     /// [`evict_over_cap`]). This is a backstop ABOVE the TTL: normal traffic never
     /// reaches it, and hitting it can drop the very-oldest frames (a peer offline
-    /// beyond the cap re-syncs via a fresh join, as it would past TTL expiry). The
-    /// seq counter and ack bookkeeping are untouched — only `entries` shrinks.
-    pub fn observe(
-        &mut self,
-        space: &SpaceId,
-        origin: &DeviceId,
-        now_ms: u64,
-        kind: FrameKind,
-        bytes: Vec<u8>,
-    ) -> u64 {
-        let seq = self.observe_unacked(space, now_ms, kind, bytes);
-        // Implicit ack: this device proved it had the space up to its own known
-        // point, so advance its acked mark. seq is monotonic, so this only grows.
-        let mark = self
-            .acked
-            .entry(space.clone())
-            .or_default()
-            .entry(*origin)
-            .or_insert(0);
-        *mark = (*mark).max(seq);
-        seq
-    }
-
-    /// [`Self::observe`] without advancing anyone's ack mark: for a frame whose
-    /// originating DEVICE the caller does not know (a foreign commit names only
-    /// the committer's account). Holding the frame a little longer is the safe
-    /// side; the committer's device acks with its next application frame.
-    pub fn observe_unacked(
-        &mut self,
-        space: &SpaceId,
-        now_ms: u64,
-        kind: FrameKind,
-        bytes: Vec<u8>,
-    ) -> u64 {
+    /// beyond the cap re-syncs via a fresh join, as it would past TTL expiry).
+    pub fn observe(&mut self, space: &SpaceId, now_ms: u64, tag: FrameTag, bytes: Vec<u8>) -> u64 {
         let cap = self.max_buffered_bytes;
         let buf = self.spaces.entry(space.clone()).or_default();
         buf.next_seq += 1;
@@ -493,7 +517,7 @@ impl Relay {
             buf.entries.push_back(Entry {
                 seq,
                 buffered_at_ms: now_ms,
-                kind,
+                tag,
                 bytes,
             });
             evict_over_cap(buf, cap);
@@ -517,7 +541,7 @@ impl Relay {
             buf.entries.push_back(Entry {
                 seq,
                 buffered_at_ms: now_ms,
-                kind: FrameKind::Direct,
+                tag: FrameTag::direct(),
                 bytes,
             });
             evict_direct_over_cap(buf, MAX_BUFFERED_DIRECT_BYTES_PER_SPACE);
@@ -681,7 +705,7 @@ impl Relay {
             .take(taken)
             .map(|e| BufferedFrame {
                 seq: e.seq,
-                direct: e.kind == FrameKind::Direct,
+                direct: e.kind() == FrameKind::Direct,
                 bytes: e.bytes.clone(),
             })
             .collect();
@@ -782,60 +806,39 @@ impl Relay {
         })
     }
 
-    /// Garbage-collect buffered frames: drop any frame that is acked-by-all (per
-    /// its [`FrameKind`]'s rule) OR is older than the TTL. Returns the number of
+    /// Garbage-collect buffered frames: drop any frame that every device which
+    /// needs it HOLDS (`held`, the caller's judgement from explicit
+    /// acknowledgements), OR that is older than the TTL. Returns the number of
     /// frames dropped across all spaces.
     ///
-    /// `rosters` maps each space to its CURRENT MLS roster as plain
-    /// [`DeviceId`]s, one per leaf (the relay never derives this — the engine supplies it from
-    /// its own group state). A frame of either kind survives until every roster
-    /// member has acked past it, so a member that joined but has not yet
-    /// originated still keeps the commits AND application frames it needs. A
-    /// space missing from `rosters` falls back to the best-effort known-originator
-    /// rule for both (never over-retaining unboundedly when roster info is absent).
+    /// `held(space, tag)` must answer from the space's CURRENT roster: true only
+    /// when every roster device that needs the frame has acknowledged holding
+    /// it. A device that never acknowledged anything holds nothing, so the frame
+    /// waits for it (or the TTL / byte cap). Direct envelopes are never offered
+    /// to `held`: only their own TTL reaps them.
     ///
     /// `now_ms` is the current wall-clock time (ms); a frame's age is
     /// `now_ms - buffered_at_ms`, saturating so backwards clock skew never reaps
     /// a fresh frame. This is the ONLY GC entry point — no background timers.
-    pub fn prune(&mut self, now_ms: u64, rosters: &HashMap<SpaceId, Vec<DeviceId>>) -> usize {
+    pub fn prune(&mut self, now_ms: u64, held: impl Fn(&SpaceId, &FrameTag) -> bool) -> usize {
         let ttl_ms = self.ttl_ms;
-        let acked = &self.acked;
         let mut dropped = 0;
         for (space, buf) in self.spaces.iter_mut() {
-            let members = acked.get(space);
-            // Without a roster (best-effort fallback): the LOWEST acked mark across
-            // known ORIGINATORS. No known originators -> 0 (the TTL is the only reaper).
-            let originator_threshold = members.and_then(|m| m.values().min().copied()).unwrap_or(0);
-            // With a roster: the LOWEST acked mark across the CURRENT ROSTER, counting
-            // a roster member that has never acked as 0. So a quiet or just-added
-            // member pins frames until it originates (or the TTL / byte cap) —
-            // exactly so a peer that missed a frame can still pull it. Applies to
-            // commits AND application frames (see the module docs).
-            let threshold = match rosters.get(space) {
-                Some(roster) if !roster.is_empty() => roster
-                    .iter()
-                    .map(|id| members.and_then(|m| m.get(id)).copied().unwrap_or(0))
-                    .min()
-                    .unwrap_or(0),
-                _ => originator_threshold,
-            };
             let before = buf.entries.len();
             buf.entries.retain(|e| {
                 let age = now_ms.saturating_sub(e.buffered_at_ms);
-                if e.kind == FrameKind::Direct {
+                if e.kind() == FrameKind::Direct {
                     // Nobody acks an envelope: only its own TTL reaps it.
                     return age <= DIRECT_TTL_MS;
                 }
-                let acked_by_all = e.seq <= threshold;
-                let expired = age > ttl_ms;
-                !(acked_by_all || expired)
+                !(age > ttl_ms || held(space, &e.tag))
             });
             // Keep the byte counters exact alongside the prune (mirrors the running
             // totals maintained on push/eviction in `observe`).
             let (direct, own): (Vec<&Entry>, Vec<&Entry>) = buf
                 .entries
                 .iter()
-                .partition(|e| e.kind == FrameKind::Direct);
+                .partition(|e| e.kind() == FrameKind::Direct);
             buf.buffered_bytes = own.iter().map(|e| e.bytes.len()).sum();
             buf.direct_bytes = direct.iter().map(|e| e.bytes.len()).sum();
             dropped += before - buf.entries.len();
@@ -879,15 +882,14 @@ impl Relay {
         Ok(())
     }
 
-    /// Drop ALL in-memory state for `space`: its frame buffer, the per-member
-    /// implicit-ack marks, and this node's catch-up cursors. Used when LEAVING a
+    /// Drop ALL in-memory state for `space`: its frame buffer and this node's
+    /// catch-up cursors. Used when LEAVING a
     /// space — the relay stops buffering/serving and tracking it. Idempotent: a
     /// space with no state is a no-op. Note this clears only the memory-only
     /// state; the durable cursors are deleted via [`RelayMarkStore::delete_marks`]
     /// by the caller (the engine), since the relay never deletes from a store.
     pub fn forget_space(&mut self, space: &SpaceId) {
         self.spaces.remove(space);
-        self.acked.remove(space);
         self.cursors.remove(space);
     }
 
@@ -899,7 +901,7 @@ impl Relay {
         self.spaces.get(space).map_or(0, |buf| {
             buf.entries
                 .iter()
-                .filter(|e| e.kind == FrameKind::Commit)
+                .filter(|e| e.kind() == FrameKind::Commit)
                 .count()
         })
     }
@@ -909,9 +911,14 @@ impl Relay {
     /// seq in THIS run (cursors are per run, so a requester simply re-fetches
     /// them and skips what it already applied) and keeps its original
     /// `buffered_at_ms`, so the TTL still counts from when it was first buffered.
-    /// Nobody has acked them in this run, so they stay until every roster member
-    /// acks past them or the TTL reaps them. A no-op when buffering is disabled.
-    pub fn load_commits(&mut self, store: &impl RelayMarkStore) -> Result<(), StoreForwardError> {
+    /// `epoch_of` reads the epoch each commit closes from its cleartext framing
+    /// (the relay never parses MLS); they stay until every device that needs one
+    /// holds it, or the TTL reaps them. A no-op when buffering is disabled.
+    pub fn load_commits(
+        &mut self,
+        store: &impl RelayMarkStore,
+        epoch_of: impl Fn(&[u8]) -> Option<u64>,
+    ) -> Result<(), StoreForwardError> {
         if !self.enabled {
             return Ok(());
         }
@@ -923,7 +930,7 @@ impl Relay {
                 buf.entries.push_back(Entry {
                     seq: buf.next_seq,
                     buffered_at_ms,
-                    kind: FrameKind::Commit,
+                    tag: FrameTag::commit(epoch_of(&bytes)),
                     bytes,
                 });
             }
@@ -977,7 +984,7 @@ mod tests {
             let entry = Entry {
                 seq,
                 buffered_at_ms: 0,
-                kind: FrameKind::App,
+                tag: FrameTag::app(0, None),
                 bytes: vec![0xAB; len],
             };
             for direct in [false, true] {

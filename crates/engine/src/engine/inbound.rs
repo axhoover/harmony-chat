@@ -160,32 +160,23 @@ impl<S: EngineStore> Engine<S> {
         for space in settle_ready {
             self.resolve_passive_settle(&space, now_ms, &mut step)?;
         }
-        // Hand the relay the CURRENT roster of every active space so retention can
-        // hold a frame (commit or application) until EVERY member (even one that
-        // joined but never originated) has acked past it — only the TTL or the byte
-        // cap reaps a vanished member's backlog. The roster crosses as plain
-        // DeviceIds, one per LEAF (docs/sync-model.md, F2: per account, a sibling's
-        // sends acknowledged frames for an offline device); the relay never parses MLS.
-        let rosters: HashMap<SpaceId, Vec<DeviceId>> = self
+        // Send due acknowledgements and review what we sent (docs/sync-model.md
+        // D4/D5) BEFORE pruning, so the judgement below sees the newest acks.
+        self.delivery_tick(now_ms, &mut step)?;
+        // Prune the store-and-forward buffer by EXPLICIT acknowledgements: a frame
+        // goes once every roster device (one per LEAF, F2) that needs it says it
+        // holds it, never because a device sent something (F2b). Only the TTL or
+        // the byte cap reaps a vanished device's backlog. The relay never parses
+        // MLS: the judgement is handed in as a snapshot.
+        let before: Vec<(SpaceId, usize)> = self
             .spaces
             .iter()
-            .filter_map(|(space, entry)| match entry {
-                SpaceEntry::Active(a) => Some((
-                    space.clone(),
-                    a.group
-                        .devices()
-                        .iter()
-                        .map(|(_, d)| harmony_account::device_id(&d.device_key))
-                        .collect(),
-                )),
-                SpaceEntry::Joining(_) => None,
-            })
+            .filter(|(_, entry)| matches!(entry, SpaceEntry::Active(_)))
+            .map(|(space, _)| (space.clone(), self.relay.buffered_commits(space)))
             .collect();
-        let before: Vec<(SpaceId, usize)> = rosters
-            .keys()
-            .map(|space| (space.clone(), self.relay.buffered_commits(space)))
-            .collect();
-        self.relay.prune(now_ms, &rosters);
+        let judge = self.hold_judge()?;
+        self.relay
+            .prune(now_ms, |space, tag| judge.held(space, tag));
         // Keep the durable commit buffer (DEFERRED.md #119) in step, writing only
         // when a commit was actually pruned (a tick must not cost a write).
         for (space, was) in before {
@@ -606,8 +597,8 @@ impl<S: EngineStore> Engine<S> {
                     space,
                     sender: &sender,
                 };
-                let payload = match decode_payload(&plaintext, origin)? {
-                    Some(payload) => payload,
+                let (payload, seq) = match decode_numbered(&plaintext, origin)? {
+                    Some(decoded) => decoded,
                     None => {
                         step.events.push(EngineEvent::Warning(format!(
                             "skipped unsupported app-payload kind from {sender:?}"
@@ -615,6 +606,21 @@ impl<S: EngineStore> Engine<S> {
                         return Ok(());
                     }
                 };
+                // A numbered op (docs/sync-model.md D4): we hold it now, whatever
+                // the checks below make of it, so our acknowledgement says so and a
+                // gap in its author's numbering shows.
+                let op = seq.map(|seq| OpRef {
+                    device: sender_device_id,
+                    seq,
+                });
+                if let (Some(op), AppPayload::Chat(message)) = (op, &payload) {
+                    let new = self.note_op_received(space, op.device, op.seq, now_ms, step)?;
+                    // A resend of an op we already hold (its author did not see
+                    // our acknowledgement yet): nothing more to do.
+                    if !new && self.store.get(space, &message.id)?.is_some() {
+                        return Ok(());
+                    }
+                }
                 match payload {
                     AppPayload::Chat(message) => {
                         // Already past its auto-deletion window on arrival (a live
@@ -658,9 +664,19 @@ impl<S: EngineStore> Engine<S> {
                             )));
                             return Ok(());
                         }
+                        // An op of the previous epoch from someone kicked or
+                        // demoted since: the change takes effect at once (L13).
+                        if !self.still_permitted(space, &sender, &message.content, epoch) {
+                            self.observe_clock(space, message.time.logical);
+                            step.events.push(EngineEvent::Dropped {
+                                space: space.clone(),
+                                reason: format!("previous-epoch op {sender:?} may no longer send"),
+                            });
+                            return Ok(());
+                        }
                         self.store.append(message.clone())?;
                         self.relay
-                            .observe(space, &sender_device_id, now_ms, FrameKind::App, mls);
+                            .observe(space, now_ms, FrameTag::app(epoch, op), mls);
                         self.observe_clock(space, message.time.logical);
                         // A FRESH message is itself a liveness signal: mark its
                         // sender online (so a chatty member never needs an explicit
@@ -714,12 +730,12 @@ impl<S: EngineStore> Engine<S> {
                     AppPayload::Profile(record) => {
                         self.handle_profile_record(space, record, &sender, step)?;
                         self.relay
-                            .observe(space, &sender_device_id, now_ms, FrameKind::App, mls);
+                            .observe(space, now_ms, FrameTag::app(epoch, None), mls);
                     }
                     AppPayload::Account(announce) => {
                         self.handle_account_announce(space, &announce.record, step)?;
                         self.relay
-                            .observe(space, &sender_device_id, now_ms, FrameKind::App, mls);
+                            .observe(space, now_ms, FrameTag::app(epoch, None), mls);
                     }
                 }
             }
@@ -736,7 +752,7 @@ impl<S: EngineStore> Engine<S> {
             } => {
                 // Our own commit won; buffer OUR commit bytes (not the loser's
                 // incoming frame) as the epoch-advancing frame.
-                self.observe_commit(space, Some(self.device_id()), now_ms, commit_bytes)?;
+                self.observe_commit(space, now_ms, commit_bytes)?;
                 self.persist_group(space)?;
                 // Epoch advanced (our commit won): re-key the call plane.
                 self.epoch_advanced(space, step)?;
@@ -773,7 +789,7 @@ impl<S: EngineStore> Engine<S> {
                 }
                 // `mls` IS the winning foreign commit (crypto returns the inbound
                 // frame verbatim as foreign_commit); buffer it to serve onward.
-                self.observe_commit(space, None, now_ms, mls)?;
+                self.observe_commit(space, now_ms, mls)?;
                 self.persist_group(space)?;
                 // Epoch advanced (to the winner, though our commit lost): re-key the
                 // call plane so we hold the new epoch's base_key + KIDs too.

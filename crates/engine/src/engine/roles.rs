@@ -90,6 +90,29 @@ impl<S: EngineStore> Engine<S> {
                 .is_some_and(|c| c.banned.iter().any(|b| b.account == *author))
     }
 
+    /// Whether an op of the PREVIOUS epoch (D1) may still be taken now that its
+    /// epoch has ended (logic review L13). A receiver cannot tell a late honest op
+    /// from one a modified client sent after the commit with the keys it kept, so
+    /// a kick or a demotion takes effect at once, like a ban: the author must still
+    /// hold a leaf and be allowed to send `content` under the CURRENT roles too. A
+    /// `Leave` is exempt (the designated member may remove the leaver before its
+    /// `Leave` reaches everyone). An op of the current epoch always passes.
+    pub(super) fn still_permitted(
+        &self,
+        space: &SpaceId,
+        author: &IdentityId,
+        content: &Content,
+        epoch: u64,
+    ) -> bool {
+        let Some(SpaceEntry::Active(active)) = self.spaces.get(space) else {
+            return false;
+        };
+        if epoch >= active.group.epoch() || matches!(content, Content::Leave) {
+            return true;
+        }
+        active.group.members().contains(author) && self.permitted(space, author, content)
+    }
+
     /// [`Self::permitted`] under a given role table.
     fn permitted_by(
         &self,
