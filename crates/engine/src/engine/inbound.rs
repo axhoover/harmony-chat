@@ -126,6 +126,7 @@ impl<S: EngineStore> Engine<S> {
             self.fork_pruned_ms = Some(now_ms);
             self.prune_fork_points(now_ms)?;
         }
+        self.retry_deferred_forks(now_ms, &mut step)?;
         let settle = self.config.settle_window_ms;
         let ready: Vec<SpaceId> = self
             .spaces
