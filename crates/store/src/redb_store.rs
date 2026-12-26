@@ -20,11 +20,11 @@ use crate::{
     blob_ref_key, decode_message, expiry_index_key, feed_channel, fork_point_epoch, fork_point_key,
     group_entry_key, id_index_key, is_space_meta, line_index_key, media_counter_key,
     membership_key, membership_space, message_blob_hashes, message_key, op_link_key, op_number_key,
-    op_number_value, parse_op_number, space_bounds, space_from_str, space_prefix, space_str,
-    target_index_key, AccountStore, ForkPointStore, GroupStateEntries, GroupStateStore,
-    GroupStateWrite, MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, OpLinkStore,
-    ProfileStore, RelayMark, RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError,
-    WriteBatch, EXPIRY_PREFIX_LEN,
+    op_number_value, parse_op_number, sent_op_key, sent_op_seq, space_bounds, space_from_str,
+    space_prefix, space_str, target_index_key, AccountStore, ForkPointStore, GroupStateEntries,
+    GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipSlot, MembershipStore,
+    MessageLog, OpLinkStore, ProfileStore, RelayMark, RelayMarkStore, SentOpStore, SpacePeerStore,
+    SpaceTopicStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -175,6 +175,9 @@ const SPACE_TOPIC_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("cha
 const MEMBERSHIP: TableDefinition<&[u8], &[u8]> = TableDefinition::new("membership");
 /// Each numbered op's link (`OpLinkStore`), keyed `space ‖ device ‖ seq BE`.
 /// Created on open, so an older database simply starts with none.
+/// Our sent ops still tracked for delivery (`SentOpStore`), keyed
+/// `space ‖ seq BE`. Created on open, so an older database starts with none.
+const SENT_OPS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("sent_ops");
 const OP_LINKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("op_links");
 /// Each space's fork points (`ForkPointStore`), keyed `space ‖ epoch BE`.
 /// Created on open, so an older database simply starts with none.
@@ -206,6 +209,8 @@ pub struct RedbStore {
     group_state_writes: Arc<AtomicU64>,
     /// See [`Self::group_state_bytes_counter`].
     group_state_bytes: Arc<AtomicU64>,
+    /// See [`Self::record_bytes_counter`].
+    record_bytes: Arc<AtomicU64>,
     /// See [`Self::batch_failure_injector`].
     inject_batch_failure: Arc<AtomicBool>,
 }
@@ -251,6 +256,7 @@ impl RedbStore {
             txn.open_table(OP_LINKS).map_err(backend)?;
             txn.open_table(FORK_POINTS).map_err(backend)?;
             txn.open_table(OP_NUMBERS).map_err(backend)?;
+            txn.open_table(SENT_OPS).map_err(backend)?;
             txn.open_table(EXPIRY_INDEX).map_err(backend)?;
             txn.open_table(MESSAGE_IDS).map_err(backend)?;
             txn.open_table(TARGETS).map_err(backend)?;
@@ -270,6 +276,7 @@ impl RedbStore {
             durable_commits: Arc::new(AtomicU64::new(0)),
             group_state_writes: Arc::new(AtomicU64::new(0)),
             group_state_bytes: Arc::new(AtomicU64::new(0)),
+            record_bytes: Arc::new(AtomicU64::new(0)),
             inject_batch_failure: Arc::new(AtomicBool::new(false)),
         };
         Ok(store)
@@ -345,6 +352,15 @@ impl RedbStore {
     /// Diagnostic only, like [`Self::durable_commit_counter`].
     pub fn group_state_bytes_counter(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.group_state_bytes)
+    }
+
+    /// A shared counter of the bytes of the engine's bookkeeping records written
+    /// since `open`: every [`MembershipStore::save_membership`] blob and every
+    /// [`SentOpStore::save_sent_op`] row. What one send costs in records, which
+    /// must not grow with the number of ops still tracked. Diagnostic only, like
+    /// [`Self::durable_commit_counter`].
+    pub fn record_bytes_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.record_bytes)
     }
 
     /// TEST-ONLY: a shared flag that, once set, makes the next outermost
@@ -1122,6 +1138,64 @@ impl ForkPointStore for RedbStore {
     }
 }
 
+impl SentOpStore for RedbStore {
+    fn save_sent_op(&mut self, space: &SpaceId, seq: u64, blob: &[u8]) -> Result<(), StoreError> {
+        let key = sent_op_key(&space.0, seq);
+        self.record_bytes
+            .fetch_add(blob.len() as u64, Ordering::Relaxed);
+        self.write(|txn| {
+            let mut table = txn.open_table(SENT_OPS).map_err(backend)?;
+            table.insert(key.as_slice(), blob).map_err(backend)?;
+            Ok(((), true))
+        })
+    }
+
+    fn delete_sent_op(&mut self, space: &SpaceId, seq: u64) -> Result<(), StoreError> {
+        let key = sent_op_key(&space.0, seq);
+        self.write(|txn| {
+            let mut table = txn.open_table(SENT_OPS).map_err(backend)?;
+            let removed = table.remove(key.as_slice()).map_err(backend)?.is_some();
+            Ok(((), removed))
+        })
+    }
+
+    fn load_sent_ops(&self, space: &SpaceId) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
+        let lo = sent_op_key(&space.0, 0);
+        let hi = sent_op_key(&space.0, u64::MAX);
+        with_read_txn!(self, |txn| {
+            let table = txn.open_table(SENT_OPS).map_err(backend)?;
+            let mut rows = Vec::new();
+            for row in table
+                .range(lo.as_slice()..=hi.as_slice())
+                .map_err(backend)?
+            {
+                let (key, value) = row.map_err(backend)?;
+                if let Some(seq) = sent_op_seq(key.value()) {
+                    rows.push((seq, value.value().to_vec()));
+                }
+            }
+            Ok(rows)
+        })
+    }
+
+    fn delete_sent_ops(&mut self, space: &SpaceId) -> Result<(), StoreError> {
+        let lo = sent_op_key(&space.0, 0);
+        let hi = sent_op_key(&space.0, u64::MAX);
+        self.write(|txn| {
+            let mut table = txn.open_table(SENT_OPS).map_err(backend)?;
+            let keys: Vec<Vec<u8>> = table
+                .range(lo.as_slice()..=hi.as_slice())
+                .map_err(backend)?
+                .map(|row| row.map(|(key, _)| key.value().to_vec()).map_err(backend))
+                .collect::<Result<_, _>>()?;
+            for key in &keys {
+                table.remove(key.as_slice()).map_err(backend)?;
+            }
+            Ok(((), !keys.is_empty()))
+        })
+    }
+}
+
 impl OpLinkStore for RedbStore {
     fn save_op_link(
         &mut self,
@@ -1220,6 +1294,8 @@ impl MembershipStore for RedbStore {
         blob: &[u8],
     ) -> Result<(), StoreError> {
         let key = membership_key(slot, &space.0);
+        self.record_bytes
+            .fetch_add(blob.len() as u64, Ordering::Relaxed);
         self.write(|txn| {
             let mut table = txn.open_table(MEMBERSHIP).map_err(backend)?;
             table.insert(key.as_slice(), blob).map_err(backend)?;

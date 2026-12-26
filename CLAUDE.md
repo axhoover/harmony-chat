@@ -1215,7 +1215,11 @@ that still binds new work:
   `Engine::dispatch_send` gives every chat op our device's next number in the space
   (`KIND_OP` = `[FRAME_VERSION] ‖ AppEnvelope { 8, NumberedOp { seq, wire } }`; the id still
   hashes the `WireMessage` alone); a resend keeps the number, and leaving keeps the counter
-  (`MembershipSlot::DeliveryOut`) so a rejoin never reuses one. Every carrier that decrypts an
+  (`MembershipSlot::DeliveryCounter`, also in `DeliveryOut`) so a rejoin never reuses one. Each
+  tracked op is its OWN `SentOpStore` row, so a send writes that row and the counter, never every
+  op still tracked (it was one record, ~340 KB per send at 4,096 tracked); the review of
+  what we sent judges only the ops an acknowledgement or the clock could change
+  (`delivery::review_plan`, checked against a full review by a randomized test). Every carrier that decrypts an
   op records `(device, seq)` in `MembershipSlot::DeliveryIn` BEFORE any check that drops it; a
   number past the next expected one (or past a device's own advertised head) asks for
   catch-up (`EngineEvent::GapDetected`). Each device sends `Signal::Ack(AckBeat { sent_ms,

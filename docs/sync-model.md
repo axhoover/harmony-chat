@@ -240,7 +240,8 @@ adds it here and checks every obligation against it.
   by the engine (`HoldJudge`): a numbered op by the acknowledgement, a commit or unnumbered
   frame once the device's acknowledged epoch is past it, and nothing a device was seated
   after (`DeliveryOut.joined`). A device's sends acknowledge nothing (F2b). The author
-  tracks its ops until every device that needs them holds them (3 days, 4096 at most):
+  tracks its ops (one stored row each) until every device that needs them holds them
+  (3 days, 4096 at most):
   the first other device that holds one marks it Received (`EngineEvent::MessageDelivered`),
   and a device whose acknowledgement, made 30 s or more after the send and at or past the
   op's epoch, still lacks it gets it again under the current epoch (at most 5 times,
@@ -252,7 +253,10 @@ adds it here and checks every obligation against it.
   the lowest device id (`account_status_view`). Events still flip per account.
 - **D1 Past-epoch keys (built).** When a commit is merged, `crypto::SpaceGroup` keeps a copy
   of the group as it was (memory only, never persisted: kept in OpenMLS's own store it
-  would add every leaf of that epoch, about 38 KB each, to every message's write). An
+  would add every leaf of that epoch, about 38 KB each, to every message's write). Only the
+  storage entries and that epoch's space context are copied at the merge; the group is
+  revived from them the first time a message of that epoch arrives (reviving it on every
+  merge was about 40% of the cost of applying a commit). An
   application message of that epoch opens with the copy and is bound to its sender's leaf
   IN THAT EPOCH; the engine judges the op by THAT epoch's role table
   (`Engine::permitted_at`), so a member that decrypts it before a roles commit and one that
