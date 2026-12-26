@@ -7,10 +7,11 @@ use harmony_core_types::{DeviceId, IdentityId, Message, MessageId, ProfileRecord
 
 use crate::{
     fork_point_epoch, fork_point_key, media_counter_key, membership_key, membership_space,
-    message_blob_hashes, message_key, op_link_key, op_number_key, space_bounds, AccountStore,
-    ForkPointStore, GroupStateEntries, GroupStateStore, GroupStateWrite, MediaCounterStore,
-    MembershipSlot, MembershipStore, MessageLog, OpLinkStore, ProfileStore, RelayMark,
-    RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch,
+    message_blob_hashes, message_key, op_link_key, op_number_key, sent_op_key, sent_op_seq,
+    space_bounds, AccountStore, ForkPointStore, GroupStateEntries, GroupStateStore,
+    GroupStateWrite, MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, OpLinkStore,
+    ProfileStore, RelayMark, RelayMarkStore, SentOpStore, SpacePeerStore, SpaceTopicStore,
+    StoreError, WriteBatch,
 };
 
 /// In-memory implementation of every persistence trait, for tests.
@@ -38,6 +39,8 @@ pub struct MemoryStore {
     /// Keyed by the same `fork_point_key` as `RedbStore`.
     fork_points: BTreeMap<Vec<u8>, Vec<u8>>,
     op_numbers: BTreeMap<Vec<u8>, (DeviceId, u64)>,
+    /// Keyed by the same `sent_op_key` as `RedbStore`.
+    sent_ops: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl MemoryStore {
@@ -311,6 +314,33 @@ impl ForkPointStore for MemoryStore {
 
     fn delete_fork_points(&mut self, space: &SpaceId) -> Result<(), StoreError> {
         self.fork_points
+            .retain(|key, _| key.get(..32) != Some(space.0.as_slice()));
+        Ok(())
+    }
+}
+
+impl SentOpStore for MemoryStore {
+    fn save_sent_op(&mut self, space: &SpaceId, seq: u64, blob: &[u8]) -> Result<(), StoreError> {
+        self.sent_ops
+            .insert(sent_op_key(&space.0, seq), blob.to_vec());
+        Ok(())
+    }
+
+    fn delete_sent_op(&mut self, space: &SpaceId, seq: u64) -> Result<(), StoreError> {
+        self.sent_ops.remove(&sent_op_key(&space.0, seq));
+        Ok(())
+    }
+
+    fn load_sent_ops(&self, space: &SpaceId) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
+        Ok(self
+            .sent_ops
+            .range(sent_op_key(&space.0, 0)..=sent_op_key(&space.0, u64::MAX))
+            .filter_map(|(key, blob)| sent_op_seq(key).map(|seq| (seq, blob.clone())))
+            .collect())
+    }
+
+    fn delete_sent_ops(&mut self, space: &SpaceId) -> Result<(), StoreError> {
+        self.sent_ops
             .retain(|key, _| key.get(..32) != Some(space.0.as_slice()));
         Ok(())
     }

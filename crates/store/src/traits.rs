@@ -365,6 +365,10 @@ pub enum MembershipSlot {
     /// The engine's READ MARKS of a space's channels (docs/sync-model.md R17):
     /// per channel, the ops read, named by their author device's number.
     ReadMarks = 8,
+    /// The last op sequence number this device used in a space (D4), kept on
+    /// its own so a send writes eight bytes here plus one [`SentOpStore`] row,
+    /// never the whole [`Self::DeliveryOut`] record. Leaving keeps it.
+    DeliveryCounter = 9,
 }
 
 impl MembershipSlot {
@@ -429,6 +433,25 @@ pub trait ForkPointStore {
 
     /// Delete every fork point of `space`. Idempotent.
     fn delete_fork_points(&mut self, space: &SpaceId) -> Result<(), StoreError>;
+}
+
+/// The engine's durable record of each op this device SENT in a space and has
+/// not yet seen reach every device that needs it (docs/sync-model.md D4/D5):
+/// one opaque row per `(space, seq)`, so sending, acknowledging and resending
+/// one op writes only that op's row, whatever the number of ops still tracked.
+/// Added without a schema bump: an older database just has no rows.
+pub trait SentOpStore {
+    /// Persist (overwriting) the record of our op `seq` in `space`.
+    fn save_sent_op(&mut self, space: &SpaceId, seq: u64, blob: &[u8]) -> Result<(), StoreError>;
+
+    /// Forget the record of our op `seq` in `space` (idempotent).
+    fn delete_sent_op(&mut self, space: &SpaceId, seq: u64) -> Result<(), StoreError>;
+
+    /// Every record kept for `space`, in sequence order.
+    fn load_sent_ops(&self, space: &SpaceId) -> Result<Vec<(u64, Vec<u8>)>, StoreError>;
+
+    /// Forget every record kept for `space` (idempotent).
+    fn delete_sent_ops(&mut self, space: &SpaceId) -> Result<(), StoreError>;
 }
 
 /// The engine's durable record of each numbered op's LINK (docs/sync-model.md

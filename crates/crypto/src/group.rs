@@ -392,6 +392,8 @@ impl VerifiedCache {
 struct RosterCache {
     epoch: u64,
     devices: Vec<(u32, VerifiedDevice)>,
+    /// The device id of each entry of `devices`, in the same order.
+    device_ids: Vec<harmony_core_types::DeviceId>,
     members: Vec<IdentityId>,
 }
 
@@ -654,6 +656,12 @@ impl SpaceGroup {
         self.with_roster(|roster| roster.devices.clone())
     }
 
+    /// The id of every device in [`Self::devices`], in the same order
+    /// (`harmony_account::device_id` of its key), without copying the devices.
+    pub fn device_ids(&self) -> Vec<harmony_core_types::DeviceId> {
+        self.with_roster(|roster| roster.device_ids.clone())
+    }
+
     /// Run `f` over this epoch's verified roster, walking the tree only when the
     /// cached roster is of another epoch (or absent).
     fn with_roster<T>(&self, f: impl FnOnce(&RosterCache) -> T) -> T {
@@ -699,9 +707,14 @@ impl SpaceGroup {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let device_ids = devices
+            .iter()
+            .map(|(_, d)| harmony_account::device_id(&d.device_key))
+            .collect();
         RosterCache {
             epoch,
             devices,
+            device_ids,
             members,
         }
     }
@@ -1061,8 +1074,11 @@ impl SpaceGroup {
     }
 
     /// Keep a copy of the group as it is now (the epoch about to end), so an
-    /// application message of this epoch still opens after the merge. A copy
-    /// that cannot be made only costs that grace, never the merge.
+    /// application message of this epoch still opens after the merge. Only the
+    /// storage entries are copied here; the group is revived from them the first
+    /// time such a message arrives ([`PreviousEpoch::group`]), since reviving it
+    /// costs about as much as the commit itself and most epochs never need it.
+    /// The space context is read now, from the group that is still current.
     fn remember_previous_epoch(&mut self) {
         let values = match self.provider.storage().values.read() {
             Ok(values) => values.clone(),
@@ -1071,21 +1087,18 @@ impl SpaceGroup {
                 return;
             }
         };
-        let provider = HarmonyProvider::default();
-        if let Ok(mut storage) = provider.storage().values.write() {
-            *storage = values;
-        } else {
-            self.previous = None;
-            return;
-        }
-        self.previous = match MlsGroup::load(provider.storage(), self.group.group_id()) {
-            Ok(Some(group)) => Some(Box::new(PreviousEpoch {
-                epoch: self.group.epoch().as_u64(),
-                group,
-                provider,
-            })),
-            _ => None,
-        };
+        self.previous = Some(Box::new(PreviousEpoch {
+            epoch: self.group.epoch().as_u64(),
+            context: self
+                .group
+                .extensions()
+                .unknown(SPACE_CONTEXT_EXTENSION)
+                .map(|u| u.0.clone()),
+            roster: roster_keys(&self.group),
+            members: self.members(),
+            values,
+            revived: None,
+        }));
     }
 
     /// Open an application message of the previous epoch with the copy kept by
@@ -1102,16 +1115,19 @@ impl SpaceGroup {
         let Some(previous) = self.previous.as_mut() else {
             return Err(CryptoError::DecryptFailed);
         };
-        let processed = previous
-            .group
-            .process_message(&previous.provider, protocol)
+        let Some((group, provider)) = previous.group(self.group.group_id()) else {
+            // The copy does not revive (it always should): it is of no use.
+            self.previous = None;
+            return Err(CryptoError::DecryptFailed);
+        };
+        let processed = group
+            .process_message(provider, protocol)
             .map_err(|e| classify_process_error(e, &self.space))?;
         let epoch = processed.epoch().as_u64();
         let Sender::Member(index) = processed.sender() else {
             return Err(CryptoError::LeafIdentityMismatch);
         };
-        let member = previous
-            .group
+        let member = group
             .member_at(*index)
             .ok_or(CryptoError::LeafIdentityMismatch)?;
         if member.credential.serialized_content() != processed.credential().serialized_content() {
@@ -1141,32 +1157,16 @@ impl SpaceGroup {
     /// The previous epoch and its space context, while its keys are kept: an op
     /// of that epoch is judged by that context's roles (docs/sync-model.md D1).
     pub fn previous_space_context(&self) -> Option<(u64, Option<&[u8]>)> {
-        self.previous.as_ref().map(|p| {
-            (
-                p.epoch,
-                p.group
-                    .extensions()
-                    .unknown(SPACE_CONTEXT_EXTENSION)
-                    .map(|u| u.0.as_slice()),
-            )
-        })
+        self.previous
+            .as_ref()
+            .map(|p| (p.epoch, p.context.as_deref()))
     }
 
     /// The accounts seated in the kept previous epoch (D1), so the caller can
     /// tell whom the last commit removed. `None` when no previous epoch is kept.
     pub fn previous_members(&self) -> Option<BTreeSet<IdentityId>> {
         let previous = self.previous.as_ref()?;
-        Some(
-            previous
-                .group
-                .members()
-                .filter_map(|m| {
-                    self.verify_leaf(&m.credential, &m.signature_key)
-                        .ok()
-                        .map(|d| d.identity)
-                })
-                .collect(),
-        )
+        Some(previous.members.iter().cloned().collect())
     }
 
     /// Whether the commit that started this epoch changed who is in the group
@@ -1176,19 +1176,12 @@ impl SpaceGroup {
     /// is the only kind docs/sync-model.md R18 may roll back.
     pub fn last_commit_changed_roster_or_context(&self) -> Option<bool> {
         let previous = self.previous.as_ref()?;
-        let keys = |group: &MlsGroup| -> BTreeSet<Vec<u8>> {
-            group.members().map(|m| m.signature_key).collect()
-        };
-        let context = |group: &MlsGroup| -> Option<Vec<u8>> {
-            group
-                .extensions()
-                .unknown(SPACE_CONTEXT_EXTENSION)
-                .map(|u| u.0.clone())
-        };
-        Some(
-            keys(&previous.group) != keys(&self.group)
-                || context(&previous.group) != context(&self.group),
-        )
+        let context = self
+            .group
+            .extensions()
+            .unknown(SPACE_CONTEXT_EXTENSION)
+            .map(|u| u.0.as_slice());
+        Some(previous.roster != roster_keys(&self.group) || previous.context.as_deref() != context)
     }
 
     /// The kept previous epoch (D1), for [`Self::previous_state_entries`].
@@ -1612,8 +1605,58 @@ pub const PAST_EPOCH_KEEP_MS: u64 = 10 * 60 * 1000;
 /// The group as it was in the epoch before the current one (D1).
 pub(crate) struct PreviousEpoch {
     pub(crate) epoch: u64,
-    group: MlsGroup,
-    pub(crate) provider: HarmonyProvider,
+    /// That epoch's space context extension, if it had one.
+    context: Option<Vec<u8>>,
+    /// [`roster_keys`] of that epoch.
+    roster: BTreeSet<Vec<u8>>,
+    /// The accounts seated in that epoch (verified, as the roster saw them).
+    members: Vec<IdentityId>,
+    /// The OpenMLS storage entries as that epoch ended.
+    values: HashMap<Vec<u8>, Vec<u8>>,
+    /// The group revived from `values`, once a message of that epoch needed it
+    /// (from then on it is the copy that advances, as messages are read).
+    revived: Option<(MlsGroup, HarmonyProvider)>,
+}
+
+impl PreviousEpoch {
+    /// The group of that epoch, revived from the kept entries on first use.
+    /// `None` if they do not revive.
+    fn group(&mut self, group_id: &GroupId) -> Option<(&mut MlsGroup, &HarmonyProvider)> {
+        if self.revived.is_none() {
+            let provider = HarmonyProvider::default();
+            {
+                let mut storage = provider.storage().values.write().ok()?;
+                *storage = std::mem::take(&mut self.values);
+            }
+            let group = MlsGroup::load(provider.storage(), group_id).ok()??;
+            self.revived = Some((group, provider));
+        }
+        self.revived.as_mut().map(|(g, p)| (g, &*p))
+    }
+
+    /// The OpenMLS storage entries of that epoch as they are now (the kept
+    /// copy, or the revived group's if a message needed it), in key order.
+    pub(crate) fn state_entries(&self) -> Option<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut entries: Vec<(Vec<u8>, Vec<u8>)> = match &self.revived {
+            Some((_, provider)) => {
+                let values = provider.storage().values.read().ok()?;
+                values.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+            }
+            None => self
+                .values
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        };
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Some(entries)
+    }
+}
+
+/// The set of a group's leaf signature keys: two epochs' rosters differ
+/// exactly when these do.
+fn roster_keys(group: &MlsGroup) -> BTreeSet<Vec<u8>> {
+    group.members().map(|m| m.signature_key).collect()
 }
 
 /// The leaf capabilities every device advertises: the defaults plus

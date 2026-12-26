@@ -2,8 +2,8 @@
 //! space grows (more members, more history, more traffic)?
 //!
 //! Run: `cargo run --release -p harmony-engine --example core_perf -- [SECTION]`
-//! where SECTION is one of `group`, `catchup`, `history`, `relay`, or `all`
-//! (default). Everything goes through the REAL engine (real OpenMLS, real
+//! where SECTION is one of `group`, `catchup`, `history`, `backlog`,
+//! `delivery [GxK]`, `relay`, or `all` (default). Everything goes through the REAL engine (real OpenMLS, real
 //! `RedbStore` on disk), so the numbers are end to end. Timings on a cloud VM
 //! understate fsync cost (see `msg_perf`); the interesting output here is how
 //! each cost SCALES with group size / history length / buffer size.
@@ -468,6 +468,103 @@ fn section_profile(g: usize) {
     send_loop(&mut a, &mut b, &ch, &mut now, 200);
 }
 
+/// What a send costs while some device has not acknowledged our recent ops (it
+/// is offline, so every op we send stays tracked for resends): per window of
+/// sends, the mean time and bytes written per send. Flat is good.
+fn section_backlog(total: usize) {
+    println!("\n== backlog: A sends {total} posts that one device never acknowledges ==");
+    println!(
+        "{:>12} {:>12} {:>12} {:>16}",
+        "sent so far", "send_op", "recv", "KB written/send"
+    );
+    let ch = SpaceId::from_label("general");
+    let mut now = 1_000u64;
+    let (mut a, mut b) = grown_group(3, &ch, &mut now);
+    let window = 500;
+    let (mut send, mut recv, mut written) = (Vec::new(), Vec::new(), 0u64);
+    for i in 0..total {
+        now += 10;
+        let w0 = wchar();
+        let t = Instant::now();
+        let step = a
+            .engine
+            .send_op(
+                &ch,
+                Content::Post(Post::text(format!("message {i} with some body text"))),
+                None,
+                now,
+            )
+            .unwrap();
+        send.push(t.elapsed());
+        written += wchar() - w0;
+        let t = Instant::now();
+        deliver(&step, &a.id.clone(), &mut b, now);
+        recv.push(t.elapsed());
+        if (i + 1) % window == 0 {
+            println!(
+                "{:>12} {:>10.3}ms {:>10.3}ms {:>16.1}",
+                i + 1,
+                mean(&send),
+                mean(&recv),
+                written as f64 / window as f64 / 1024.0
+            );
+            send.clear();
+            recv.clear();
+            written = 0;
+        }
+    }
+}
+
+/// The delivery bookkeeping's periodic and per-acknowledgement costs at `g`
+/// members while A tracks `k` ops one device never acknowledged: A's idle
+/// `tick`, and A receiving one acknowledgement from B.
+fn section_delivery(g: usize, k: usize) {
+    let ch = SpaceId::from_label("general");
+    let mut now = 1_000u64;
+    let (mut a, mut b) = grown_group(g, &ch, &mut now);
+    for i in 0..k {
+        now += 10;
+        let step = a
+            .engine
+            .send_op(
+                &ch,
+                Content::Post(Post::text(format!("message {i}"))),
+                None,
+                now,
+            )
+            .unwrap();
+        deliver(&step, &a.id.clone(), &mut b, now);
+    }
+    // Settle both sides' first ticks.
+    now += 100_000;
+    let _ = a.engine.tick(now).unwrap();
+    let _ = b.engine.tick(now).unwrap();
+    let reps = 50;
+    let mut tick = Vec::new();
+    for _ in 0..reps {
+        now += 1_000;
+        let t = Instant::now();
+        let _ = a.engine.tick(now).unwrap();
+        tick.push(t.elapsed());
+    }
+    let mut ack = Vec::new();
+    for _ in 0..reps {
+        // B's next acknowledgement (its heartbeat), delivered to A.
+        now += 61_000;
+        let step = b.engine.tick(now).unwrap();
+        let t = Instant::now();
+        deliver(&step, &b.id.clone(), &mut a, now);
+        ack.push(t.elapsed());
+    }
+    println!(
+        "{:>5} {:>8} {:>10.3}ms {:>10.3}ms",
+        g,
+        k,
+        mean(&tick),
+        mean(&ack)
+    );
+}
+
 fn main() {
     let section = std::env::args().nth(1).unwrap_or_else(|| "all".into());
     let all = section == "all";
@@ -483,6 +580,34 @@ fn main() {
     }
     if let Some(g) = section.strip_prefix("profile") {
         section_profile(g.parse().unwrap_or(50));
+    }
+    if all || section == "backlog" {
+        section_backlog(4_000);
+    }
+    if all || section == "delivery" {
+        println!("\n== delivery: A tracks K unacknowledged ops ==");
+        println!(
+            "{:>5} {:>8} {:>12} {:>12}",
+            "G", "K", "A tick", "B's ack at A"
+        );
+        let only: Option<(usize, usize)> = std::env::args().nth(2).map(|v| {
+            let (g, k) = v.split_once('x').unwrap();
+            (g.parse().unwrap(), k.parse().unwrap())
+        });
+        let cases = only.map_or(
+            vec![
+                (2, 0),
+                (2, 4_000),
+                (64, 0),
+                (64, 1_000),
+                (128, 0),
+                (128, 4_000),
+            ],
+            |c| vec![c],
+        );
+        for (g, k) in cases {
+            section_delivery(g, k);
+        }
     }
     if all || section == "relay" {
         section_relay();
