@@ -6,19 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use harmony_core_types::{DeviceId, IdentityId, Message, MessageId, ProfileRecord, SpaceId};
 
 use crate::{
-<<<<<<< HEAD
     fork_point_epoch, fork_point_key, media_counter_key, membership_key, membership_space,
-    message_blob_hashes, message_key, op_link_key, space_bounds, AccountStore, ForkPointStore,
-    GroupStateEntries, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipSlot,
-    MembershipStore, MessageLog, OpLinkStore, ProfileStore, RelayMark, RelayMarkStore,
-    SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch,
-=======
-    media_counter_key, membership_key, membership_space, message_blob_hashes, message_key,
-    op_link_key, op_number_key, space_bounds, AccountStore, GroupStateEntries, GroupStateStore,
-    GroupStateWrite, MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, OpLinkStore,
-    ProfileStore, RelayMark, RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError,
-    WriteBatch,
->>>>>>> origin/main
+    message_blob_hashes, message_key, op_link_key, op_number_key, space_bounds, AccountStore,
+    ForkPointStore, GroupStateEntries, GroupStateStore, GroupStateWrite, MediaCounterStore,
+    MembershipSlot, MembershipStore, MessageLog, OpLinkStore, ProfileStore, RelayMark,
+    RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch,
 };
 
 /// In-memory implementation of every persistence trait, for tests.
@@ -43,12 +35,9 @@ pub struct MemoryStore {
     membership: BTreeMap<Vec<u8>, Vec<u8>>,
     /// Keyed by the same `op_link_key` as `RedbStore`.
     op_links: BTreeMap<Vec<u8>, Vec<u8>>,
-<<<<<<< HEAD
     /// Keyed by the same `fork_point_key` as `RedbStore`.
     fork_points: BTreeMap<Vec<u8>, Vec<u8>>,
-=======
     op_numbers: BTreeMap<Vec<u8>, (DeviceId, u64)>,
->>>>>>> origin/main
 }
 
 impl MemoryStore {

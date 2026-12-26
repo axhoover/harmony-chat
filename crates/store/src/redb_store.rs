@@ -17,20 +17,14 @@ use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition, Wr
 
 use crate::error::{backend, serialization};
 use crate::{
-<<<<<<< HEAD
     blob_ref_key, decode_message, expiry_index_key, feed_channel, fork_point_epoch, fork_point_key,
     group_entry_key, id_index_key, is_space_meta, line_index_key, media_counter_key,
-    membership_key, membership_space, message_blob_hashes, message_key, op_link_key, space_bounds,
-    space_from_str, space_prefix, space_str, target_index_key, AccountStore, ForkPointStore,
-=======
-    blob_ref_key, decode_message, expiry_index_key, feed_channel, group_entry_key, id_index_key,
-    is_space_meta, line_index_key, media_counter_key, membership_key, membership_space,
-    message_blob_hashes, message_key, op_link_key, op_number_key, op_number_value, parse_op_number,
-    space_bounds, space_from_str, space_prefix, space_str, target_index_key, AccountStore,
->>>>>>> origin/main
-    GroupStateEntries, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipSlot,
-    MembershipStore, MessageLog, OpLinkStore, ProfileStore, RelayMark, RelayMarkStore,
-    SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
+    membership_key, membership_space, message_blob_hashes, message_key, op_link_key, op_number_key,
+    op_number_value, parse_op_number, space_bounds, space_from_str, space_prefix, space_str,
+    target_index_key, AccountStore, ForkPointStore, GroupStateEntries, GroupStateStore,
+    GroupStateWrite, MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, OpLinkStore,
+    ProfileStore, RelayMark, RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError,
+    WriteBatch, EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -182,16 +176,13 @@ const MEMBERSHIP: TableDefinition<&[u8], &[u8]> = TableDefinition::new("membersh
 /// Each numbered op's link (`OpLinkStore`), keyed `space ‖ device ‖ seq BE`.
 /// Created on open, so an older database simply starts with none.
 const OP_LINKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("op_links");
-<<<<<<< HEAD
 /// Each space's fork points (`ForkPointStore`), keyed `space ‖ epoch BE`.
 /// Created on open, so an older database simply starts with none.
 const FORK_POINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("fork_points");
-=======
 /// `space ‖ message id` → `device ‖ seq`: the number of each numbered op
 /// (rule R17). A new table, created on open, so no schema bump: an op with no
 /// entry is judged by its Lamport time, as before.
 const OP_NUMBERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("op_numbers");
->>>>>>> origin/main
 
 /// A durable store backed by a single redb database file. Implements every
 /// persistence trait over distinct tables in that file.
@@ -258,11 +249,8 @@ impl RedbStore {
             txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
             txn.open_table(MEMBERSHIP).map_err(backend)?;
             txn.open_table(OP_LINKS).map_err(backend)?;
-<<<<<<< HEAD
             txn.open_table(FORK_POINTS).map_err(backend)?;
-=======
             txn.open_table(OP_NUMBERS).map_err(backend)?;
->>>>>>> origin/main
             txn.open_table(EXPIRY_INDEX).map_err(backend)?;
             txn.open_table(MESSAGE_IDS).map_err(backend)?;
             txn.open_table(TARGETS).map_err(backend)?;

@@ -777,15 +777,12 @@ pub struct Engine<S> {
     delivery: HashMap<SpaceId, delivery::SpaceDelivery>,
     /// Repair from any member's copy (rule R16), per space; memory only.
     repair: HashMap<SpaceId, repair::SpaceRepair>,
-<<<<<<< HEAD
     /// When fork points were last pruned by age (rule R18).
     fork_pruned_ms: Option<u64>,
     /// When a revive at a fork point last failed, per space (R18, rate limit).
     fork_tried: HashMap<SpaceId, u64>,
-=======
     /// Per space, each channel's read mark (rule R17), loaded on first use.
     read_marks: HashMap<SpaceId, BTreeMap<ChannelId, harmony_core_types::ReadMark>>,
->>>>>>> origin/main
     config: EngineConfig,
 }
 
@@ -962,12 +959,9 @@ impl<S: EngineStore> Engine<S> {
             direct_rt: direct::DirectRuntime::default(),
             delivery: HashMap::new(),
             repair: HashMap::new(),
-<<<<<<< HEAD
             fork_pruned_ms: None,
             fork_tried: HashMap::new(),
-=======
             read_marks: HashMap::new(),
->>>>>>> origin/main
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified
