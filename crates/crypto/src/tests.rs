@@ -140,7 +140,7 @@ fn removed_member_cannot_decrypt_subsequent_message() {
         .process_incoming(&commit)
         .expect("b processes removal")
     {
-        Incoming::MembershipChanged { committer } => assert_eq!(committer, a.identity),
+        Incoming::MembershipChanged { committer, .. } => assert_eq!(committer, a.identity),
         other => panic!("expected membership change, got {other:?}"),
     }
 
@@ -197,7 +197,7 @@ fn concurrent_commits_detected_not_corrupting() {
         .process_incoming(&commit_a)
         .expect("c applies a's commit")
     {
-        Incoming::MembershipChanged { committer } => assert_eq!(committer, a.identity),
+        Incoming::MembershipChanged { committer, .. } => assert_eq!(committer, a.identity),
         other => panic!("expected membership change on winning branch, got {other:?}"),
     }
 

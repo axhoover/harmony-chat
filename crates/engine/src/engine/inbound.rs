@@ -396,7 +396,7 @@ impl<S: EngineStore> Engine<S> {
                         sender_device,
                         epoch,
                     },
-                    Ok(Incoming::MembershipChanged { committer }) => {
+                    Ok(Incoming::MembershipChanged { committer, .. }) => {
                         LiveAction::Applied { committer }
                     }
                     Ok(Incoming::Conflict {

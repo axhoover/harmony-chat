@@ -293,3 +293,41 @@ fn a_removed_member_cannot_undo_its_removal_with_an_old_commit() {
         "no run where Bob's commit had the smaller hash (1 in 65536)"
     );
 }
+
+/// Security review of PR 86: Alice removes Carol while Bob, still a member,
+/// refreshes his keys in the same epoch and keeps his own commit. Bob's commit
+/// reaches Alice late with the smaller hash. A rollback would put Carol back
+/// (Bob could also grind such a commit on purpose), so Alice keeps the removal:
+/// a rollback never undoes a change of members, roles or settings.
+#[test]
+fn a_member_cannot_roll_back_someone_elses_removal() {
+    let ch = space();
+    let mut meaningful = false;
+    for _ in 0..16 {
+        let (mut a, mut b, mut c) = (node("alice"), node("bob"), node("carol"));
+        let mut now = 1_000;
+        found(&mut a, &mut [&mut b, &mut c], &mut now);
+
+        let bobs_step = b.engine.self_update(&ch, now).unwrap();
+        let bobs = commit_bytes(&bobs_step);
+        let removal = a.engine.remove_member(&ch, &c.id, now).unwrap();
+        let alices = commit_bytes(&removal);
+        now += 2_000;
+        a.engine.tick(now).unwrap();
+        b.engine.tick(now).unwrap();
+        assert!(!a.engine.is_member(&ch, &c.id));
+        assert!(!same_group(&a, &b), "the two sides are split");
+
+        now += 100;
+        hand(&bobs, &mut a, &b.id, now);
+        assert!(!a.engine.is_member(&ch, &c.id), "Carol is back for Alice");
+        if hash(&bobs) < hash(&alices) {
+            meaningful = true;
+            break;
+        }
+    }
+    assert!(
+        meaningful,
+        "no run where Bob's commit had the smaller hash (1 in 65536)"
+    );
+}

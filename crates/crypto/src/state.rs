@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use harmony_core_types::{IdentityId, SpaceId};
+use harmony_core_types::{IdentityId, SignatureKey, SpaceId};
 use openmls::prelude::{GroupId, MlsGroup, OpenMlsProvider};
 
 use crate::error::CryptoError;
@@ -160,7 +160,7 @@ impl SpaceGroup {
         entries: StateEntries,
         guard: ContextGuard,
         commit: &[u8],
-    ) -> Result<(Self, IdentityId), CryptoError> {
+    ) -> Result<(Self, IdentityId, SignatureKey), CryptoError> {
         let mut group = Self::load_state(space, entries)?;
         group.persisted = None;
         group.set_context_guard(guard);
@@ -168,7 +168,10 @@ impl SpaceGroup {
             group.discard_pending_commit()?;
         }
         match group.process_incoming(commit)? {
-            Incoming::MembershipChanged { committer } => Ok((group, committer)),
+            Incoming::MembershipChanged {
+                committer,
+                committer_device,
+            } => Ok((group, committer, committer_device)),
             Incoming::Application { .. } | Incoming::Conflict { .. } => Err(CryptoError::Mls(
                 "a fork point can only be left by a commit".into(),
             )),

@@ -57,6 +57,9 @@ pub enum Incoming {
     MembershipChanged {
         /// The authenticated committer's account.
         committer: IdentityId,
+        /// The committing device's signature key (its leaf in the epoch the
+        /// commit was made in).
+        committer_device: SignatureKey,
     },
     /// A foreign Commit arrived for the SAME epoch while our OWN Commit is still
     /// pending: a concurrent-commit collision. We do NOT apply the foreign Commit
@@ -1166,6 +1169,28 @@ impl SpaceGroup {
         )
     }
 
+    /// Whether the commit that started this epoch changed who is in the group
+    /// (any leaf added or removed: the set of leaf signature keys differs) or
+    /// the space context (roles, bans, invites, settings). `None` when the
+    /// previous epoch is not kept. A commit that changed neither (a self-update)
+    /// is the only kind docs/sync-model.md R18 may roll back.
+    pub fn last_commit_changed_roster_or_context(&self) -> Option<bool> {
+        let previous = self.previous.as_ref()?;
+        let keys = |group: &MlsGroup| -> BTreeSet<Vec<u8>> {
+            group.members().map(|m| m.signature_key).collect()
+        };
+        let context = |group: &MlsGroup| -> Option<Vec<u8>> {
+            group
+                .extensions()
+                .unknown(SPACE_CONTEXT_EXTENSION)
+                .map(|u| u.0.clone())
+        };
+        Some(
+            keys(&previous.group) != keys(&self.group)
+                || context(&previous.group) != context(&self.group),
+        )
+    }
+
     /// The kept previous epoch (D1), for [`Self::previous_state_entries`].
     pub(crate) fn previous_epoch(&self) -> Option<&PreviousEpoch> {
         self.previous.as_deref()
@@ -1385,6 +1410,7 @@ impl SpaceGroup {
                     .map_err(CryptoError::mls)?;
                 Ok(Incoming::MembershipChanged {
                     committer: originator,
+                    committer_device: device.device_key.clone(),
                 })
             }
             // We only ever emit full Commits; a bare proposal is unexpected. Don't

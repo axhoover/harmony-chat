@@ -8,23 +8,30 @@
 //! Every device now keeps a FORK POINT for each of its last
 //! [`FORK_KEEP_EPOCHS`] epochs: the group's state as that epoch began, and the
 //! commit it left the epoch by. When a commit for one of those epochs arrives
-//! that is NOT the one we left it by, the device revives the fork point, checks
-//! the commit there exactly like a live one (it must authenticate in that epoch,
-//! so a commit of another branch, or a forgery, is refused), and decides which
-//! of the two commits wins the epoch ([`fork_winner`]): one that removes the
-//! other's author beats it, else the smaller hash, the tie-break every member
-//! already uses inside the settle window. If the new commit wins, the device
-//! switches to it: it continues from the fork point plus that commit, forgets the
-//! epochs after the fork point, hands back the intents of its own abandoned
-//! commits ([`EngineEvent::CommitRejected`], as for a commit that lost its
-//! epoch), and re-dates the ops it sent on the abandoned side so the
-//! acknowledgements of the winning side make it resend them (D4). Commits of the
-//! winning side that follow arrive by catch-up and apply normally.
+//! that is NOT the one we left it by and has the smaller hash (the tie-break
+//! every member already uses inside the settle window, [`fork_winner`]), the
+//! device revives the fork point and checks the commit there exactly like a live
+//! one (it must authenticate in that epoch, so a commit of another branch, or a
+//! forgery, is refused). If it passes, the device switches to it: it continues
+//! from the fork point plus that commit, forgets the epochs after the fork
+//! point, hands back the intents of its own abandoned commits
+//! ([`EngineEvent::CommitRejected`], as for a commit that lost its epoch), and
+//! re-dates the ops it sent on the abandoned side so the acknowledgements of the
+//! winning side make it resend them (D4). Commits of the winning side that
+//! follow arrive by catch-up and apply normally.
 //!
-//! A removed member must not be able to undo its removal by forging an old
-//! commit with a small hash: a commit whose author is not seated in our current
-//! epoch, or is banned in our current context, never wins (the author removed it
-//! on our side, so either our side is right or the author is gone).
+//! # What a rollback may undo (security review of PR 86)
+//! Any seated member holds an old epoch's keys and can make a commit for it,
+//! grinding its hash below the real one. So a rollback must never undo anything
+//! but key refreshes: it is refused unless EVERY commit it abandons (the one we
+//! left the fork epoch by and each one after it) changed neither the group's
+//! leaves nor the space context ([`ForkPoint::changed`]). Kicks, bans, role
+//! changes, revocations, adds, ownership transfers and deletions therefore stand;
+//! a split that involves one stays split (a documented residual). The winning
+//! commit must also come from a device that still has a leaf in our current epoch
+//! and is still valid (not revoked), from an account not banned now, and the
+//! relay folder's pick (D2) is never overturned. The winning commit itself is
+//! judged at the fork epoch, whose context is then the current one.
 
 use harmony_crypto::StateEntries;
 
@@ -50,8 +57,9 @@ pub(super) struct ForkPoint {
     pub(super) left_by: [u8; 32],
     /// That commit's authenticated author.
     pub(super) author: IdentityId,
-    /// The accounts that commit removed (seated before, not after).
-    pub(super) removed: Vec<IdentityId>,
+    /// That commit changed the group's leaves or the space context (anything
+    /// but a key refresh): a rollback past it is refused.
+    pub(super) changed: bool,
     /// What the commit was for, when it was ours: handed back if we abandon it.
     pub(super) own: Option<CommitIntent>,
     /// The relay folder sequenced this space's commits when we left the epoch
@@ -76,27 +84,18 @@ impl ForkPoint {
     }
 }
 
-/// Which of two authentic commits for the same epoch wins it (R18). `ours` is
-/// the commit we left the epoch by, `theirs` the one that just arrived. A commit
-/// that removes the other's author wins (the removal and the removed member's
-/// own change raced; the removal must stand on both sides); otherwise, and when
-/// each removes the other's author, the smaller hash wins, as in the settle
-/// window ([`harmony_relay::winner`]). Every device that holds both commits
-/// picks the same one.
-pub(super) fn fork_winner(
-    ours: (&CommitId, &IdentityId, &[IdentityId]),
-    theirs: (&CommitId, &IdentityId, &[IdentityId]),
-) -> bool {
-    let (our_hash, our_author, our_removed) = ours;
-    let (their_hash, their_author, their_removed) = theirs;
-    let theirs_removes_ours = their_removed.contains(our_author);
-    let ours_removes_theirs = our_removed.contains(their_author);
-    match (theirs_removes_ours, ours_removes_theirs) {
-        (true, false) => true,
-        (false, true) => false,
-        _ => their_hash < our_hash,
-    }
+/// Whether `theirs` wins an epoch we left by `ours` (R18): the smaller hash,
+/// as in the settle window ([`harmony_relay::winner`]), so a late commit is
+/// judged by the same rule as a timely one and every device holding both picks
+/// the same.
+pub(super) fn fork_winner(ours: &CommitId, theirs: &CommitId) -> bool {
+    theirs < ours
 }
+
+/// After a revive at the fork point failed, wait this long before reviving
+/// again for the same space: a revive loads a whole group state, and anyone on
+/// the topic can send a frame that looks like an old commit.
+pub(super) const FORK_RETRY_MS: u64 = 2_000;
 
 impl<S: EngineStore> Engine<S> {
     /// Keep a fork point for the epoch the commit `commit` (by `author`) just
@@ -112,6 +111,10 @@ impl<S: EngineStore> Engine<S> {
         own: Option<CommitIntent>,
         now_ms: u64,
     ) -> Result<(), EngineError> {
+        // A deleted space keeps no history and no old keys.
+        if self.deleted.contains_key(space) {
+            return Ok(());
+        }
         let Some(SpaceEntry::Active(active)) = self.spaces.get(space) else {
             return Ok(());
         };
@@ -122,18 +125,15 @@ impl<S: EngineStore> Engine<S> {
         if epoch.checked_add(1) != Some(current) {
             return Ok(());
         }
-        let now_members: BTreeSet<IdentityId> = active.group.members().into_iter().collect();
-        let removed = active
+        // Unknown counts as a change: never roll back past what we cannot judge.
+        let changed = active
             .group
-            .previous_members()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|account| !now_members.contains(account))
-            .collect();
+            .last_commit_changed_roster_or_context()
+            .unwrap_or(true);
         let point = ForkPoint {
             left_by: *CommitId::of(commit).as_bytes(),
             author,
-            removed,
+            changed,
             own,
             by_folder: self.sequenced.contains(space),
             entries,
@@ -189,7 +189,7 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         };
         let epoch = meta.epoch;
-        if epoch >= current {
+        if epoch >= current || self.deleted.contains_key(space) {
             ignore(step, "");
             return Ok(());
         }
@@ -208,6 +208,10 @@ impl<S: EngineStore> Engine<S> {
         if theirs == ours {
             return Ok(());
         }
+        if !fork_winner(&ours, &theirs) {
+            ignore(step, " (the commit we took wins its epoch)");
+            return Ok(());
+        }
         if point.by_folder {
             ignore(step, " (the relay folder picked the commit we took)");
             return Ok(());
@@ -216,9 +220,26 @@ impl<S: EngineStore> Engine<S> {
             ignore(step, " (its fork point is too old to heal a split)");
             return Ok(());
         }
+        // Everything a switch would abandon must be a key refresh, and we must
+        // know it for every epoch from the fork point on.
+        if !self.only_key_refreshes_since(space, epoch, current)? {
+            ignore(
+                step,
+                " (it would undo a change of members, roles or settings made since)",
+            );
+            return Ok(());
+        }
+        if self
+            .fork_tried
+            .get(space)
+            .is_some_and(|at| now_ms.saturating_sub(*at) < FORK_RETRY_MS)
+        {
+            ignore(step, " (a revive failed moments ago)");
+            return Ok(());
+        }
         // Judge it in the epoch it was made for, with every check a live commit
         // gets. A commit of another branch fails here (its membership tag).
-        let (candidate, author) = match SpaceGroup::fork_from(
+        let (candidate, author, device) = match SpaceGroup::fork_from(
             space,
             point.entries.clone(),
             super::space_context::context_guard,
@@ -226,36 +247,50 @@ impl<S: EngineStore> Engine<S> {
         ) {
             Ok(applied) => applied,
             Err(_) => {
+                self.fork_tried.insert(space.clone(), now_ms);
                 ignore(step, " (it does not apply at its epoch)");
                 return Ok(());
             }
         };
-        let before = candidate.previous_members().unwrap_or_default();
-        let after: BTreeSet<IdentityId> = candidate.members().into_iter().collect();
-        let their_removed: Vec<IdentityId> = before.difference(&after).cloned().collect();
-        if !fork_winner(
-            (&ours, &point.author, &point.removed),
-            (&theirs, &author, &their_removed),
-        ) {
-            ignore(step, " (the commit we took wins its epoch)");
-            return Ok(());
-        }
-        // A removed or banned member must not undo its removal this way.
+        // Its device must still be seated here and valid, and its account not
+        // banned: a removed, revoked or banned device never takes us back.
         let banned = self
             .space_context(space)
             .is_some_and(|context| context.is_banned(&author));
         let seated = matches!(
             self.spaces.get(space),
-            Some(SpaceEntry::Active(a)) if a.group.is_member(&author)
+            Some(SpaceEntry::Active(a)) if a.group.has_device(&device)
         );
-        if banned || !seated {
+        if banned || !seated || !self.device_is_valid(&author, &device) {
             ignore(
                 step,
-                " (it would win its epoch, but its author has since been removed here)",
+                " (it would win its epoch, but its device has since been removed here)",
             );
             return Ok(());
         }
         self.switch_to_fork(space, epoch, at_ms, commit, author, candidate, now_ms, step)
+    }
+
+    /// Whether every epoch from `epoch` up to `current` has a fork point and
+    /// was left by a commit that changed neither the leaves nor the context.
+    fn only_key_refreshes_since(
+        &self,
+        space: &SpaceId,
+        epoch: u64,
+        current: u64,
+    ) -> Result<bool, EngineError> {
+        for e in epoch..current {
+            let point = self
+                .store
+                .load_fork_point(space, e)?
+                .as_deref()
+                .and_then(ForkPoint::decode);
+            match point {
+                Some((_, point)) if !point.changed => {}
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// Continue `space` from the fork point of `epoch` plus the winning
@@ -310,19 +345,12 @@ impl<S: EngineStore> Engine<S> {
         }
         // The fork point stays; it is now left by the winner.
         if let Some(mut point) = kept {
-            let after: BTreeSet<IdentityId> = match self.spaces.get(space) {
-                Some(SpaceEntry::Active(a)) => a.group.members().into_iter().collect(),
-                _ => BTreeSet::new(),
-            };
-            point.removed = match self.spaces.get(space) {
+            point.changed = match self.spaces.get(space) {
                 Some(SpaceEntry::Active(a)) => a
                     .group
-                    .previous_members()
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|account| !after.contains(account))
-                    .collect(),
-                _ => Vec::new(),
+                    .last_commit_changed_roster_or_context()
+                    .unwrap_or(true),
+                _ => true,
             };
             point.left_by = *CommitId::of(&commit).as_bytes();
             point.author = author.clone();
@@ -330,6 +358,7 @@ impl<S: EngineStore> Engine<S> {
             self.store
                 .save_fork_point(space, epoch, &point.encode(at_ms)?)?;
         }
+        self.fork_tried.remove(space);
         // Epochs seen on the side we left mean nothing here.
         self.witnessed_epoch.remove(space);
         self.witnessed_at.remove(space);
@@ -338,6 +367,16 @@ impl<S: EngineStore> Engine<S> {
         self.rebase_sent_after_fork(space, epoch, now_epoch)?;
         self.observe_commit(space, now_ms, commit)?;
         self.persist_group(space)?;
+        // The winning commit removed us (a kick that raced a key refresh).
+        if self.removed_us(space, &author, step)? {
+            for intent in intents {
+                step.events.push(EngineEvent::CommitRejected {
+                    space: space.clone(),
+                    intent,
+                });
+            }
+            return Ok(());
+        }
         self.epoch_advanced(space, step)?;
         step.events.push(EngineEvent::Warning(format!(
             "channel {space:?} had split at epoch {epoch}: left our side (epoch {left}) \
@@ -374,27 +413,11 @@ mod tests {
     }
 
     #[test]
-    fn the_smaller_hash_wins_when_neither_removes_the_other() {
+    fn the_smaller_hash_wins() {
         let (a, b) = (CommitId([1; 32]), CommitId([2; 32]));
-        assert!(fork_winner((&b, &id(1), &[]), (&a, &id(2), &[])));
-        assert!(!fork_winner((&a, &id(1), &[]), (&b, &id(2), &[])));
-    }
-
-    #[test]
-    fn a_removal_beats_the_removed_members_own_commit_whatever_the_hashes() {
-        let (small, big) = (CommitId([1; 32]), CommitId([2; 32]));
-        // Ours (big) removed their author: theirs never wins.
-        assert!(!fork_winner(
-            (&big, &id(1), &[id(2)]),
-            (&small, &id(2), &[])
-        ));
-        // Theirs (big) removed our author: theirs wins.
-        assert!(fork_winner((&small, &id(1), &[]), (&big, &id(2), &[id(1)])));
-        // Each removed the other: back to the hash.
-        assert!(fork_winner(
-            (&big, &id(1), &[id(2)]),
-            (&small, &id(2), &[id(1)])
-        ));
+        assert!(fork_winner(&b, &a));
+        assert!(!fork_winner(&a, &b));
+        assert!(!fork_winner(&a, &a));
     }
 
     #[test]
@@ -402,7 +425,7 @@ mod tests {
         let point = ForkPoint {
             left_by: [7; 32],
             author: id(3),
-            removed: vec![id(4)],
+            changed: true,
             own: Some(CommitIntent::SelfUpdate),
             by_folder: true,
             entries: vec![(vec![1], vec![2, 3])],
@@ -410,7 +433,7 @@ mod tests {
         let (at, back) = ForkPoint::decode(&point.encode(42).unwrap()).unwrap();
         assert_eq!(at, 42);
         assert_eq!(back.left_by, [7; 32]);
-        assert_eq!(back.removed, vec![id(4)]);
+        assert!(back.changed);
         assert_eq!(back.own, Some(CommitIntent::SelfUpdate));
         assert!(back.by_folder);
         assert_eq!(back.entries, vec![(vec![1], vec![2, 3])]);

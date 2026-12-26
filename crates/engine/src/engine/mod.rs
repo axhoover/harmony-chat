@@ -776,6 +776,8 @@ pub struct Engine<S> {
     repair: HashMap<SpaceId, repair::SpaceRepair>,
     /// When fork points were last pruned by age (rule R18).
     fork_pruned_ms: Option<u64>,
+    /// When a revive at a fork point last failed, per space (R18, rate limit).
+    fork_tried: HashMap<SpaceId, u64>,
     config: EngineConfig,
 }
 
@@ -953,6 +955,7 @@ impl<S: EngineStore> Engine<S> {
             delivery: HashMap::new(),
             repair: HashMap::new(),
             fork_pruned_ms: None,
+            fork_tried: HashMap::new(),
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified

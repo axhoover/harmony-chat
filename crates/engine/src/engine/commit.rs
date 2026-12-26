@@ -327,7 +327,7 @@ impl<S: EngineStore> Engine<S> {
                 _ => return Ok(()),
             };
             match result {
-                Ok(Incoming::MembershipChanged { committer }) => {
+                Ok(Incoming::MembershipChanged { committer, .. }) => {
                     applied = Some((committer, candidate));
                     break;
                 }
@@ -461,6 +461,7 @@ impl<S: EngineStore> Engine<S> {
         if self.deleted.contains_key(space) {
             self.store.clear_space(space)?;
             self.store.delete_op_links(space)?;
+            self.store.delete_fork_points(space)?;
             self.pending_sends.remove(space);
         }
         Ok(())
