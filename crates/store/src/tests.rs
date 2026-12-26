@@ -1790,3 +1790,50 @@ fn a_fresh_store_answers_window_reads_before_any_write() {
     let ch = space();
     assert!(store.space_meta(&ch).expect("space meta").is_empty());
 }
+
+/// Op links (rule R16) survive a reopen, are kept per space, device and number,
+/// and leaving a space deletes only that space's links.
+#[test]
+fn op_links_survive_reopen_and_are_deleted_per_space() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    let (a, b) = (SpaceId([1; 32]), SpaceId([2; 32]));
+    let (d1, d2) = (
+        harmony_core_types::DeviceId([7; 16]),
+        harmony_core_types::DeviceId([8; 16]),
+    );
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        store.save_op_link(&a, &d1, 1, b"a-1-1").expect("save");
+        store.save_op_link(&a, &d1, 2, b"a-1-2").expect("save");
+        store.save_op_link(&a, &d2, 1, b"a-2-1").expect("save");
+        store.save_op_link(&b, &d1, 1, b"b-1-1").expect("save");
+    }
+    let mut store = RedbStore::open(&path).expect("reopen");
+    assert_eq!(
+        store.load_op_link(&a, &d1, 2).expect("load").as_deref(),
+        Some(&b"a-1-2"[..])
+    );
+    assert_eq!(
+        store.load_op_link(&a, &d2, 1).expect("load").as_deref(),
+        Some(&b"a-2-1"[..])
+    );
+    assert_eq!(store.load_op_link(&a, &d2, 2).expect("load"), None);
+    store.delete_op_links(&a).expect("delete");
+    assert_eq!(store.load_op_link(&a, &d1, 1).expect("load"), None);
+    assert_eq!(store.load_op_link(&a, &d2, 1).expect("load"), None);
+    assert_eq!(
+        store.load_op_link(&b, &d1, 1).expect("load").as_deref(),
+        Some(&b"b-1-1"[..])
+    );
+
+    let mut memory = MemoryStore::new();
+    memory.save_op_link(&a, &d1, 1, b"x").expect("save");
+    memory.save_op_link(&b, &d1, 1, b"y").expect("save");
+    memory.delete_op_links(&a).expect("delete");
+    assert_eq!(memory.load_op_link(&a, &d1, 1).expect("load"), None);
+    assert_eq!(
+        memory.load_op_link(&b, &d1, 1).expect("load").as_deref(),
+        Some(&b"y"[..])
+    );
+}

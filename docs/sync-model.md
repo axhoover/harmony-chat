@@ -65,7 +65,8 @@ A carrier is any path by which state moves between devices.
 | Newcomer state bundle | space-state ops plus the newest 500 ops | the admitting member only | one-shot, at join |
 | Link history | the whole log | the linking device | one-shot, at link |
 | Direct-message route | conversation frames | the conversation's group, carried by route spaces | 14 days, 8 MiB per space |
-| Signal lane | member state, typing, watching, media reach | leaf signature, epoch e or e − 1 | none (repeated) |
+| Signal lane | member state, typing, watching, media reach, acknowledgements | leaf signature, epoch e or e − 1 | none (repeated) |
+| Repair from a member's copy (R16) | ops in an inner gap, from any member's log, over the signal lane | the author's link in the next op (MLS), not the member serving it | the serving member's log |
 | Blob fetch | file, avatar, emoji and icon bytes | BLAKE3 hash | while referenced |
 | Relay file buffer | file bytes in sealed chunks | BLAKE3 hash | budget, oldest first |
 | Profile pull | one profile record | account signature | none |
@@ -101,7 +102,7 @@ missed in every configuration where the data comes by another.
 | Datum | Who may write | Carriers | Merge rule | Status |
 |---|---|---|---|---|
 | Commits and space context | committer, checked by every member (`authorize_commit`, `authorize_context_change`) | gossip, peer buffer (durable), relay folder, Welcome | one chain; while the relay works its folder alone decides: min-hash within its window (D2); otherwise two-way race by BLAKE3 min-hash (`relay::winner`) | 3 or more racing commits and a late lower hash fork without a relay (F8, DEFERRED #6); members that cannot reach a working relay still follow gossip (F9 residual) |
-| Chat ops: posts, polls, votes, pins | author account, gated by roles at e(o) | gossip, peer buffer, relay folder, bundle, link history, DM route | grow-only set; fold by key(o) | numbered per device (D4): a receiver sees a gap and asks for catch-up, and the author resends an op a device's acknowledgement lacks, under the current epoch; still lost once its author has given up (5 resends, 3 days) and no holder can serve it (F10) |
+| Chat ops: posts, polls, votes, pins | author account, gated by roles at e(o) | gossip, peer buffer, relay folder, bundle, link history, DM route, repair | grow-only set; fold by key(o) | numbered and linked per device (D4): a receiver sees a gap and asks for catch-up, the author resends an op a device's acknowledgement lacks, under the current epoch, and any member that holds an op in an inner gap serves it from its log, checked against the next op's link (R16); still lost when the missed op is the author's newest and the author has given up, or when no holder is reachable (F10 residual) |
 | Edits, deletes, moderation | target's author, or a higher-ranked moderator | as chat ops | newest edit by key wins; delete permanent, in either order | sound (permutation-tested) |
 | Reactions | reactor | as chat ops | newest op per (target, emoji, reactor) | sound |
 | Space-state ops: channels, emoji, pins, policy | per permission | as chat ops, always in the bundle | per-kind folds | sound |
@@ -127,7 +128,7 @@ missed in every configuration where the data comes by another.
 
 ## 4. Which carrier triggers which follow-up
 
-The same op can arrive by six carriers. A follow-up that is driven from the log (the
+The same op can arrive by seven carriers. A follow-up that is driven from the log (the
 "any carrier" column) cannot miss one.
 
 | Follow-up | How it is triggered | Covers |
@@ -140,6 +141,8 @@ The same op can arrive by six carriers. A follow-up that is driven from the log 
 | Join or leave a space the person joined or left on another device | `loop_state/linked_spaces.rs`: the fold of the note to self, at start, every 15 s, and at once when a personal entry lands | any carrier of the note to self |
 | Dial a call member | `loop_state/reach.rs`: on a roster change, on every reach beat, and every 10 s for a call member we have no media connection to | signal lane, learned peers, gossip neighbours |
 | Ask for ops a device numbered and we lack (D4) | `Engine::note_op_received` (a gap in a device's numbers, on any carrier that decrypts the op) and `on_ack_beat` (the device's own acknowledgement shows a tail), at most every 10 s per space | any carrier |
+| Ask a member for ops in an inner gap (R16) | `Engine::repair_tick`, from every tick: an inner gap in a device's numbers above its floor, whose next op we hold with a link, asked of one member whose acknowledgement holds it (rotating), at most every 30 s per space and 16 ops per ask | any carrier (the gap and the link are recorded on every carrier that decrypts an op) |
+| Serve ops a member asked for (R16) | `Engine::on_repair_ask`: ops of the range we hold, from our log, newest first, one per signal, only ops sent once every current member was seated; at most once per 5 s per asker | signal lane |
 | Resend our op a device lacks (D4) | `Engine::review_sent`, on every acknowledgement and every tick: a device whose acknowledgement, made 30 s or more after the send and at or past the op's epoch, lacks it | acknowledgements |
 | Learn that a space was deleted while away | `loop_state/deletion_query.rs`: every space we hold, 3 s after we first see it, then every 6 hours, asks up to 8 remembered peers | deletion query (a former member's tombstone) |
 
@@ -167,7 +170,7 @@ configuration that meets its fairness condition.
 | 3 | Relay folder | none; working; failing; replaced by a new link; relay-only mode on some members |
 | 4 | Receiver's membership at e(o) | member; joined later (newcomer); sibling linked later; sibling that joined or left the space on another device of the account (R12); removed; left; banned; removed, left or banned in the PARENT of a private channel |
 | 4b | Builds in one space | one version; an older build that reads only part of the space context (it never rewrites it, R11) |
-| 5 | Carrier that delivers first | gossip; catch-up; relay folder; bundle; link history; DM route |
+| 5 | Carrier that delivers first | gossip; catch-up; relay folder; bundle; link history; DM route; repair from a member's copy |
 | 6 | Concurrent commits at one epoch | 0; 1; 2; 3 or more; during a partition |
 | 7 | Op concurrent with a commit | no; yes, receiver applies the commit first; yes, op first |
 | 8 | Restart or crash | none; mid-commit; mid-batch; mid-fetch; mid-upload |
@@ -181,7 +184,9 @@ adds it here and checks every obligation against it.
 **Fairness.** Delivery cannot be promised unconditionally without a server:
 
 - **Φ for ops.** Some device that holds o is online at the same time as d within the
-  retention of a carrier that can still serve o, or a working relay folder holds o.
+  retention of a carrier that can still serve o, or a working relay folder holds o. For an
+  op in an inner gap (d holds a later op of the same device) any member that holds o in
+  its LOG can serve it, at any later time (R16).
 - **Φ_blob for files.** The devices that hold f (or the relay file buffer) and d are
   reachable together infinitely often while f is wanted.
 - **Agreement** needs no fairness for safety in the two-way race, and is not guaranteed for
@@ -201,8 +206,8 @@ adds it here and checks every obligation against it.
 | F7 | Person-level settings stay on one device | P8 | D3 | adopted |
 | F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | research | DEFERRED #6 |
 | F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | **fixed** while every member reaches the relay; a member that cannot still follows gossip |
-| F10 | No repair of history older than the peer buffer | P3 | D4 | gaps detected and author resends built; repair from any member's log next |
-| F11 | A receiver keeps the key of a skipped message only until it has read 5 newer ones from that sender (OpenMLS `out_of_order_tolerance`, left at its default of 5), so one lost frame followed by five live ones is undecryptable when catch-up brings it. Found by the simulator (docs/simulator.md) | P3 | D4 | **fixed** by the author's resend (a new MLS generation); the tolerance stays 5 |
+| F10 | No repair of history older than the peer buffer | P3 | D4, R16 | **fixed** for inner gaps: any member serves from its log, checked by links; a lost NEWEST op of a device that is gone for good, and history from before a device joined, stay out of reach |
+| F11 | OpenMLS keeps a sender's message key for only 4 newer messages from that sender (`out_of_order_tolerance` 5), so a frame lost on gossip and read later by catch-up or the relay folder, after 5 live ones, can never be decrypted. Found by the simulator (docs/simulator.md) | P3 | R2, R16 | kept at 5 on purpose: the author's resend under the current generation (R2) and repair from any member's copy (R16) deliver the op anyway. Measured for a window of 64 (PQ suite, two members): a message write grows from ~2.35 KB to ~2.65 KB with no loss, up to ~9.3 KB (vs ~2.8 KB) with every other frame lost and ~15.7 KB (vs ~3.2 KB) right after 64 lost in a row, per lossy sender, and the skipped keys would sit on disk until used (forward secrecy, RFC 9420 §9.2) |
 | L1 | One op stamped at the fixed Lamport cap pinned every receiver's engine-wide clock; their later ops were dropped by everyone, in every space | P3 | R7 | **fixed** |
 | L2 | A read mark over Lamport time misses ops that arrive late with a low time (offline posts) | P8 | D3 (per-device receipt order) | adopted, sync thread |
 | L3 | Roles survived a kick or a leave, so rejoining restored them | P2 | R9 | **fixed** |
@@ -342,6 +347,39 @@ adds it here and checks every obligation against it.
   drop the space locally while the others keep it (the owner could kick that member
   anyway; it is visible to the member as "deleted by" the owner).
 
+- **R16 Repair from any member's copy (D4).** Every numbered op carries, under MLS, the chain
+  value of its device's previous op (`KIND_LINKED_OP` = `LinkedOp { seq, prev, wire }`,
+  protocol 31; `op_chain` = BLAKE3 derive-key `"harmony op chain v1"` over the op's id, number
+  and own `prev`), and every holder records each op's link (id, `prev`, Lamport time,
+  author) durably (`OpLinkStore`, table `op_links`, deleted with the space; a new table, so
+  no schema bump). The Leave op is numbered and linked too, so a leaver's last op anchors
+  the rest. A device that holds op n + 1 of a device but misses ops below it (an INNER gap
+  above the device's floor; below its first held range it cannot tell missed ops from ops
+  sent before it joined) asks one member whose acknowledgement holds them
+  (`Signal::RepairAsk`, kind 9: at most 16 ops, every 30 s per space, holders and gaps
+  rotating). That member serves what it holds of the range from its log, newest first, one
+  op per signal (`Signal::RepairOp`, kind 10), stopping at the first it lacks. Anyone who
+  misses a served op takes it only if the op above it, which it holds, links to it: the
+  served op's id (recomputed from its bytes, so it binds author, space, time and content),
+  number and own link hash to that op's `prev`, its author is that op's author, and its
+  Lamport time is lower (so it fits under that op's epoch cap: a link is recorded only from
+  an op that passed its send epoch's cap, and a taken op is checked against the current
+  epoch's cap too). The member serving it
+  therefore cannot invent or change an op, and a taken op's own link checks the next one
+  down. A taken op passes the usual gates (expiry, erasure) and is judged by the CURRENT
+  roles, since its send epoch is unknown; an account banned now is refused. A served op is
+  sealed to the whole current epoch, so a member serves only ops whose send epoch (kept in
+  the link; unknown, so never served on, for an op it took by repair) is at or after the
+  epoch in which EVERY current roster device was seated (`DeliveryOut::joined`): a newcomer
+  can never pull history from before it joined, whatever the space's history policy
+  (security review of PR 84, 2026-12-26). Residuals: the
+  roles of the send epoch are not re-checked (an op its author was not allowed to send can
+  only be served by a member that kept it against the rule), and an author that equivocates
+  in its own links can show different members different versions of its own op. The
+  author's resend still goes first (asks start 30 s after a gap shows). The TLA+ `Delivery`
+  module does not model it: its safety rests on the hash chain, checked by unit tests
+  (`engine::repair`), and the end-to-end case is `tests/delivery.rs`.
+
 ### Adopted, not yet built
 
 - **D3 Person settings follow the person.** (Its carrier is built: R12.) Read marks, verified marks, declined
@@ -350,8 +388,6 @@ adds it here and checks every obligation against it.
   toggle keyed by (logical time, device), and a set with tombstones for verified marks,
   cleared on `AccountForked` and on root rotation. Theme, text size, audio devices,
   auto-watch and pane widths stay on the device.
-- **D4, next step.** Repair from any member's log (not only the author's resend), marked
-  "shared by X", for an op whose author is gone.
 
 ## 7. The TLA+ model
 

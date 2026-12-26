@@ -3,13 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use harmony_core_types::{IdentityId, Message, MessageId, ProfileRecord, SpaceId};
+use harmony_core_types::{DeviceId, IdentityId, Message, MessageId, ProfileRecord, SpaceId};
 
 use crate::{
     media_counter_key, membership_key, membership_space, message_blob_hashes, message_key,
-    space_bounds, AccountStore, GroupStateEntries, GroupStateStore, GroupStateWrite,
-    MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, ProfileStore, RelayMark,
-    RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch,
+    op_link_key, space_bounds, AccountStore, GroupStateEntries, GroupStateStore, GroupStateWrite,
+    MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, OpLinkStore, ProfileStore,
+    RelayMark, RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch,
 };
 
 /// In-memory implementation of every persistence trait, for tests.
@@ -32,6 +32,8 @@ pub struct MemoryStore {
     accounts: BTreeMap<[u8; 32], Vec<u8>>,
     /// Keyed by the same `membership_key` as `RedbStore`.
     membership: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// Keyed by the same `op_link_key` as `RedbStore`.
+    op_links: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
 impl MemoryStore {
@@ -268,6 +270,38 @@ impl MembershipStore for MemoryStore {
             .take_while(|(key, _)| key.first() == Some(&slot.tag()))
             .map(|(key, blob)| Ok((membership_space(key)?, blob.clone())))
             .collect()
+    }
+}
+
+impl OpLinkStore for MemoryStore {
+    fn save_op_link(
+        &mut self,
+        space: &SpaceId,
+        device: &DeviceId,
+        seq: u64,
+        blob: &[u8],
+    ) -> Result<(), StoreError> {
+        self.op_links
+            .insert(op_link_key(&space.0, &device.0, seq), blob.to_vec());
+        Ok(())
+    }
+
+    fn load_op_link(
+        &self,
+        space: &SpaceId,
+        device: &DeviceId,
+        seq: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
+            .op_links
+            .get(&op_link_key(&space.0, &device.0, seq))
+            .cloned())
+    }
+
+    fn delete_op_links(&mut self, space: &SpaceId) -> Result<(), StoreError> {
+        self.op_links
+            .retain(|key, _| key.get(..32) != Some(space.0.as_slice()));
+        Ok(())
     }
 }
 

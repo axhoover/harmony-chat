@@ -12,7 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::DeviceId;
+use crate::{DeviceId, IdentityId};
 
 /// Most disjoint ranges an [`OpRanges`] keeps. Past it the LOWEST range is
 /// forgotten: the oldest ops are the ones every other mechanism (the TTL, the
@@ -137,6 +137,65 @@ impl AckBeat {
     /// Whether the beat is within its caps and every range set is well formed.
     pub fn is_valid(&self) -> bool {
         self.held.len() <= MAX_ACK_DEVICES && self.held.iter().all(|h| h.held.is_valid())
+    }
+}
+
+/// Most ops one [`RepairAsk`] may ask for.
+pub const MAX_REPAIR_OPS: u64 = 16;
+
+/// Most bytes of one [`RepairOp`]'s encoded op (it rides one signal, whose
+/// body is capped at 4 KiB; a logged op's content is at most 3 KiB).
+pub const MAX_REPAIR_WIRE_BYTES: usize = 3_584;
+
+/// A request for ops a device missed, sent to ONE member whose acknowledgement
+/// says it holds them (repair from any member's copy, docs/sync-model.md D4
+/// and rule R16). Asks for `device`'s ops `from..below`; the requester already
+/// holds op `below`, whose link authenticates the answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairAsk {
+    /// The sender's wall-clock millis (a reorder tiebreak only).
+    pub sent_ms: u64,
+    /// The member asked to answer; everyone else ignores the ask.
+    pub holder: DeviceId,
+    /// The device whose ops are asked for.
+    pub device: DeviceId,
+    /// The lowest sequence number asked for.
+    pub from: u64,
+    /// One past the highest asked for: an op the requester holds.
+    pub below: u64,
+}
+
+impl RepairAsk {
+    /// Whether the ask names a non-empty range of at most [`MAX_REPAIR_OPS`].
+    pub fn is_valid(&self) -> bool {
+        self.from >= 1 && self.from < self.below && self.below - self.from <= MAX_REPAIR_OPS
+    }
+}
+
+/// One op served from a member's copy in answer to a [`RepairAsk`]. Anyone who
+/// misses it may take it, but only if it checks against an op they hold from
+/// the same device: that op's link (`prev`, carried under MLS by its author)
+/// must equal the chain value of this one, so a member serving it can neither
+/// invent nor change an op.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairOp {
+    /// The device that numbered the op.
+    pub device: DeviceId,
+    /// Its sequence number.
+    pub seq: u64,
+    /// The op's own link to the device's previous op (its chain value), as
+    /// the op carried it.
+    pub prev: Option<[u8; 32]>,
+    /// The op's author account (part of the op's id).
+    pub author: IdentityId,
+    /// The op as it travels (the engine's wire encoding).
+    pub wire: Vec<u8>,
+}
+
+impl RepairOp {
+    /// Whether the op is numbered and within its size cap.
+    pub fn is_valid(&self) -> bool {
+        self.seq >= 1 && self.wire.len() <= MAX_REPAIR_WIRE_BYTES
     }
 }
 

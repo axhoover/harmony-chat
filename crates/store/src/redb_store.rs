@@ -10,17 +10,20 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
-use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord, SpaceId};
+use harmony_core_types::{
+    ChannelId, DeviceId, IdentityId, Message, MessageId, ProfileRecord, SpaceId,
+};
 use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition, WriteTransaction};
 
 use crate::error::{backend, serialization};
 use crate::{
     blob_ref_key, decode_message, expiry_index_key, feed_channel, group_entry_key, id_index_key,
     is_space_meta, line_index_key, media_counter_key, membership_key, membership_space,
-    message_blob_hashes, message_key, space_bounds, space_from_str, space_prefix, space_str,
-    target_index_key, AccountStore, GroupStateEntries, GroupStateStore, GroupStateWrite,
-    MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, ProfileStore, RelayMark,
-    RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
+    message_blob_hashes, message_key, op_link_key, space_bounds, space_from_str, space_prefix,
+    space_str, target_index_key, AccountStore, GroupStateEntries, GroupStateStore, GroupStateWrite,
+    MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, OpLinkStore, ProfileStore,
+    RelayMark, RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch,
+    EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -169,6 +172,9 @@ const SPACE_TOPIC_KEYS: TableDefinition<&str, &[u8]> = TableDefinition::new("cha
 /// Per-space membership records ([`MembershipStore`]), keyed by
 /// [`membership_key`] = `[slot tag][space utf8]`; values are opaque blobs.
 const MEMBERSHIP: TableDefinition<&[u8], &[u8]> = TableDefinition::new("membership");
+/// Each numbered op's link (`OpLinkStore`), keyed `space ‖ device ‖ seq BE`.
+/// Created on open, so an older database simply starts with none.
+const OP_LINKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("op_links");
 
 /// A durable store backed by a single redb database file. Implements every
 /// persistence trait over distinct tables in that file.
@@ -234,6 +240,7 @@ impl RedbStore {
             txn.open_table(SPACE_PEERS).map_err(backend)?;
             txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
             txn.open_table(MEMBERSHIP).map_err(backend)?;
+            txn.open_table(OP_LINKS).map_err(backend)?;
             txn.open_table(EXPIRY_INDEX).map_err(backend)?;
             txn.open_table(MESSAGE_IDS).map_err(backend)?;
             txn.open_table(TARGETS).map_err(backend)?;
@@ -1027,6 +1034,57 @@ impl SpaceTopicStore for RedbStore {
             let mut table = txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
             table.remove(space_str(space).as_str()).map_err(backend)?;
             Ok(((), true))
+        })
+    }
+}
+
+impl OpLinkStore for RedbStore {
+    fn save_op_link(
+        &mut self,
+        space: &SpaceId,
+        device: &DeviceId,
+        seq: u64,
+        blob: &[u8],
+    ) -> Result<(), StoreError> {
+        let key = op_link_key(&space.0, &device.0, seq);
+        self.write(|txn| {
+            let mut table = txn.open_table(OP_LINKS).map_err(backend)?;
+            table.insert(key.as_slice(), blob).map_err(backend)?;
+            Ok(((), true))
+        })
+    }
+
+    fn load_op_link(
+        &self,
+        space: &SpaceId,
+        device: &DeviceId,
+        seq: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let key = op_link_key(&space.0, &device.0, seq);
+        with_read_txn!(self, |txn| {
+            let table = txn.open_table(OP_LINKS).map_err(backend)?;
+            let blob = table
+                .get(key.as_slice())
+                .map_err(backend)?
+                .map(|blob| blob.value().to_vec());
+            Ok(blob)
+        })
+    }
+
+    fn delete_op_links(&mut self, space: &SpaceId) -> Result<(), StoreError> {
+        let lo = op_link_key(&space.0, &[0; 16], 0);
+        let hi = op_link_key(&space.0, &[0xff; 16], u64::MAX);
+        self.write(|txn| {
+            let mut table = txn.open_table(OP_LINKS).map_err(backend)?;
+            let keys: Vec<Vec<u8>> = table
+                .range(lo.as_slice()..=hi.as_slice())
+                .map_err(backend)?
+                .map(|row| row.map(|(key, _)| key.value().to_vec()).map_err(backend))
+                .collect::<Result<_, _>>()?;
+            for key in &keys {
+                table.remove(key.as_slice()).map_err(backend)?;
+            }
+            Ok(((), !keys.is_empty()))
         })
     }
 }

@@ -3,7 +3,8 @@
 //! ```text
 //! frame    = FRAME_VERSION ‖ postcard(AppEnvelope { kind: u32, body: Vec<u8> })
 //! KIND_CHAT body = postcard(WireMessage { time, lifetime_ms, content_kind: u32, content_body })
-//! KIND_OP   body = postcard(NumberedOp { seq, wire: WireMessage })   (protocol 30)
+//! KIND_OP   body = postcard(NumberedOp { seq, wire: WireMessage })   (protocol 30, read only)
+//! KIND_LINKED_OP body = postcard(LinkedOp { seq, prev, wire })     (protocol 31)
 //! ```
 //!
 //! One path for every logged message: the content travels as a `(content_kind,
@@ -43,11 +44,54 @@ pub(super) const KIND_CHAT: u32 = 0; // body = postcard(WireMessage)
 pub(super) const KIND_PROFILE: u32 = 1; // body = postcard(ProfileRecord)
 pub(super) const KIND_ACCOUNT: u32 = 2; // body = postcard(AccountAnnounce)
 /// A logged op with its sender's per-device sequence number (protocol 30,
-/// docs/sync-model.md D4): body = postcard(NumberedOp). Every chat op is sent
-/// this way; a [`KIND_CHAT`] frame still decodes, unnumbered.
+/// docs/sync-model.md D4): body = postcard(NumberedOp). Read only since protocol
+/// 31 ([`KIND_LINKED_OP`]); a [`KIND_CHAT`] frame still decodes, unnumbered.
 pub(super) const KIND_OP: u32 = 8;
 
-/// A logged op as it travels since protocol 30: the [`WireMessage`] plus the
+/// A logged op with its sender's per-device sequence number AND its link to the
+/// device's previous op (protocol 31, docs/sync-model.md rule R16): body =
+/// postcard(LinkedOp). Every chat op is sent this way; [`KIND_OP`] and
+/// [`KIND_CHAT`] frames still decode (unlinked, and unnumbered).
+pub(super) const KIND_LINKED_OP: u32 = 9;
+
+/// A numbered op's place in its device's chain: its number and the chain value
+/// of the device's previous op ([`op_chain`]; `None` for the first op, or when
+/// the previous one is unknown to its sender).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct OpNumber {
+    pub(super) seq: u64,
+    pub(super) prev: Option<[u8; 32]>,
+}
+
+/// A logged op as it travels since protocol 31: [`NumberedOp`] plus `prev`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct LinkedOp {
+    pub(super) seq: u64,
+    pub(super) prev: Option<[u8; 32]>,
+    pub(super) wire: WireMessage,
+}
+
+/// The chain value of a device's op `seq` with id `id` whose own link is
+/// `prev`. A later op of the device carries this value as its `prev` under MLS,
+/// so whoever holds that later op can check an earlier op served by ANY member
+/// (repair, rule R16): the served op's id, number and own link must hash to it.
+pub(super) fn op_chain(id: &MessageId, seq: u64, prev: Option<&[u8; 32]>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_derive_key("harmony op chain v1");
+    hasher.update(&id.0);
+    hasher.update(&seq.to_be_bytes());
+    match prev {
+        Some(prev) => {
+            hasher.update(&[1]);
+            hasher.update(prev);
+        }
+        None => {
+            hasher.update(&[0]);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// A logged op as it travels in protocol 30: the [`WireMessage`] plus the
 /// sending DEVICE's own sequence number for it in this space (from 1), so every
 /// holder names the op the same way and a receiver sees a gap in a device's
 /// numbering. A resent op keeps its number.
@@ -229,11 +273,12 @@ pub(super) fn encode_payload(payload: &AppPayload) -> Result<Vec<u8>, EngineErro
     encode_numbered(payload, None)
 }
 
-/// [`encode_payload`], sending a chat message with `seq` (our per-device op
-/// number in the space) as a [`KIND_OP`] frame when one is given.
+/// [`encode_payload`], sending a chat message with its number and link (our
+/// per-device op number in the space) as a [`KIND_LINKED_OP`] frame when one is
+/// given.
 pub(super) fn encode_numbered(
     payload: &AppPayload,
-    seq: Option<u64>,
+    number: Option<OpNumber>,
 ) -> Result<Vec<u8>, EngineError> {
     let (kind, body) = match payload {
         AppPayload::Chat(message) => {
@@ -247,8 +292,11 @@ pub(super) fn encode_numbered(
                 content_kind,
                 content_body,
             };
-            match seq {
-                Some(seq) => (KIND_OP, postcard_body(&NumberedOp { seq, wire })?),
+            match number {
+                Some(OpNumber { seq, prev }) => (
+                    KIND_LINKED_OP,
+                    postcard_body(&LinkedOp { seq, prev, wire })?,
+                ),
                 None => (KIND_CHAT, postcard_body(&wire)?),
             }
         }
@@ -298,12 +346,12 @@ pub(super) fn decode_payload(
     Ok(decode_numbered(bytes, origin)?.map(|(payload, _)| payload))
 }
 
-/// [`decode_payload`] that also returns a chat op's per-device sequence number
-/// ([`KIND_OP`]; `None` for every other frame).
+/// [`decode_payload`] that also returns a chat op's per-device number and link
+/// ([`KIND_LINKED_OP`], or [`KIND_OP`] unlinked; `None` for every other frame).
 pub(super) fn decode_numbered(
     bytes: &[u8],
     origin: FrameOrigin<'_>,
-) -> Result<Option<(AppPayload, Option<u64>)>, EngineError> {
+) -> Result<Option<(AppPayload, Option<OpNumber>)>, EngineError> {
     let envelope: AppEnvelope = match bytes.split_first() {
         Some((&FRAME_VERSION, frame)) => decode_body(frame)?,
         Some((&version, _)) => {
@@ -321,7 +369,26 @@ pub(super) fn decode_numbered(
             if op.seq == 0 {
                 return Err(EngineError::Serialization("op numbered 0".into()));
             }
-            (op.wire, Some(op.seq))
+            (
+                op.wire,
+                Some(OpNumber {
+                    seq: op.seq,
+                    prev: None,
+                }),
+            )
+        }
+        KIND_LINKED_OP => {
+            let op: LinkedOp = decode_body(body)?;
+            if op.seq == 0 {
+                return Err(EngineError::Serialization("op numbered 0".into()));
+            }
+            (
+                op.wire,
+                Some(OpNumber {
+                    seq: op.seq,
+                    prev: op.prev,
+                }),
+            )
         }
         KIND_PROFILE => return Ok(Some((AppPayload::Profile(decode_body(body)?), None))),
         KIND_ACCOUNT => return Ok(Some((AppPayload::Account(decode_body(body)?), None))),
@@ -347,6 +414,46 @@ pub(super) fn decode_numbered(
         }
     };
     Ok(Some((payload, seq)))
+}
+
+/// A logged message's [`WireMessage`] bytes, as a member serves it from its copy
+/// (repair, rule R16).
+pub(super) fn encode_wire(message: &Message) -> Result<Vec<u8>, EngineError> {
+    if let Content::Unknown { kind, .. } = &message.content {
+        return Err(EngineError::UnsendableContent(*kind));
+    }
+    let (content_kind, content_body) = encode_content(&message.content)?;
+    postcard_body(&WireMessage {
+        time: message.time,
+        lifetime_ms: message.lifetime_ms,
+        content_kind,
+        content_body,
+    })
+}
+
+/// Inverse of [`encode_wire`]: the message `author` sent in `space`, its id
+/// computed from the bytes (so a served op can only claim the id it hashes to).
+pub(super) fn message_from_wire(
+    author: &IdentityId,
+    space: &SpaceId,
+    bytes: &[u8],
+) -> Result<Message, EngineError> {
+    let wire: WireMessage = decode_body(bytes)?;
+    let id = message_id_raw(
+        author,
+        space,
+        wire.time.logical,
+        wire.content_kind,
+        &wire.content_body,
+    );
+    Ok(Message {
+        id,
+        space: space.clone(),
+        author: author.clone(),
+        time: wire.time,
+        content: decode_content(wire.content_kind, wire.content_body),
+        lifetime_ms: wire.lifetime_ms,
+    })
 }
 
 /// Whether `bytes` is an account-record frame, without decoding its body. The
@@ -377,6 +484,8 @@ pub(super) mod signal_kinds {
     pub(in crate::engine) const WATCHING: u32 = 6; // postcard(WatchBeat), protocol v27
     pub(in crate::engine) const REACH: u32 = 7; // postcard(MediaReach), protocol v29
     pub(in crate::engine) const ACK: u32 = 8; // postcard(AckBeat), protocol 30
+    pub(in crate::engine) const REPAIR_ASK: u32 = 9; // postcard(RepairAsk), protocol 31
+    pub(in crate::engine) const REPAIR_OP: u32 = 10; // postcard(RepairOp), protocol 31
 }
 
 /// Encode a [`Signal`] into the body the signal lane seals.
@@ -388,6 +497,8 @@ pub(super) fn encode_signal(signal: &Signal) -> Result<Vec<u8>, EngineError> {
         Signal::Watching(beat) => (k::WATCHING, postcard_body(beat)?),
         Signal::Reach(reach) => (k::REACH, postcard_body(reach)?),
         Signal::Ack(beat) => (k::ACK, postcard_body(beat)?),
+        Signal::RepairAsk(ask) => (k::REPAIR_ASK, postcard_body(ask)?),
+        Signal::RepairOp(op) => (k::REPAIR_OP, postcard_body(op)?),
     };
     let frame = postcard_body(&AppEnvelope { kind, body })?;
     let mut out = Vec::with_capacity(1 + frame.len());
@@ -411,6 +522,8 @@ pub(super) fn decode_signal(bytes: &[u8]) -> Result<Option<Signal>, EngineError>
         k::WATCHING => Signal::Watching(decode_body(body)?),
         k::REACH => Signal::Reach(decode_body(body)?),
         k::ACK => Signal::Ack(decode_body(body)?),
+        k::REPAIR_ASK => Signal::RepairAsk(decode_body(body)?),
+        k::REPAIR_OP => Signal::RepairOp(decode_body(body)?),
         _ => return Ok(None),
     }))
 }
@@ -732,6 +845,26 @@ mod payload_codec_tests {
                     sent_ms: 44,
                 }),
             ),
+            (
+                signal_kinds::REPAIR_ASK,
+                Signal::RepairAsk(harmony_core_types::RepairAsk {
+                    sent_ms: 45,
+                    holder: harmony_core_types::DeviceId([1; 16]),
+                    device: harmony_core_types::DeviceId([2; 16]),
+                    from: 3,
+                    below: 7,
+                }),
+            ),
+            (
+                signal_kinds::REPAIR_OP,
+                Signal::RepairOp(harmony_core_types::RepairOp {
+                    device: harmony_core_types::DeviceId([2; 16]),
+                    seq: 6,
+                    prev: Some([4; 32]),
+                    author: IdentityId([5; 32]),
+                    wire: vec![1, 2, 3],
+                }),
+            ),
         ];
         for (kind, signal) in cases {
             let bytes = encode_signal(&signal).expect("encode");
@@ -824,5 +957,62 @@ mod payload_codec_tests {
             encode_payload(&AppPayload::Chat(placeholder)),
             Err(EngineError::UnsendableContent(42))
         ));
+    }
+}
+
+#[cfg(test)]
+mod linked_op_tests {
+    use super::*;
+
+    /// A chat op goes out as a linked op (protocol 31) and decodes with its
+    /// number and link; the wire form served on repair rebuilds the same id.
+    #[test]
+    fn a_linked_op_round_trips_with_its_number_and_link() {
+        let space = SpaceId([3; 32]);
+        let author = IdentityId([4; 32]);
+        let content = Content::Post(Post::text("hello"));
+        let message = Message {
+            id: message_id(&author, &space, 9, &content).expect("id"),
+            space: space.clone(),
+            author: author.clone(),
+            time: SendTime {
+                logical: 9,
+                wall_clock_ms: 1,
+            },
+            content,
+            lifetime_ms: None,
+        };
+        let number = OpNumber {
+            seq: 5,
+            prev: Some([8; 32]),
+        };
+        let bytes =
+            encode_numbered(&AppPayload::Chat(message.clone()), Some(number)).expect("encode");
+        let envelope: AppEnvelope = decode_body(&bytes[1..]).expect("envelope");
+        assert_eq!(envelope.kind, KIND_LINKED_OP);
+        let origin = FrameOrigin {
+            space: &space,
+            sender: &author,
+        };
+        let (payload, got) = decode_numbered(&bytes, origin)
+            .expect("decode")
+            .expect("known");
+        assert_eq!(got, Some(number));
+        match payload {
+            AppPayload::Chat(m) => assert_eq!(m, message),
+            other => panic!("expected chat, got {other:?}"),
+        }
+        let wire = encode_wire(&message).expect("wire");
+        assert_eq!(
+            message_from_wire(&author, &space, &wire).expect("from wire"),
+            message
+        );
+        // Another author claims another id.
+        assert_ne!(
+            message_from_wire(&IdentityId([5; 32]), &space, &wire)
+                .expect("from wire")
+                .id,
+            message.id
+        );
     }
 }

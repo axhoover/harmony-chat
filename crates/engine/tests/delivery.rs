@@ -6,7 +6,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use harmony_core_types::{Content, IdentityId, Post, SpaceId};
+use harmony_core_types::{
+    Content, IdentityId, Message, Post, RepairAsk, RepairOp, SendTime, Signal, SpaceId,
+};
 use harmony_engine::{Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
 use harmony_store::MemoryStore;
@@ -354,4 +356,250 @@ fn the_op_counter_survives_leaving_and_rejoining() {
         3,
         "a rejoined device never reuses a number its old peers hold"
     );
+}
+
+/// Alice founds the space and adds Bob, then Carol; all three at one epoch.
+fn trio() -> (Dev, Dev, Dev) {
+    trio_with(|_, _| {})
+}
+
+/// [`trio`], running `before` once Alice and Bob are in and Carol is not yet.
+fn trio_with(before: impl FnOnce(&mut Dev, &mut Dev)) -> (Dev, Dev, Dev) {
+    let (mut alice, mut bob) = pair();
+    before(&mut alice, &mut bob);
+    let mut carol = new_account("carol");
+    let kp = carol
+        .engine
+        .publish_key_package(&space())
+        .unwrap()
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let commit = alice.engine.add_member(&space(), &kp, 1_100).unwrap();
+    let a = alice.id.clone();
+    deliver(&commit, &mut bob, &a, 1_100);
+    let finalized = alice.engine.tick(2_200).unwrap();
+    // Bob applies the add once his own short settle window has passed.
+    bob.engine.tick(2_200).unwrap();
+    let welcome = finalized
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .unwrap();
+    carol
+        .engine
+        .join_from_welcome(&space(), &welcome, 2_200)
+        .unwrap();
+    assert_eq!(alice.engine.epoch(&space()), carol.engine.epoch(&space()));
+    assert_eq!(bob.engine.epoch(&space()), carol.engine.epoch(&space()));
+    (alice, bob, carol)
+}
+
+/// Repair from any member's copy (docs/sync-model.md rule R16): Carol misses
+/// one of Alice's posts, Alice is gone before she could resend it, and the
+/// space moves on to a new epoch. Bob, who holds it, serves it, and Carol
+/// takes it because Alice's next post links to it.
+#[test]
+fn a_missed_op_is_repaired_from_another_members_copy_when_its_author_is_gone() {
+    let (mut alice, mut bob, mut carol) = trio();
+    let (a, b) = (alice.id.clone(), bob.id.clone());
+    let mut posts = Vec::new();
+    for (i, text) in ["first", "lost", "kept"].iter().enumerate() {
+        posts.push(
+            alice
+                .engine
+                .send_op(&space(), post(text), None, 3_000 + i as u64)
+                .unwrap(),
+        );
+    }
+    for (i, step) in posts.iter().enumerate() {
+        deliver(step, &mut bob, &a, 3_010);
+        if i != 1 {
+            deliver(step, &mut carol, &a, 3_010);
+        }
+    }
+    assert!(has_post(&bob, "lost") && !has_post(&carol, "lost"));
+    // From here on Alice is gone: nothing of hers is ticked or delivered.
+
+    // Bob rotates his keys: the epoch of Alice's posts is over, so nobody can
+    // decrypt them again from a buffer.
+    let update = bob.engine.self_update(&space(), 4_000).unwrap();
+    deliver(&update, &mut carol, &b, 4_000);
+    let ack = bob.engine.tick(5_100).unwrap();
+    carol.engine.tick(5_100).unwrap();
+    assert_eq!(bob.engine.epoch(&space()), carol.engine.epoch(&space()));
+
+    // Bob says what he holds (his tick's acknowledgement); Carol reads it.
+    deliver(&ack, &mut carol, &b, 6_000);
+
+    // Carol asks once the author has had its chance to resend.
+    carol.engine.tick(6_000).unwrap();
+    let ask = carol.engine.tick(40_000).unwrap();
+    assert!(!ask.outbound().is_empty(), "Carol asks a member for the op");
+    let served = deliver(&ask, &mut bob, &carol.id.clone(), 40_000);
+    assert!(!served.outbound().is_empty(), "Bob serves it from his log");
+    let got = deliver(&served, &mut carol, &b, 40_000);
+    assert!(has_post(&carol, "lost"), "{:?}", got.events);
+    assert!(carol
+        .engine
+        .held_ops(&space(), &alice.engine.device_id())
+        .contains(2));
+    // Served again, it is taken only once.
+    let again = deliver(&served, &mut carol, &b, 40_001);
+    assert!(!again
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::MessageReceived(_))));
+}
+
+/// Deliver one sealed signal (`out`) from `from` to `to`.
+fn deliver_out(
+    out: &harmony_engine::Outbound,
+    to: &mut Dev,
+    from: &IdentityId,
+    now: u64,
+) -> EngineStep {
+    to.engine
+        .handle_inbound(&out.space, from, &out.frame, now)
+        .unwrap()
+}
+
+/// Security review of rule R16, finding 1: every current member reads a served
+/// op, so a member serves only ops sent once every current member was seated.
+/// Carol, who joined after Alice's first posts, asks Bob for them with a
+/// crafted ask and gets nothing; the same ask for a post sent after she joined
+/// is served.
+#[test]
+fn a_newcomer_cannot_pull_ops_sent_before_it_joined() {
+    let (mut alice, mut bob, mut carol) = trio_with(|alice, bob| {
+        let a = alice.id.clone();
+        for text in ["old one", "old two", "old three"] {
+            let step = alice
+                .engine
+                .send_op(&space(), post(text), None, 1_050)
+                .unwrap();
+            deliver(&step, bob, &a, 1_050);
+        }
+    });
+    assert_eq!(alice.engine.last_op_seq(&space()), 3);
+    let (a, c) = (alice.id.clone(), carol.id.clone());
+    for text in ["new one", "new two"] {
+        let step = alice
+            .engine
+            .send_op(&space(), post(text), None, 3_000)
+            .unwrap();
+        deliver(&step, &mut bob, &a, 3_000);
+    }
+    let ask = |from, below| {
+        Signal::RepairAsk(RepairAsk {
+            sent_ms: 0,
+            holder: bob.engine.device_id(),
+            device: alice.engine.device_id(),
+            from,
+            below,
+        })
+    };
+    let (old, new) = (ask(1, 3), ask(4, 5));
+    let out = carol.engine.seal_signal_for_test(&space(), &old).unwrap();
+    let served = deliver_out(&out, &mut bob, &c, 10_000);
+    assert!(
+        served.outbound().is_empty(),
+        "ops from before Carol joined are not served"
+    );
+    let out = carol.engine.seal_signal_for_test(&space(), &new).unwrap();
+    let served = deliver_out(&out, &mut bob, &c, 20_000);
+    assert_eq!(
+        served.outbound().len(),
+        1,
+        "an op Carol could read is served"
+    );
+}
+
+/// Security review of rule R16, finding 2: an op past its epoch's Lamport cap
+/// is dropped by every member, and must not vouch for a served op either, or a
+/// member could slip an op stamped near the top of the clock past the cap and
+/// pin everyone's clock (F8, L1).
+#[test]
+fn an_op_dropped_past_the_cap_does_not_vouch_for_a_served_op() {
+    let (mut alice, mut bob) = pair();
+    let a = alice.id.clone();
+    let first = alice
+        .engine
+        .send_op(&space(), post("first"), None, 2_000)
+        .unwrap();
+    deliver(&first, &mut bob, &a, 2_000);
+    assert_eq!(alice.engine.last_op_seq(&space()), 1);
+    let first_id = alice
+        .engine
+        .history(&space())
+        .unwrap()
+        .iter()
+        .find(|m| m.content.post().is_some_and(|p| p.text == "first"))
+        .unwrap()
+        .id
+        .clone();
+    let chain1 = Engine::<MemoryStore>::op_chain_for_test(&first_id, 1, None);
+    let crafted = |logical: u64, text: &str| {
+        let content = post(text);
+        Message {
+            id: Engine::<MemoryStore>::message_id_for_test(&a, &space(), logical, &content)
+                .unwrap(),
+            space: space(),
+            author: a.clone(),
+            time: SendTime {
+                logical,
+                wall_clock_ms: 2_100,
+            },
+            content,
+            lifetime_ms: None,
+        }
+    };
+    // Op 2 is never sent live; op 3, stamped past the cap, links to it.
+    let pinned = crafted(u64::MAX - 2, "pinned");
+    let anchor = crafted(u64::MAX - 1, "anchor");
+    let chain2 = Engine::<MemoryStore>::op_chain_for_test(&pinned.id, 2, Some(&chain1));
+    let out = alice
+        .engine
+        .encrypt_linked_op_for_test(&anchor, 3, Some(chain2))
+        .unwrap();
+    deliver_out(&out, &mut bob, &a, 2_100);
+    assert!(!has_post(&bob, "anchor"), "past the cap: dropped");
+    // Alice serves op 2 unasked.
+    let served = Signal::RepairOp(RepairOp {
+        device: alice.engine.device_id(),
+        seq: 2,
+        prev: Some(chain1),
+        author: a.clone(),
+        wire: Engine::<MemoryStore>::wire_bytes_for_test(&pinned).unwrap(),
+    });
+    let out = alice
+        .engine
+        .seal_signal_for_test(&space(), &served)
+        .unwrap();
+    deliver_out(&out, &mut bob, &a, 2_200);
+    assert!(
+        !has_post(&bob, "pinned"),
+        "a dropped op vouches for nothing"
+    );
+    // Bob's clock is not pinned: his next post is stamped low.
+    bob.engine
+        .send_op(&space(), post("still fine"), None, 2_300)
+        .unwrap();
+    let logical = bob
+        .engine
+        .history(&space())
+        .unwrap()
+        .iter()
+        .find(|m| m.content.post().is_some_and(|p| p.text == "still fine"))
+        .unwrap()
+        .time
+        .logical;
+    assert!(logical < 1 << 40, "clock pinned at {logical}");
 }

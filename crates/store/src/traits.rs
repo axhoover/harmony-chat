@@ -1,7 +1,9 @@
 //! The persistence traits. Each has a `RedbStore` (durable) and a `MemoryStore`
 //! (in-memory test fake) implementation in sibling modules.
 
-use harmony_core_types::{ChannelId, IdentityId, Message, MessageId, ProfileRecord, SpaceId};
+use harmony_core_types::{
+    ChannelId, DeviceId, IdentityId, Message, MessageId, ProfileRecord, SpaceId,
+};
 
 use crate::StoreError;
 
@@ -397,6 +399,33 @@ pub trait MembershipStore {
 
     /// Every `(space, blob)` saved under `slot`, in space-name order.
     fn list_membership(&self, slot: MembershipSlot) -> Result<Vec<(SpaceId, Vec<u8>)>, StoreError>;
+}
+
+/// The engine's durable record of each numbered op's LINK (docs/sync-model.md
+/// rule R16): per `(space, device, seq)` one opaque blob (the op's id, its link
+/// to the device's previous op, its Lamport time and author), so this device can
+/// serve the op to a member who missed it and check an op served to it. Added
+/// without a schema bump: an older database just has no links yet.
+pub trait OpLinkStore {
+    /// Persist (overwriting) the link of `device`'s op `seq` in `space`.
+    fn save_op_link(
+        &mut self,
+        space: &SpaceId,
+        device: &DeviceId,
+        seq: u64,
+        blob: &[u8],
+    ) -> Result<(), StoreError>;
+
+    /// The link of `device`'s op `seq` in `space`, if recorded.
+    fn load_op_link(
+        &self,
+        space: &SpaceId,
+        device: &DeviceId,
+        seq: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError>;
+
+    /// Delete every link of `space`. Idempotent.
+    fn delete_op_links(&mut self, space: &SpaceId) -> Result<(), StoreError>;
 }
 
 /// Durable, last-writer-wins cache of peers' display [`ProfileRecord`]s, keyed by
