@@ -140,6 +140,7 @@ The same op can arrive by seven carriers. A follow-up that is driven from the lo
 | Fetch avatar bytes | `auto_fetch_avatars` on gossip and catch-up steps | gossip, catch-up only |
 | Reply with our own beat | `reply_to_new_presence` on gossip; heartbeat | gossip, heartbeat |
 | Join or leave a space the person joined or left on another device | `loop_state/linked_spaces.rs`: the fold of the note to self, at start, every 15 s, and at once when a personal entry lands | any carrier of the note to self |
+| Rejoin the other half of an overlay after a network break | `loop_state/overlay_redial.rs`: while another member account of a space is not heard online, ask the overlay to join up to 3 remembered members that are not neighbours, then ask for catch-up; first try after 1 minute, then doubling to 10 minutes, ±25 % jitter, reset once everyone is heard | gossip overlay, catch-up |
 | Count a channel's badges again after another device read it (R17) | `loop_state/read_marks.rs`: each linked-spaces run unions the person's marks into the engine's and emits `ReadMarkChanged` for a mark that grew | any carrier of the note to self |
 | Apply the person's settings (R17) | `loop_state/settings.rs`: each linked-spaces run reports each key's winner (`PersonalSettings`) when the list changed; the app re-applies a verified mark when it meets the account or sees its root rotate | any carrier of the note to self |
 | Dial a call member | `loop_state/reach.rs`: on a roster change, on every reach beat, and every 10 s for a call member we have no media connection to | signal lane, learned peers, gossip neighbours |
@@ -227,6 +228,7 @@ adds it here and checks every obligation against it.
 | L14 | Members re-announced their profile and account record only when a new ACCOUNT joined a space, so a new device of a member account never learned the others' names (GUI test 2026-12-26) | P6 | announce marks keyed by device | **fixed** |
 | L15 | Quitting during a call logged no leave, and the app folded call ops in arrival order and evicted people on presence, so devices disagreed on who was in a call and a restart showed nobody (GUI test 2026-12-26) | P4 | R8 (a quit leaves the call; the app shows the model's rooms less members known to be offline) | **fixed** |
 | L16 | The app showed "Sending…" on every device of the author's account, so a post sent from one device stayed "Sending…" forever on the others (GUI test 2026-12-26) | P9 | marks only for ops this device sent (`EngineEvent::SentFromHere`) | **fixed** |
+| L17 | After a network partition healed, two halves of a space that each kept a gossip neighbour never met again (gossip looks for peers only with none left): no message, beat or commit crossed until someone restarted (GUI test 2026-12-26) | P1, P3 | rejoin remembered members we do not hear, with backoff and jitter (`IrohTransport::rejoin_space_peers`) | **fixed** |
 
 ### Rules in force
 

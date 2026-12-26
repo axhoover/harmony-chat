@@ -2625,6 +2625,7 @@ impl Runner {
                 connectivity_timeout: config.connectivity_timeout,
                 catch_up_attempts: config.catch_up_attempts.max(1),
                 catch_up_interval: config.catch_up_interval,
+                overlay_redial: Default::default(),
             },
             signals: crate::loop_state::signals::SignalState {
                 presence_interval: config.presence_interval,

@@ -60,6 +60,7 @@ mod files;
 pub(crate) mod invites;
 pub(crate) mod linked_spaces;
 pub(crate) mod membership;
+pub(crate) mod overlay_redial;
 pub(crate) mod private_follow;
 mod profiles;
 pub(crate) mod reach;
@@ -1217,6 +1218,8 @@ impl LoopState {
         self.pump_settings(engine).await;
         // Calls: say where to dial us, and dial call members we cannot reach yet.
         self.pump_media_reach(engine).await;
+        // Overlay halves a network break left apart: rejoin them (backoff, jitter).
+        self.pump_overlay_redial(engine).await;
         // Offline invites (DEFERRED.md #8): ask the next contact of each pending
         // join that is due, and redeliver each due undelivered Welcome.
         self.pump_joins(engine).await;
