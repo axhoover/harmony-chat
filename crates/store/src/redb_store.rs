@@ -17,13 +17,14 @@ use redb::{Database, ReadableDatabase, ReadableTable, Table, TableDefinition, Wr
 
 use crate::error::{backend, serialization};
 use crate::{
-    blob_ref_key, decode_message, expiry_index_key, feed_channel, group_entry_key, id_index_key,
-    is_space_meta, line_index_key, media_counter_key, membership_key, membership_space,
-    message_blob_hashes, message_key, op_link_key, op_number_key, op_number_value, parse_op_number,
-    space_bounds, space_from_str, space_prefix, space_str, target_index_key, AccountStore,
-    GroupStateEntries, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipSlot,
-    MembershipStore, MessageLog, OpLinkStore, ProfileStore, RelayMark, RelayMarkStore,
-    SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
+    blob_ref_key, decode_message, expiry_index_key, feed_channel, fork_point_epoch, fork_point_key,
+    group_entry_key, id_index_key, is_space_meta, line_index_key, media_counter_key,
+    membership_key, membership_space, message_blob_hashes, message_key, op_link_key, op_number_key,
+    op_number_value, parse_op_number, space_bounds, space_from_str, space_prefix, space_str,
+    target_index_key, AccountStore, ForkPointStore, GroupStateEntries, GroupStateStore,
+    GroupStateWrite, MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, OpLinkStore,
+    ProfileStore, RelayMark, RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError,
+    WriteBatch, EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -175,6 +176,9 @@ const MEMBERSHIP: TableDefinition<&[u8], &[u8]> = TableDefinition::new("membersh
 /// Each numbered op's link (`OpLinkStore`), keyed `space ‖ device ‖ seq BE`.
 /// Created on open, so an older database simply starts with none.
 const OP_LINKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("op_links");
+/// Each space's fork points (`ForkPointStore`), keyed `space ‖ epoch BE`.
+/// Created on open, so an older database simply starts with none.
+const FORK_POINTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("fork_points");
 /// `space ‖ message id` → `device ‖ seq`: the number of each numbered op
 /// (rule R17). A new table, created on open, so no schema bump: an op with no
 /// entry is judged by its Lamport time, as before.
@@ -245,6 +249,7 @@ impl RedbStore {
             txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
             txn.open_table(MEMBERSHIP).map_err(backend)?;
             txn.open_table(OP_LINKS).map_err(backend)?;
+            txn.open_table(FORK_POINTS).map_err(backend)?;
             txn.open_table(OP_NUMBERS).map_err(backend)?;
             txn.open_table(EXPIRY_INDEX).map_err(backend)?;
             txn.open_table(MESSAGE_IDS).map_err(backend)?;
@@ -1039,6 +1044,80 @@ impl SpaceTopicStore for RedbStore {
             let mut table = txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
             table.remove(space_str(space).as_str()).map_err(backend)?;
             Ok(((), true))
+        })
+    }
+}
+
+impl ForkPointStore for RedbStore {
+    fn save_fork_point(
+        &mut self,
+        space: &SpaceId,
+        epoch: u64,
+        blob: &[u8],
+    ) -> Result<(), StoreError> {
+        let key = fork_point_key(&space.0, epoch);
+        self.write(|txn| {
+            let mut table = txn.open_table(FORK_POINTS).map_err(backend)?;
+            table.insert(key.as_slice(), blob).map_err(backend)?;
+            Ok(((), true))
+        })
+    }
+
+    fn load_fork_point(&self, space: &SpaceId, epoch: u64) -> Result<Option<Vec<u8>>, StoreError> {
+        let key = fork_point_key(&space.0, epoch);
+        with_read_txn!(self, |txn| {
+            let table = txn.open_table(FORK_POINTS).map_err(backend)?;
+            let blob = table
+                .get(key.as_slice())
+                .map_err(backend)?
+                .map(|blob| blob.value().to_vec());
+            Ok(blob)
+        })
+    }
+
+    fn fork_point_epochs(&self, space: &SpaceId) -> Result<Vec<u64>, StoreError> {
+        let lo = fork_point_key(&space.0, 0);
+        let hi = fork_point_key(&space.0, u64::MAX);
+        with_read_txn!(self, |txn| {
+            let table = txn.open_table(FORK_POINTS).map_err(backend)?;
+            let epochs: Vec<u64> = table
+                .range(lo.as_slice()..=hi.as_slice())
+                .map_err(backend)?
+                .map(|row| {
+                    row.map(|(key, _)| fork_point_epoch(key.value()))
+                        .map_err(backend)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .collect();
+            Ok(epochs)
+        })
+    }
+
+    fn delete_fork_point(&mut self, space: &SpaceId, epoch: u64) -> Result<(), StoreError> {
+        let key = fork_point_key(&space.0, epoch);
+        self.write(|txn| {
+            let mut table = txn.open_table(FORK_POINTS).map_err(backend)?;
+            let removed = table.remove(key.as_slice()).map_err(backend)?.is_some();
+            Ok(((), removed))
+        })
+    }
+
+    fn delete_fork_points(&mut self, space: &SpaceId) -> Result<(), StoreError> {
+        let lo = fork_point_key(&space.0, 0);
+        let hi = fork_point_key(&space.0, u64::MAX);
+        self.write(|txn| {
+            let mut table = txn.open_table(FORK_POINTS).map_err(backend)?;
+            let keys: Vec<Vec<u8>> = table
+                .range(lo.as_slice()..=hi.as_slice())
+                .map_err(backend)?
+                .map(|row| row.map(|(key, _)| key.value().to_vec()).map_err(backend))
+                .collect::<Result<_, _>>()?;
+            for key in &keys {
+                table.remove(key.as_slice()).map_err(backend)?;
+            }
+            Ok(((), !keys.is_empty()))
         })
     }
 }

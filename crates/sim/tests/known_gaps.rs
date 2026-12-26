@@ -6,8 +6,9 @@
 //! `spec/tla/check.sh`. A gap that is open today is a test that reproduces the
 //! loss on real engines and asserts that it STILL happens; the PR that closes
 //! it flips the assertion, so the test then guards the fix. F2b and F11 were
-//! closed by D4 + D5 (protocol 30); the gaps still open (F3 residual, forks
-//! when a competing commit is lost) live in `seeded.rs`'s exploration.
+//! closed by D4 + D5 (protocol 30), forks when a competing commit is lost by
+//! R18 (guarded in `directed.rs`); no gap the simulator can reach is open now,
+//! and `seeded.rs`'s `must_hold()` switches every dimension on.
 
 use harmony_sim::{Config, Sim};
 
