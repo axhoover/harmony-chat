@@ -31,9 +31,9 @@ use harmony_relay::{
     FrameKind, FrameTag, InboundFrame, OpRef, Outcome, Relay, RelayInstance, RelayMsg,
 };
 use harmony_store::{
-    AccountStore, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipSlot,
-    MembershipStore, MessageLog, OpLinkStore, ProfileStore, RelayMarkStore, SpacePeerStore,
-    SpaceTopicStore, WriteBatch,
+    AccountStore, ForkPointStore, GroupStateStore, GroupStateWrite, MediaCounterStore,
+    MembershipSlot, MembershipStore, MessageLog, OpLinkStore, ProfileStore, RelayMarkStore,
+    SpacePeerStore, SpaceTopicStore, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +56,7 @@ pub trait EngineStore:
     + SpaceTopicStore
     + MembershipStore
     + OpLinkStore
+    + ForkPointStore
     + WriteBatch
 {
 }
@@ -70,6 +71,7 @@ impl<S> EngineStore for S where
         + SpaceTopicStore
         + MembershipStore
         + OpLinkStore
+        + ForkPointStore
         + WriteBatch
 {
 }
@@ -723,6 +725,10 @@ pub struct Engine<S> {
     /// re-learns it from live frames (and a restarted peer's revived epoch is already
     /// current for what it holds).
     witnessed_epoch: HashMap<SpaceId, u64>,
+    /// When a frame last claimed an epoch past ours (within the look-ahead), per
+    /// space: an acknowledgement at our epoch from every other roster device
+    /// received after it shows nobody on our side is ahead (rule R18).
+    witnessed_at: HashMap<SpaceId, u64>,
     /// The encoded space context we last reported per space
     /// ([`EngineEvent::SpaceContextChanged`]), so the event fires only on a change.
     /// In-memory only: the host reads [`Engine::space_context`] at startup.
@@ -773,6 +779,10 @@ pub struct Engine<S> {
     delivery: HashMap<SpaceId, delivery::SpaceDelivery>,
     /// Repair from any member's copy (rule R16), per space; memory only.
     repair: HashMap<SpaceId, repair::SpaceRepair>,
+    /// When fork points were last pruned by age (rule R18).
+    fork_pruned_ms: Option<u64>,
+    /// When a revive at a fork point last failed, per space (R18, rate limit).
+    fork_tried: HashMap<SpaceId, u64>,
     /// Per space, each channel's read mark (rule R17), loaded on first use.
     read_marks: HashMap<SpaceId, BTreeMap<ChannelId, harmony_core_types::ReadMark>>,
     config: EngineConfig,
@@ -939,6 +949,7 @@ impl<S: EngineStore> Engine<S> {
             role_overrides: HashMap::new(),
             sequenced: HashSet::new(),
             witnessed_epoch: HashMap::new(),
+            witnessed_at: HashMap::new(),
             sync_emitted: HashMap::new(),
             available_files: HashSet::new(),
             batch_depth: 0,
@@ -950,6 +961,8 @@ impl<S: EngineStore> Engine<S> {
             direct_rt: direct::DirectRuntime::default(),
             delivery: HashMap::new(),
             repair: HashMap::new(),
+            fork_pruned_ms: None,
+            fork_tried: HashMap::new(),
             read_marks: HashMap::new(),
             config,
         };
@@ -1064,6 +1077,16 @@ impl<S: EngineStore> Engine<S> {
     pub fn epoch(&self, space: &SpaceId) -> Option<u64> {
         match self.spaces.get(space) {
             Some(SpaceEntry::Active(a)) => Some(a.group.epoch()),
+            _ => None,
+        }
+    }
+
+    /// The current epoch's authenticator for an active space (RFC 9420 §8.7),
+    /// so a test can tell two devices at the same epoch NUMBER in different
+    /// groups (a fork). A secret of the epoch: for tests and local checks only.
+    pub fn epoch_authenticator(&self, space: &SpaceId) -> Option<Vec<u8>> {
+        match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => Some(a.group.epoch_authenticator()),
             _ => None,
         }
     }
@@ -1524,6 +1547,7 @@ mod delivery;
 mod departures;
 mod depot;
 mod direct;
+mod fork;
 pub use depot::{depot_frame_is_commit, DepotApplied, DepotFrame, DEPOT_COMMIT_WINDOW_MS};
 pub use direct::{
     DirectPolicy, DirectStatus, DirectSummary, JOIN_ASK_RESEND_MS, MAX_DIRECT_OUTBOX,

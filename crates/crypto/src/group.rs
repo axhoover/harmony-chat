@@ -57,6 +57,9 @@ pub enum Incoming {
     MembershipChanged {
         /// The authenticated committer's account.
         committer: IdentityId,
+        /// The committing device's signature key (its leaf in the epoch the
+        /// commit was made in).
+        committer_device: SignatureKey,
     },
     /// A foreign Commit arrived for the SAME epoch while our OWN Commit is still
     /// pending: a concurrent-commit collision. We do NOT apply the foreign Commit
@@ -479,6 +482,14 @@ impl SpaceGroup {
     /// members are in lock-step.
     pub fn epoch(&self) -> u64 {
         self.group.epoch().as_u64()
+    }
+
+    /// The epoch authenticator (RFC 9420 §8.7): a secret every member of THIS
+    /// epoch derives alike, and members of a forked group with the same epoch
+    /// number do not. For a fork check that compares devices (the simulator);
+    /// never send it anywhere.
+    pub fn epoch_authenticator(&self) -> Vec<u8> {
+        self.group.epoch_authenticator().as_slice().to_vec()
     }
 
     /// This space's MLS group id as raw bytes (RFC 9420 §6). The engine compares an
@@ -1141,6 +1152,50 @@ impl SpaceGroup {
         })
     }
 
+    /// The accounts seated in the kept previous epoch (D1), so the caller can
+    /// tell whom the last commit removed. `None` when no previous epoch is kept.
+    pub fn previous_members(&self) -> Option<BTreeSet<IdentityId>> {
+        let previous = self.previous.as_ref()?;
+        Some(
+            previous
+                .group
+                .members()
+                .filter_map(|m| {
+                    self.verify_leaf(&m.credential, &m.signature_key)
+                        .ok()
+                        .map(|d| d.identity)
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether the commit that started this epoch changed who is in the group
+    /// (any leaf added or removed: the set of leaf signature keys differs) or
+    /// the space context (roles, bans, invites, settings). `None` when the
+    /// previous epoch is not kept. A commit that changed neither (a self-update)
+    /// is the only kind docs/sync-model.md R18 may roll back.
+    pub fn last_commit_changed_roster_or_context(&self) -> Option<bool> {
+        let previous = self.previous.as_ref()?;
+        let keys = |group: &MlsGroup| -> BTreeSet<Vec<u8>> {
+            group.members().map(|m| m.signature_key).collect()
+        };
+        let context = |group: &MlsGroup| -> Option<Vec<u8>> {
+            group
+                .extensions()
+                .unknown(SPACE_CONTEXT_EXTENSION)
+                .map(|u| u.0.clone())
+        };
+        Some(
+            keys(&previous.group) != keys(&self.group)
+                || context(&previous.group) != context(&self.group),
+        )
+    }
+
+    /// The kept previous epoch (D1), for [`Self::previous_state_entries`].
+    pub(crate) fn previous_epoch(&self) -> Option<&PreviousEpoch> {
+        self.previous.as_deref()
+    }
+
     /// Whether the previous epoch's keys are still kept.
     pub fn holds_past_epoch(&self) -> bool {
         self.previous.is_some()
@@ -1355,6 +1410,7 @@ impl SpaceGroup {
                     .map_err(CryptoError::mls)?;
                 Ok(Incoming::MembershipChanged {
                     committer: originator,
+                    committer_device: device.device_key.clone(),
                 })
             }
             // We only ever emit full Commits; a bare proposal is unexpected. Don't
@@ -1554,10 +1610,10 @@ pub const SPACE_CONTEXT_EXTENSION: u16 = 0xF0A1;
 pub const PAST_EPOCH_KEEP_MS: u64 = 10 * 60 * 1000;
 
 /// The group as it was in the epoch before the current one (D1).
-struct PreviousEpoch {
-    epoch: u64,
+pub(crate) struct PreviousEpoch {
+    pub(crate) epoch: u64,
     group: MlsGroup,
-    provider: HarmonyProvider,
+    pub(crate) provider: HarmonyProvider,
 }
 
 /// The leaf capabilities every device advertises: the defaults plus

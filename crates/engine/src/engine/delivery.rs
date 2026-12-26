@@ -113,6 +113,8 @@ pub(super) struct DeliveryIn {
 #[derive(Clone, Debug)]
 pub(super) struct PeerAck {
     pub(super) sent_ms: u64,
+    /// When WE received it (our clock), for [`Engine::clear_unconfirmed_behind`].
+    pub(super) received_ms: u64,
     pub(super) epoch: u64,
     pub(super) held: HashMap<DeviceId, OpRanges>,
 }
@@ -456,6 +458,7 @@ impl<S: EngineStore> Engine<S> {
             device,
             PeerAck {
                 sent_ms: beat.sent_ms,
+                received_ms: now_ms,
                 // A device cannot be past our epoch in any way that matters to us.
                 epoch: beat.epoch.min(current.saturating_add(1)),
                 held: beat.held.into_iter().map(|h| (h.device, h.held)).collect(),
@@ -578,6 +581,83 @@ impl<S: EngineStore> Engine<S> {
         Ok(())
     }
 
+    /// We are "behind" (a frame claimed a later epoch) and yet every other
+    /// roster device has acknowledged at OUR epoch since that frame arrived: a
+    /// device ahead of us on our side could not have (its acknowledgement would
+    /// be sealed under an epoch we cannot open). So the later epoch belongs to
+    /// the other side of a split, or was never real: stop deferring sends and
+    /// flush them here (rule R18). Were it wrong after all (a late-delivered
+    /// acknowledgement), what we send is still numbered, and the author's
+    /// resend (D4) delivers it once we catch up.
+    pub(super) fn clear_unconfirmed_behind(
+        &mut self,
+        space: &SpaceId,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        if !self.is_behind(space) {
+            return Ok(());
+        }
+        let (Some(&raised), Some(current)) = (self.witnessed_at.get(space), self.epoch(space))
+        else {
+            return Ok(());
+        };
+        let me = self.device_id();
+        let others: Vec<DeviceId> = self
+            .roster_devices(space)
+            .into_iter()
+            .filter(|d| *d != me)
+            .collect();
+        let d = self.delivery_mut(space)?;
+        let confirmed = !others.is_empty()
+            && others.iter().all(|x| {
+                d.peers
+                    .get(x)
+                    .is_some_and(|p| p.epoch == current && p.received_ms > raised)
+            });
+        if !confirmed {
+            return Ok(());
+        }
+        self.witnessed_epoch.remove(space);
+        self.witnessed_at.remove(space);
+        self.behind.remove(space);
+        step.events.push(EngineEvent::Warning(format!(
+            "channel {space:?}: every member acknowledged at epoch {current}, so the later \
+             epoch we saw is not ours; sending again"
+        )));
+        self.flush_pending_sends(space, now_ms, step)?;
+        self.emit_sync_if_changed(space, step);
+        Ok(())
+    }
+
+    /// We left the side of a split that went past `fork_epoch` (rule R18) and
+    /// are now at `now_epoch` on the winning side. The ops we sent over there
+    /// carry epochs this side may not reach for a while, which would hold back
+    /// their resend: date them `now_epoch`, so the first acknowledgement here
+    /// that lacks one makes us send it again (D4).
+    pub(super) fn rebase_sent_after_fork(
+        &mut self,
+        space: &SpaceId,
+        fork_epoch: u64,
+        now_epoch: u64,
+    ) -> Result<(), EngineError> {
+        let d = self.delivery_mut(space)?;
+        let mut changed = false;
+        for op in d.out.sent.values_mut() {
+            if op.epoch > fork_epoch {
+                // Resends made over there reached nobody here: a fresh budget.
+                op.epoch = now_epoch;
+                op.resends = 0;
+                op.next_resend_ms = 0;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_delivery_out(space)?;
+        }
+        Ok(())
+    }
+
     /// Our acknowledgement for `space`, if one is due: soon after what we hold
     /// changed, and on the heartbeat. Conversations send none.
     fn ack_due(&mut self, space: &SpaceId, now_ms: u64) -> Result<Option<AckBeat>, EngineError> {
@@ -650,6 +730,7 @@ impl<S: EngineStore> Engine<S> {
             }
             self.review_sent(&space, now_ms, step)?;
             self.repair_tick(&space, now_ms, step)?;
+            self.clear_unconfirmed_behind(&space, now_ms, step)?;
         }
         Ok(())
     }

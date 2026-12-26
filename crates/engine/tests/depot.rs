@@ -433,6 +433,13 @@ fn wire(mls: &[u8]) -> Vec<u8> {
 /// (after the window). The committers also meet live. Returns, per device in
 /// [alice, bob, carol], its space context after everyone settled.
 fn race(sequenced: bool) -> Vec<harmony_core_types::SpaceContext> {
+    race_then(sequenced, false)
+}
+
+/// [`race`]; with `relay_fails`, the folder then stops working for everyone
+/// (no sequencer) and the lower-hash commit the folder did not pick reaches
+/// every member live, late.
+fn race_then(sequenced: bool, relay_fails: bool) -> Vec<harmony_core_types::SpaceContext> {
     let mut alice = new_account("alice");
     let mut bob = new_account("bob");
     let mut carol = new_account("carol");
@@ -478,6 +485,26 @@ fn race(sequenced: bool) -> Vec<harmony_core_types::SpaceContext> {
             .unwrap();
         dev.engine.tick(300_000).unwrap();
     }
+    if relay_fails {
+        let picked = alice.engine.space_context(&ch).unwrap();
+        let (low, from) = if a_low {
+            (&a_commit, alice.id.clone())
+        } else {
+            (&c_commit, carol.id.clone())
+        };
+        for dev in [&mut alice, &mut bob, &mut carol] {
+            dev.engine.set_commit_sequencer(&ch, false);
+            dev.engine
+                .handle_inbound(&ch, &from, &wire(low), 400_000)
+                .unwrap();
+            dev.engine.tick(500_000).unwrap();
+            assert_eq!(
+                dev.engine.space_context(&ch).unwrap(),
+                picked,
+                "the folder's winner stands"
+            );
+        }
+    }
     [&alice, &bob, &carol]
         .iter()
         .map(|d| d.engine.space_context(&ch).unwrap())
@@ -505,6 +532,17 @@ fn with_the_sequencer_everyone_applies_the_folders_winner() {
     let contexts = race(true);
     assert_eq!(contexts[0], contexts[1]);
     assert_eq!(contexts[1], contexts[2]);
+}
+
+/// R18 never overturns a commit the folder picked: once the relay fails, the
+/// lower-hash commit it did not pick reaches everyone late, and nobody rolls
+/// back to it (a member still following the folder would not, and the space
+/// would split).
+#[test]
+fn a_commit_the_folder_picked_is_not_rolled_back_when_the_relay_fails() {
+    let after = race_then(true, true);
+    assert_eq!(after[0], after[1]);
+    assert_eq!(after[1], after[2]);
 }
 
 /// While the folder sequences commits the settle timer never finalizes our

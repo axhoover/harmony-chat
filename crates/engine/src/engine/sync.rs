@@ -129,10 +129,7 @@ impl<S: EngineStore> Engine<S> {
         ) || self.is_behind(space)
             || self.settling_foreign(space);
         if defer {
-            self.pending_sends
-                .entry(space.clone())
-                .or_default()
-                .push(message);
+            self.queue_send(space, message, now_ms)?;
             return Ok(());
         }
         // Stamped past this epoch's cap (L1): someone pinned the space's clock at
@@ -141,10 +138,7 @@ impl<S: EngineStore> Engine<S> {
         // races it, the tie-break picks one and either advances the epoch). The
         // flush at the epoch advance re-runs this send under the new cap.
         if message.time.logical > self.current_logical_cap(space) {
-            self.pending_sends
-                .entry(space.clone())
-                .or_default()
-                .push(message);
+            self.queue_send(space, message, now_ms)?;
             match self.self_update(space, now_ms) {
                 Ok(update) => step.append(update),
                 // The send stays queued; the next epoch advance flushes it.
@@ -212,6 +206,34 @@ impl<S: EngineStore> Engine<S> {
             origin: Some(origin),
             conversation: None,
         });
+        Ok(())
+    }
+
+    /// Hold `message` back until the epoch settles ([`Self::dispatch_send`]).
+    ///
+    /// The queue is memory only, but the op is NUMBERED now, durably (D4): a
+    /// restart before the flush loses the queue, yet the op stays in our sent
+    /// record, so the first acknowledgement that lacks it makes us send it again
+    /// ([`Self::review_sent`]). Its link (rule R16) is made now too, so our ops
+    /// stay chained in number order whenever each one is finally encrypted. An op
+    /// already queued (a resend fired while it waits) is not queued twice.
+    fn queue_send(
+        &mut self,
+        space: &SpaceId,
+        message: Message,
+        now_ms: u64,
+    ) -> Result<(), EngineError> {
+        if !self.direct.contains_key(space) {
+            let epoch = self
+                .epoch(space)
+                .ok_or_else(|| EngineError::NotJoined(space.clone()))?;
+            let seq = self.assign_op_seq(space, &message.id, epoch, now_ms)?;
+            self.link_own_op(space, seq, &message)?;
+        }
+        let queue = self.pending_sends.entry(space.clone()).or_default();
+        if !queue.iter().any(|m| m.id == message.id) {
+            queue.push(message);
+        }
         Ok(())
     }
 
