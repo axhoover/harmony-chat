@@ -118,7 +118,7 @@ pub(super) struct PeerAck {
 }
 
 impl PeerAck {
-    fn holds(&self, op: &OpRef) -> bool {
+    pub(super) fn holds(&self, op: &OpRef) -> bool {
         self.held
             .get(&op.device)
             .is_some_and(|r| r.contains(op.seq))
@@ -649,6 +649,7 @@ impl<S: EngineStore> Engine<S> {
                 step.append(signal);
             }
             self.review_sent(&space, now_ms, step)?;
+            self.repair_tick(&space, now_ms, step)?;
         }
         Ok(())
     }

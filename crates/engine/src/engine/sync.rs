@@ -178,12 +178,15 @@ impl<S: EngineStore> Engine<S> {
         // Number the op on our device (docs/sync-model.md D4), keeping its number
         // when this is a resend. A direct conversation has no acknowledgements to
         // read the numbers from, so its ops go out unnumbered.
-        let seq = if self.direct.contains_key(space) {
+        // Each numbered op also links to our previous one (rule R16), so a member
+        // that missed it can take it from any other member's copy.
+        let number = if self.direct.contains_key(space) {
             None
         } else {
-            Some(self.assign_op_seq(space, &origin, epoch, now_ms)?)
+            let seq = self.assign_op_seq(space, &origin, epoch, now_ms)?;
+            Some(self.link_own_op(space, seq, &message)?)
         };
-        let plaintext = encode_numbered(&AppPayload::Chat(message), seq)?;
+        let plaintext = encode_numbered(&AppPayload::Chat(message), number)?;
         let mls = {
             let active = match self.spaces.get_mut(space) {
                 Some(SpaceEntry::Active(a)) => a,
@@ -192,9 +195,9 @@ impl<S: EngineStore> Engine<S> {
             active.group.encrypt_app(&self.signer, &plaintext)?
         };
         // Buffer so we can serve this frame to catch-up peers.
-        let op = seq.map(|seq| OpRef {
+        let op = number.map(|n| OpRef {
             device: self.device_id(),
-            seq,
+            seq: n.seq,
         });
         self.relay
             .observe(space, now_ms, FrameTag::app(epoch, op), mls.clone());

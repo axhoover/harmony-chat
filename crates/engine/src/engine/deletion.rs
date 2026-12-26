@@ -228,6 +228,7 @@ impl<S: EngineStore> Engine<S> {
             at_ms: decoded.at_ms,
         };
         self.store.clear_space(space)?;
+        self.store.delete_op_links(space)?;
         self.pending_sends.remove(space);
         self.deleted.insert(space.clone(), deletion.clone());
         if let Err(e) = self.keep_tombstone(space, notice) {

@@ -32,8 +32,8 @@ use harmony_relay::{
 };
 use harmony_store::{
     AccountStore, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipSlot,
-    MembershipStore, MessageLog, ProfileStore, RelayMarkStore, SpacePeerStore, SpaceTopicStore,
-    WriteBatch,
+    MembershipStore, MessageLog, OpLinkStore, ProfileStore, RelayMarkStore, SpacePeerStore,
+    SpaceTopicStore, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,6 +55,7 @@ pub trait EngineStore:
     + SpacePeerStore
     + SpaceTopicStore
     + MembershipStore
+    + OpLinkStore
     + WriteBatch
 {
 }
@@ -68,6 +69,7 @@ impl<S> EngineStore for S where
         + SpacePeerStore
         + SpaceTopicStore
         + MembershipStore
+        + OpLinkStore
         + WriteBatch
 {
 }
@@ -207,7 +209,11 @@ pub const fn logical_cap(epoch: u64) -> u64 {
 /// device's sequence number, and devices say what they hold with the ack signal
 /// (`signal_kinds::ACK`, [`AckBeat`]); buffers prune by those acks, never by what
 /// a device sent (F2b).
-pub const PROTOCOL_VERSION: u32 = 30;
+/// 31: repair from any member's copy (docs/sync-model.md rule R16): every chat
+/// op travels as a `KIND_LINKED_OP` frame that also carries the chain value of
+/// its device's previous op, and the `REPAIR_ASK` / `REPAIR_OP` signals let a
+/// member serve an op another missed, checked against the next op's link.
+pub const PROTOCOL_VERSION: u32 = 31;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -760,6 +766,8 @@ pub struct Engine<S> {
     /// Per-device op numbering and acknowledgements per space
     /// (docs/sync-model.md D4/D5), loaded lazily from the store.
     delivery: HashMap<SpaceId, delivery::SpaceDelivery>,
+    /// Repair from any member's copy (rule R16), per space; memory only.
+    repair: HashMap<SpaceId, repair::SpaceRepair>,
     config: EngineConfig,
 }
 
@@ -934,6 +942,7 @@ impl<S: EngineStore> Engine<S> {
             direct_policy: direct::DirectPolicy::default(),
             direct_rt: direct::DirectRuntime::default(),
             delivery: HashMap::new(),
+            repair: HashMap::new(),
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified
@@ -1517,6 +1526,7 @@ mod inbound;
 mod lifecycle;
 mod ops;
 mod profile;
+mod repair;
 mod roles;
 mod signals;
 mod space_context;

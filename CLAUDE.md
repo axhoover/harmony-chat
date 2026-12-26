@@ -425,8 +425,8 @@ that still binds new work:
   (`crates/engine/src/engine/codec.rs`, the ONLY app-frame decoder; `relay` forwards opaque
   ciphertext and `store` logs typed `Message`s). Envelope kinds are an APPEND-ONLY registry
   (`KIND_CHAT`=0 / `KIND_PROFILE`=1 / `KIND_ACCOUNT`=2; 3 to 7 were the beats, now retired to the
-  signal lane below; `KIND_OP`=8 is a chat op with its per-device number, see the
-  acknowledgements rule below): never reorder or renumber, and new
+  signal lane below; `KIND_OP`=8 is a chat op with its per-device number, read only since
+  `KIND_LINKED_OP`=9 added its link, see the acknowledgements rule below): never reorder or renumber, and new
   wire info rides a NEW kind, NEVER a positional field on an existing wire struct. A kind this build
   does not know is SKIPPED (`decode_numbered` → `Ok(None)`, one `Warning`, the ratchet still
   advances). The version byte is the hard boundary: any other value is a typed error, and no older
@@ -463,7 +463,7 @@ that still binds new work:
   `Signal::Reach(MediaReach)` (where to dial a device for a call, see the call rule below), and
   protocol 30 `Signal::Ack(AckBeat)` (what a device holds, see the acknowledgements rule below).
   They are encoded as `[SIGNAL_VERSION=1] ‖ postcard(AppEnvelope { kind, body })` with their own
-  append-only registry (`codec::signal_kinds`: `TYPING`=4 / `STATE`=5 / `WATCHING`=6 / `REACH`=7 / `ACK`=8; 0 to 3 were the separate
+  append-only registry (`codec::signal_kinds`: `TYPING`=4 / `STATE`=5 / `WATCHING`=6 / `REACH`=7 / `ACK`=8 / `REPAIR_ASK`=9 / `REPAIR_OP`=10; 0 to 3 were the separate
   presence/version/status/screen-share beats, RETIRED, never reused; an unknown kind is skipped
   quietly). `MemberState` is FROZEN so every later build can still read `protocol`: new member-state
   information rides a NEW signal kind, never a new field. The beat is sent on every heartbeat
@@ -487,7 +487,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 30) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 31) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -1173,6 +1173,16 @@ that still binds new work:
   device's ack (`EngineEvent::MessageDelivered`, which overrides a failed send in the app)
   and resends it under the current epoch to a device whose fresh ack lacks it. A resend of
   an op we already hold is not surfaced again. Direct conversations are not numbered.
+  **Repair from any member's copy (R16, protocol 31).** Every numbered op (Leave included)
+  travels as `KIND_LINKED_OP`=9 (`LinkedOp { seq, prev, wire }`): `prev` is the chain value
+  (`codec::op_chain`) of the device's previous op, and every holder records each op's link
+  in the store (`OpLinkStore`, table `op_links`, deleted with the space). A device missing
+  ops in an INNER gap of another device's numbers asks one holder (`Signal::RepairAsk`=9),
+  which serves them from its log (`Signal::RepairOp`=10, one op per signal); an op is taken
+  ONLY if the next op we hold links to it (`repair::links_to`: id, number and own link hash
+  to its `prev`, same author, lower Lamport time), so the serving member is never trusted.
+  Taken ops pass expiry and erasure and are judged by the CURRENT roles (never from a
+  banned account). Never take a served op without that link check.
 - **A call member is dialed where it says it is (R13, protocol 29).** Each device in a call sends
   `Signal::Reach(MediaReach { endpoint, relay_url, direct_addrs, sent_ms })` every 10 s
   (`loop_state/reach.rs`): ONLY the relay url when it has a relay (no IP to members outside the

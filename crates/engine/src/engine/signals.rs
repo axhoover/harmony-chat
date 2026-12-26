@@ -224,6 +224,11 @@ impl<S: EngineStore> Engine<S> {
                 let device = harmony_account::device_id(&opened.device.device_key);
                 self.on_ack_beat(space, device, beat, now_ms, step)?;
             }
+            Signal::RepairAsk(ask) => {
+                let device = harmony_account::device_id(&opened.device.device_key);
+                self.on_repair_ask(space, device, ask, now_ms, step)?;
+            }
+            Signal::RepairOp(op) => self.on_repair_op(space, op, now_ms, step)?,
             Signal::Reach(reach) => {
                 if !reach.is_valid() {
                     step.events.push(EngineEvent::Warning(format!(

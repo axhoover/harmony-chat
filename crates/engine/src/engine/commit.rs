@@ -457,6 +457,7 @@ impl<S: EngineStore> Engine<S> {
         // removal.
         if self.deleted.contains_key(space) {
             self.store.clear_space(space)?;
+            self.store.delete_op_links(space)?;
             self.pending_sends.remove(space);
         }
         Ok(())

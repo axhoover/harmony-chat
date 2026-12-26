@@ -355,3 +355,98 @@ fn the_op_counter_survives_leaving_and_rejoining() {
         "a rejoined device never reuses a number its old peers hold"
     );
 }
+
+/// Alice founds the space and adds Bob, then Carol; all three at one epoch.
+fn trio() -> (Dev, Dev, Dev) {
+    let (mut alice, mut bob) = pair();
+    let mut carol = new_account("carol");
+    let kp = carol
+        .engine
+        .publish_key_package(&space())
+        .unwrap()
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .unwrap();
+    let commit = alice.engine.add_member(&space(), &kp, 1_100).unwrap();
+    let a = alice.id.clone();
+    deliver(&commit, &mut bob, &a, 1_100);
+    let finalized = alice.engine.tick(2_200).unwrap();
+    // Bob applies the add once his own short settle window has passed.
+    bob.engine.tick(2_200).unwrap();
+    let welcome = finalized
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .unwrap();
+    carol
+        .engine
+        .join_from_welcome(&space(), &welcome, 2_200)
+        .unwrap();
+    assert_eq!(alice.engine.epoch(&space()), carol.engine.epoch(&space()));
+    assert_eq!(bob.engine.epoch(&space()), carol.engine.epoch(&space()));
+    (alice, bob, carol)
+}
+
+/// Repair from any member's copy (docs/sync-model.md rule R16): Carol misses
+/// one of Alice's posts, Alice is gone before she could resend it, and the
+/// space moves on to a new epoch. Bob, who holds it, serves it, and Carol
+/// takes it because Alice's next post links to it.
+#[test]
+fn a_missed_op_is_repaired_from_another_members_copy_when_its_author_is_gone() {
+    let (mut alice, mut bob, mut carol) = trio();
+    let (a, b) = (alice.id.clone(), bob.id.clone());
+    let mut posts = Vec::new();
+    for (i, text) in ["first", "lost", "kept"].iter().enumerate() {
+        posts.push(
+            alice
+                .engine
+                .send_op(&space(), post(text), None, 3_000 + i as u64)
+                .unwrap(),
+        );
+    }
+    for (i, step) in posts.iter().enumerate() {
+        deliver(step, &mut bob, &a, 3_010);
+        if i != 1 {
+            deliver(step, &mut carol, &a, 3_010);
+        }
+    }
+    assert!(has_post(&bob, "lost") && !has_post(&carol, "lost"));
+    // From here on Alice is gone: nothing of hers is ticked or delivered.
+
+    // Bob rotates his keys: the epoch of Alice's posts is over, so nobody can
+    // decrypt them again from a buffer.
+    let update = bob.engine.self_update(&space(), 4_000).unwrap();
+    deliver(&update, &mut carol, &b, 4_000);
+    let ack = bob.engine.tick(5_100).unwrap();
+    carol.engine.tick(5_100).unwrap();
+    assert_eq!(bob.engine.epoch(&space()), carol.engine.epoch(&space()));
+
+    // Bob says what he holds (his tick's acknowledgement); Carol reads it.
+    deliver(&ack, &mut carol, &b, 6_000);
+
+    // Carol asks once the author has had its chance to resend.
+    carol.engine.tick(6_000).unwrap();
+    let ask = carol.engine.tick(40_000).unwrap();
+    assert!(!ask.outbound().is_empty(), "Carol asks a member for the op");
+    let served = deliver(&ask, &mut bob, &carol.id.clone(), 40_000);
+    assert!(!served.outbound().is_empty(), "Bob serves it from his log");
+    let got = deliver(&served, &mut carol, &b, 40_000);
+    assert!(has_post(&carol, "lost"), "{:?}", got.events);
+    assert!(carol
+        .engine
+        .held_ops(&space(), &alice.engine.device_id())
+        .contains(2));
+    // Served again, it is taken only once.
+    let again = deliver(&served, &mut carol, &b, 40_001);
+    assert!(!again
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::MessageReceived(_))));
+}

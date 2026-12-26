@@ -235,6 +235,16 @@ pub(crate) fn media_counter_key(space: &[u8], epoch: u64, kid: u64) -> Vec<u8> {
 /// Decode a stored message value. A row that does not decode is a typed error.
 /// The [`MembershipStore`] row key: `[slot tag][space utf8]`, so one slot's rows
 /// are a contiguous range in space-name order.
+/// Key of an op link: `space ‖ device ‖ seq BE`, so one space's links are one
+/// contiguous range.
+pub(crate) fn op_link_key(space: &[u8; 32], device: &[u8; 16], seq: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(32 + 16 + 8);
+    key.extend_from_slice(space);
+    key.extend_from_slice(device);
+    key.extend_from_slice(&seq.to_be_bytes());
+    key
+}
+
 pub(crate) fn membership_key(slot: MembershipSlot, space: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(1 + space.len());
     key.push(slot.tag());

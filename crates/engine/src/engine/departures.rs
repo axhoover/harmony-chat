@@ -74,7 +74,17 @@ impl<S: EngineStore> Engine<S> {
             content,
             lifetime_ms: None,
         };
-        let plaintext = encode_payload(&AppPayload::Chat(message))?;
+        // Numbered and linked like every op (D4, rule R16): the leaver's last
+        // op anchors its earlier ones, so members who missed one can still take
+        // it from any other member's copy once the leaver is gone.
+        let number = match (self.direct.contains_key(space), self.epoch(space)) {
+            (false, Some(epoch)) => {
+                let seq = self.assign_op_seq(space, &message.id, epoch, now_ms)?;
+                Some(self.link_own_op(space, seq, &message)?)
+            }
+            _ => None,
+        };
+        let plaintext = encode_numbered(&AppPayload::Chat(message), number)?;
         let mls = match self.spaces.get_mut(space) {
             Some(SpaceEntry::Active(a)) => a.group.encrypt_app(&self.signer, &plaintext)?,
             _ => return Err(EngineError::NotJoined(space.clone())),

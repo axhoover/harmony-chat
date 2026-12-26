@@ -925,6 +925,11 @@ pub enum Signal {
     /// What the sender holds: its explicit acknowledgement (see
     /// [`crate::AckBeat`]).
     Ack(crate::AckBeat),
+    /// A request for missed ops from one member's copy (see
+    /// [`crate::RepairAsk`]).
+    RepairAsk(crate::RepairAsk),
+    /// One op served from a member's copy (see [`crate::RepairOp`]).
+    RepairOp(crate::RepairOp),
 }
 
 /// One member's whole ephemeral state on a space, in ONE beat: whether it is
