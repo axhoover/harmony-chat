@@ -1017,6 +1017,9 @@ fn mixed_log() -> Vec<Message> {
         follow(201, ALICE, 9, 1, false),
         follow(202, ALICE, 4, 2, true),
         follow(203, BOB, 12, 2, false),
+        read_mark(204, ALICE, 13, &[(1, 5)], 40),
+        read_mark(205, ALICE, 14, &[(1, 3), (2, 7)], 30),
+        read_mark(206, BOB, 15, &[(3, 9)], 90),
     ]
 }
 
@@ -1033,6 +1036,36 @@ fn follow(tag: u8, author: u8, logical: u64, space: u8, joined: bool) -> Message
                     name: format!("space {space}"),
                     contacts: Vec::new(),
                     topic_check: None,
+                },
+            )),
+        }),
+    )
+}
+
+/// A read mark of channel GENERAL in space 1 naming `devices` (device byte, ops
+/// read up to) and Lamport `upto`.
+fn read_mark(tag: u8, author: u8, logical: u64, devices: &[(u8, u64)], upto: u64) -> Message {
+    op(
+        tag,
+        author,
+        logical,
+        Content::Personal(harmony_core_types::PersonalEntry {
+            key: harmony_core_types::PersonalKey::ReadMark {
+                space: SpaceId([1; 32]),
+                channel: harmony_core_types::ChannelId::GENERAL,
+            },
+            value: Some(harmony_core_types::PersonalValue::ReadMark(
+                harmony_core_types::ReadMark {
+                    logical: upto,
+                    devices: devices
+                        .iter()
+                        .map(|&(d, high)| {
+                            (
+                                harmony_core_types::DeviceId([d; 16]),
+                                harmony_core_types::OpRanges::up_to(high),
+                            )
+                        })
+                        .collect(),
                 },
             )),
         }),
@@ -1169,6 +1202,16 @@ fn every_fold_is_independent_of_arrival_order() {
         joined,
         vec![SpaceId([2; 32])],
         "only Alice's own entries count"
+    );
+    let mark = &personal.read_marks[&(SpaceId([1; 32]), harmony_core_types::ChannelId::GENERAL)];
+    assert_eq!(mark.logical, 40, "marks merge by union, not newest wins");
+    assert!(mark.covers(Some((harmony_core_types::DeviceId([1; 16]), 5)), 0));
+    assert!(mark.covers(Some((harmony_core_types::DeviceId([2; 16]), 7)), 0));
+    assert!(
+        !mark
+            .devices
+            .contains_key(&harmony_core_types::DeviceId([3; 16])),
+        "only Alice's own marks count"
     );
     for seed in 0..200 {
         let permuted = shuffled(&log, seed);

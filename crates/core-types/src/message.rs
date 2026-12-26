@@ -136,6 +136,12 @@ pub struct PersonalEntry {
 pub enum PersonalKey {
     /// Whether the person's devices should be in this space.
     Space(crate::SpaceId),
+    /// What the person has read in one channel of a space (R17). Unlike other
+    /// keys, every entry counts: marks merge by union, never newest-wins.
+    ReadMark {
+        space: crate::SpaceId,
+        channel: crate::ChannelId,
+    },
 }
 
 /// The value of a [`PersonalEntry`]; its variant matches the key's family
@@ -144,6 +150,8 @@ pub enum PersonalKey {
 pub enum PersonalValue {
     /// For [`PersonalKey::Space`].
     Space(SpaceFollow),
+    /// For [`PersonalKey::ReadMark`].
+    ReadMark(crate::ReadMark),
 }
 
 /// Whether the person's devices should be in a space, and how a device that is not
@@ -172,10 +180,15 @@ pub const MAX_FOLLOW_NAME_CHARS: usize = 100;
 impl PersonalEntry {
     /// Whether the value (if any) belongs to the key's family.
     pub fn is_consistent(&self) -> bool {
-        match (&self.key, &self.value) {
-            (_, None) => true,
-            (PersonalKey::Space(_), Some(PersonalValue::Space(_))) => true,
-        }
+        matches!(
+            (&self.key, &self.value),
+            (_, None)
+                | (PersonalKey::Space(_), Some(PersonalValue::Space(_)))
+                | (
+                    PersonalKey::ReadMark { .. },
+                    Some(PersonalValue::ReadMark(_))
+                )
+        )
     }
 }
 
@@ -590,6 +603,13 @@ impl Content {
                             return Err(ContentError::Personal);
                         }
                         Ok(())
+                    }
+                    Some(PersonalValue::ReadMark(mark)) => {
+                        if mark.is_valid() {
+                            Ok(())
+                        } else {
+                            Err(ContentError::Personal)
+                        }
                     }
                     None => Ok(()),
                 }

@@ -1123,6 +1123,23 @@ pub(crate) enum Command {
         limit: usize,
         reply: oneshot::Sender<Result<Vec<Message>, RunnerError>>,
     },
+    /// The person has seen a channel now (rule R17).
+    MarkRead {
+        space: SpaceId,
+        channel: ChannelId,
+    },
+    /// Start a channel's read mark at a Lamport time when it has none.
+    SeedReadMark {
+        space: SpaceId,
+        channel: ChannelId,
+        logical: u64,
+    },
+    UnreadLines {
+        space: SpaceId,
+        channel: ChannelId,
+        limit: usize,
+        reply: oneshot::Sender<Result<Vec<Message>, RunnerError>>,
+    },
     Epoch {
         space: SpaceId,
         reply: oneshot::Sender<Option<u64>>,
@@ -2003,6 +2020,51 @@ impl RunnerHandle {
         .await?
     }
 
+    /// The person has seen `channel` of `space` now: every op this device holds
+    /// there is read (rule R17), and the person's other devices learn it
+    /// through the note to self.
+    pub async fn mark_read(&self, space: SpaceId, channel: ChannelId) -> Result<(), RunnerError> {
+        self.commands
+            .send(Command::MarkRead { space, channel })
+            .await
+            .map_err(|_| RunnerError::Send)
+    }
+
+    /// Start `channel`'s read mark at Lamport time `logical` when it has none (a
+    /// read position this app kept before marks named ops by number).
+    pub async fn seed_read_mark(
+        &self,
+        space: SpaceId,
+        channel: ChannelId,
+        logical: u64,
+    ) -> Result<(), RunnerError> {
+        self.commands
+            .send(Command::SeedReadMark {
+                space,
+                channel,
+                logical,
+            })
+            .await
+            .map_err(|_| RunnerError::Send)
+    }
+
+    /// Up to `limit` of `channel`'s unread feed lines (not ours, not read on
+    /// any of the person's devices), oldest first: what its badges count.
+    pub async fn unread_lines(
+        &self,
+        space: SpaceId,
+        channel: ChannelId,
+        limit: usize,
+    ) -> Result<Vec<Message>, RunnerError> {
+        self.request(|reply| Command::UnreadLines {
+            space,
+            channel,
+            limit,
+            reply,
+        })
+        .await?
+    }
+
     /// The current MLS epoch for `space`, or `None` if not an active member.
     pub async fn epoch(&self, space: SpaceId) -> Result<Option<u64>, RunnerError> {
         self.request(|reply| Command::Epoch { space, reply }).await
@@ -2507,6 +2569,7 @@ impl Runner {
             last_protect_refresh_ms: 0,
             follow: crate::loop_state::private_follow::FollowState::default(),
             linked: crate::loop_state::linked_spaces::LinkedState::default(),
+            read_marks: crate::loop_state::read_marks::ReadMarkState::default(),
             deletion: crate::loop_state::deletion_query::DeletionQueries::default(),
             membership: crate::loop_state::membership::MembershipState {
                 welcome_dest: HashMap::new(),

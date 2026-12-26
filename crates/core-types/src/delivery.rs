@@ -94,6 +94,20 @@ impl OpRanges {
             && self.0.windows(2).all(|w| w[0].1.saturating_add(1) < w[1].0)
     }
 
+    /// Append `(low, high)` above every range held, for a caller building the set
+    /// from ranges that are already sorted, disjoint and non-adjacent.
+    pub(crate) fn insert_range(&mut self, low: u64, high: u64) {
+        if low >= 1
+            && low <= high
+            && self
+                .0
+                .last()
+                .is_none_or(|&(_, h)| h.saturating_add(1) < low)
+        {
+            self.0.push((low, high));
+        }
+    }
+
     /// The sequence numbers below the highest one that the set lacks (the
     /// visible gaps), at most `limit` of them, lowest first.
     pub fn missing(&self, limit: usize) -> Vec<u64> {

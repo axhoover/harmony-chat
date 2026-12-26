@@ -1808,6 +1808,12 @@ fn op_links_survive_reopen_and_are_deleted_per_space() {
         store.save_op_link(&a, &d1, 2, b"a-1-2").expect("save");
         store.save_op_link(&a, &d2, 1, b"a-2-1").expect("save");
         store.save_op_link(&b, &d1, 1, b"b-1-1").expect("save");
+        store
+            .save_op_number(&a, &MessageId([3; 32]), &d1, 2)
+            .expect("save");
+        store
+            .save_op_number(&b, &MessageId([3; 32]), &d2, 9)
+            .expect("save");
     }
     let mut store = RedbStore::open(&path).expect("reopen");
     assert_eq!(
@@ -1819,7 +1825,19 @@ fn op_links_survive_reopen_and_are_deleted_per_space() {
         Some(&b"a-2-1"[..])
     );
     assert_eq!(store.load_op_link(&a, &d2, 2).expect("load"), None);
+    assert_eq!(
+        store.load_op_number(&a, &MessageId([3; 32])).expect("load"),
+        Some((d1, 2))
+    );
     store.delete_op_links(&a).expect("delete");
+    assert_eq!(
+        store.load_op_number(&a, &MessageId([3; 32])).expect("load"),
+        None
+    );
+    assert_eq!(
+        store.load_op_number(&b, &MessageId([3; 32])).expect("load"),
+        Some((d2, 9))
+    );
     assert_eq!(store.load_op_link(&a, &d1, 1).expect("load"), None);
     assert_eq!(store.load_op_link(&a, &d2, 1).expect("load"), None);
     assert_eq!(

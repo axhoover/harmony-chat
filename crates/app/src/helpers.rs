@@ -319,6 +319,17 @@ pub(crate) fn member_dot(
 /// no new messages does not churn the file. A save error is logged by
 /// [`persist_settings`], never fatal.
 pub(crate) fn mark_read(mut ui: Ui, space: &SpaceId, channel: &ChannelId, logical: u64) {
+    // The engine's read mark (rule R17) names ops by number, so it moves even
+    // when the Lamport watermark does not (a late post from an offline author).
+    if let Some(session) = ui.session.peek().as_ref() {
+        let handle = session.handle.clone();
+        let (space, channel) = (space.clone(), *channel);
+        dioxus::core::spawn_forever(async move {
+            if let Err(e) = handle.mark_read(space, channel).await {
+                tracing::warn!("could not mark a channel read: {e}");
+            }
+        });
+    }
     let mut next = ui.settings.peek().clone();
     let entry = next.last_read.entry(read_key(space, channel)).or_insert(0);
     if logical <= *entry {
@@ -371,12 +382,17 @@ pub(crate) async fn load_space_window(
             quoted.extend(page.reply_targets);
             loaded.extend(page.messages);
         }
+        // A read position kept before read marks named ops by number starts the
+        // channel's mark (once; the runner ignores it when a mark exists).
         let marker = read_marker(&last_read, space, &channel.id);
+        let _ = handle
+            .seed_read_mark(space.clone(), channel.id, marker)
+            .await;
         if let Ok(lines) = handle
-            .channel_lines_after(space.clone(), channel.id, marker, BADGE_SCAN_LINES)
+            .unread_lines(space.clone(), channel.id, BADGE_SCAN_LINES)
             .await
         {
-            counts.push((channel.id, badge_counts(&lines, &channel.id, marker, me)));
+            counts.push((channel.id, badge_counts(&lines, &channel.id, me)));
         }
     }
     let mut seen = HashSet::new();
@@ -396,18 +412,48 @@ pub(crate) async fn load_space_window(
     set_space_history(ui, space, loaded);
 }
 
-/// The `(unread, mentions)` badge counts of `channel` over `lines` (its feed lines
-/// past the watermark `marker`). PURE.
-pub(crate) fn badge_counts(
-    lines: &[Message],
-    channel: &ChannelId,
-    marker: u64,
-    me: &IdentityId,
-) -> (u32, u32) {
+/// The `(unread, mentions)` badge counts of `channel` over `lines` (its unread
+/// feed lines, as the engine lists them by read mark, rule R17). PURE.
+pub(crate) fn badge_counts(lines: &[Message], channel: &ChannelId, me: &IdentityId) -> (u32, u32) {
     (
-        harmony_model::unread_in_channel(lines, channel, marker, me),
-        harmony_model::mentions_in_channel(lines, channel, marker, me),
+        harmony_model::unread_in_channel(lines, channel, 0, me),
+        harmony_model::mentions_in_channel(lines, channel, 0, me),
     )
+}
+
+/// Count `channel`'s badges again from the engine's unread lines (its read mark
+/// changed on another of the person's devices). The channel in view keeps none.
+pub(crate) async fn recount_channel(
+    ui: Ui,
+    handle: &RunnerHandle,
+    space: &SpaceId,
+    channel: ChannelId,
+    me: &IdentityId,
+) {
+    let viewing =
+        ui.selected.peek().as_ref() == Some(space) && channel_in_view_now(ui, space) == channel;
+    let (u, m) = if viewing {
+        (0, 0)
+    } else {
+        match handle
+            .unread_lines(space.clone(), channel, BADGE_SCAN_LINES)
+            .await
+        {
+            Ok(lines) => badge_counts(&lines, &channel, me),
+            Err(_) => return,
+        }
+    };
+    for (mut signal, count) in [(ui.unread, u), (ui.mentions, m)] {
+        let mut map = signal.write();
+        if count > 0 {
+            map.entry(space.clone()).or_default().insert(channel, count);
+        } else if let Some(per_channel) = map.get_mut(space) {
+            per_channel.remove(&channel);
+            if per_channel.is_empty() {
+                map.remove(space);
+            }
+        }
+    }
 }
 
 /// Load the next page of `channel`'s feed in `space` (the lines older than every

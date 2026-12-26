@@ -1420,6 +1420,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     .write()
                     .insert(space, "waiting for approval…".to_string());
             }
+            EngineEvent::ReadMarkChanged { space, channel } => {
+                recount_channel(ui, &session.handle, &space, channel, &session.me).await;
+            }
             EngineEvent::SpaceJoined(space) => {
                 ui.joining.write().retain(|c| c != &space);
                 ui.join_status.write().remove(&space);

@@ -6,11 +6,16 @@
 //! after seeing a join (a later Lamport time) wins causally. Only entries the
 //! account itself wrote count (the engine accepts them only in that account's own
 //! note to self; the fold checks the author again).
+//!
+//! Read marks (R17) are the exception: every entry counts, merged by union
+//! ([`ReadMark::merge`]), so what any of the person's devices read is read
+//! whatever order the marks arrive in.
 
 use std::collections::BTreeMap;
 
 use harmony_core_types::{
-    Content, IdentityId, Message, PersonalKey, PersonalValue, SpaceFollow, SpaceId,
+    ChannelId, Content, IdentityId, Message, PersonalKey, PersonalValue, ReadMark, SpaceFollow,
+    SpaceId,
 };
 
 use crate::{order_key, ordered_valid, OrderKey};
@@ -20,6 +25,8 @@ use crate::{order_key, ordered_valid, OrderKey};
 pub struct PersonalState {
     /// Per key: the winning entry's order key and value (`None` = cleared).
     pub entries: BTreeMap<PersonalKey, (OrderKey, Option<PersonalValue>)>,
+    /// Per channel of a space, the union of every read mark written.
+    pub read_marks: BTreeMap<(SpaceId, ChannelId), ReadMark>,
 }
 
 impl PersonalState {
@@ -27,7 +34,7 @@ impl PersonalState {
     pub fn space(&self, space: &SpaceId) -> Option<&SpaceFollow> {
         match self.entries.get(&PersonalKey::Space(space.clone()))? {
             (_, Some(PersonalValue::Space(follow))) => Some(follow),
-            (_, None) => None,
+            _ => None,
         }
     }
 
@@ -66,6 +73,16 @@ pub fn fold_personal(ops: &[Message], owner: &IdentityId) -> PersonalState {
             continue;
         };
         if op.author != *owner {
+            continue;
+        }
+        if let (PersonalKey::ReadMark { space, channel }, Some(PersonalValue::ReadMark(mark))) =
+            (&entry.key, &entry.value)
+        {
+            state
+                .read_marks
+                .entry((space.clone(), *channel))
+                .or_default()
+                .merge(mark);
             continue;
         }
         // Ordered ascending, so a later op always replaces an earlier one.

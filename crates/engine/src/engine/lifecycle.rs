@@ -323,6 +323,7 @@ impl<S: EngineStore> Engine<S> {
         // Keep only our op counter, so a rejoin never reuses a number (D4).
         self.forget_delivery(space)?;
         self.forget_repair(space)?;
+        self.forget_read_marks(space)?;
         // Drop the relay's in-memory state (buffer, ack marks, catch-up cursors).
         self.relay.forget_space(space);
         // Purge the durable per-space records. Each delete is idempotent.

@@ -436,6 +436,13 @@ pub enum EngineEvent {
         space: SpaceId,
         watchers: Vec<IdentityId>,
     },
+    /// What the person has read in `channel` of `space` changed on another of
+    /// their devices (rule R17): its badges should be counted again
+    /// (`RunnerHandle::unread_lines`). RUNNER-emitted.
+    ReadMarkChanged {
+        space: SpaceId,
+        channel: harmony_core_types::ChannelId,
+    },
     /// We founded or joined `space` (it is now active).
     SpaceJoined(SpaceId),
     /// We LEFT `space`: all local state for it (membership, history, relay

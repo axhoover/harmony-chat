@@ -362,6 +362,9 @@ pub enum MembershipSlot {
     /// The engine's record of which numbered ops of each device this device HOLDS
     /// in a space (docs/sync-model.md D4): what its acknowledgements say.
     DeliveryIn = 7,
+    /// The engine's READ MARKS of a space's channels (docs/sync-model.md R17):
+    /// per channel, the ops read, named by their author device's number.
+    ReadMarks = 8,
 }
 
 impl MembershipSlot {
@@ -424,7 +427,24 @@ pub trait OpLinkStore {
         seq: u64,
     ) -> Result<Option<Vec<u8>>, StoreError>;
 
-    /// Delete every link of `space`. Idempotent.
+    /// Persist the NUMBER of the op with id `message` in `space`: its author
+    /// device and sequence number (rule R17: a read mark names ops by number).
+    fn save_op_number(
+        &mut self,
+        space: &SpaceId,
+        message: &MessageId,
+        device: &DeviceId,
+        seq: u64,
+    ) -> Result<(), StoreError>;
+
+    /// The number of the op with id `message` in `space`, if recorded.
+    fn load_op_number(
+        &self,
+        space: &SpaceId,
+        message: &MessageId,
+    ) -> Result<Option<(DeviceId, u64)>, StoreError>;
+
+    /// Delete every link and op number of `space`. Idempotent.
     fn delete_op_links(&mut self, space: &SpaceId) -> Result<(), StoreError>;
 }
 
