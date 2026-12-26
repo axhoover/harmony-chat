@@ -143,6 +143,13 @@ Shell / tooling:
                   GitHub, docs/releasing.md), the verified staged download (size + SHA-256) and the per-OS in-place install. NO
                   networking (the app fetches and feeds it bytes) and NO protocol crate: it depends on
                   none of the planes. EVERY decision about what may be installed lives here.
+- `sim`         — `harmony-sim`: TEST-ONLY multi-device SIMULATOR (docs/simulator.md). Real engines
+                  (real MLS, relay buffer, `MemoryStore`) for several accounts and linked devices over an
+                  in-memory network; a seeded schedule of posts, delays, lost frames, offline gaps,
+                  restarts, catch-ups and commits, then a heal and a check of P1/P3/P4. `Sim` also drives
+                  directed situations step by step. `tests/known_gaps.rs` asserts the gaps open TODAY
+                  (the PR that closes one flips its test); `seeded.rs` holds what must pass now, and the
+                  PR that closes a gap switches its dimension on there. Nothing depends on it.
 - `xtask`       — dev task runner (`ci`) + release tooling (`release-manifest`, `release-verify`),
                   which reuses `updater`'s manifest code so what CI publishes is by construction what
                   the app accepts.
@@ -176,6 +183,32 @@ Shell / tooling:
   `cargo install cargo-deny --locked`). Adding a new dependency can introduce a new
   license/advisory that passes the other three but fails CI — catch it locally.
   Shortcut: `cargo xtask ci` runs this exact set fail-fast in one command.
+
+## Preventing bugs (docs/preventing-bugs.md, 2026-12-25)
+Almost every bug so far was found AFTER merge (GUI test rounds, reading code against a
+model, the security audit, Alex), not by the ~1,100 tests: they never set up the situation
+that broke. `docs/preventing-bugs.md` groups those bugs by cause. The rules:
+- **Every bug fix starts with a failing test** that reproduces it (not only sync bugs), and
+  the test name says what the user would have seen.
+- **Prefer one test of an invariant over many examples.** A new test should cover a
+  situation the suite does not set up yet (below), not repeat one it does.
+- **Before opening a PR, answer the questions in `.github/pull_request_template.md`** for the
+  change. Each is a group of past bugs:
+  1. *Device or account?* Run it in your head with one person on TWO linked devices. Anything
+     a device does or holds is keyed by `DeviceId` (see Sync model below).
+  2. *Which carrier?* Does it still work if the op arrives by catch-up, the relay folder, a
+     newcomer bundle, link history or a direct route, or arrives late? Obligations are
+     level-triggered.
+  3. *Lifecycle?* Quit, crash or restart halfway; offline throughout; removed, left, rejoined;
+     a fresh store and a reopened one.
+  4. *Who enforces it?* Every receiver, from agreed state only, also against a HOSTILE member
+     sending what an honest client never sends. Test limits at limit−1, limit and limit+1.
+  5. *Other builds?* What an older build does with it (skip, placeholder, or silently drop
+     fields when it re-encodes). Bump `PROTOCOL_VERSION` / `SCHEMA_VERSION` as required.
+  6. *App?* A command that must reach the runner is spawned with `spawn_forever` when the
+     component that starts it can close (edit box, confirm, picker: cancelled three times).
+- **A PR that bumps `PROTOCOL_VERSION` gets an adversarial review** (`/security-review` or an
+  equivalent pass, findings in the PR) before it is marked ready.
 
 ## Dependency policy
 - Add the fast-moving crates with `cargo add` so versions are real, not guessed.
@@ -1215,6 +1248,10 @@ wrong (acknowledgements, downloads, commit winners) against their expected outco
   (`(logical, id)` for ops, `(version, H(record))` for profiles), never by arrival.
 - Bugs found by reading code against the model are reproduced with a failing test before
   they are fixed.
+- **A change to a sync rule runs the simulator** (`cargo test -p harmony-sim`, and a wider
+  sweep with `SIM_SEEDS=1..50 cargo test -p harmony-sim --test seeded -- --ignored
+  --nocapture`); a fix for a gap in `known_gaps.rs` flips that test and switches the
+  dimension on in `seeded.rs`.
 
 ## The two planes & design records
 Voice/video calls ride a media plane that is SEPARATE from and PARALLEL to the message
