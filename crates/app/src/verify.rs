@@ -161,7 +161,10 @@ pub(crate) fn VerifySection(identity: IdentityId, name: String) -> Element {
                 }
                 button {
                     class: "btn-ghost verify-action",
-                    onclick: move |_| set_verified(ui, &unmark, false),
+                    onclick: move |_| {
+                        set_verified(ui, &unmark, false);
+                        crate::settings_sync::publish_verified(ui, unmark.clone(), false);
+                    },
                     "Remove"
                 }
             }
@@ -199,6 +202,7 @@ pub(crate) fn VerifySection(identity: IdentityId, name: String) -> Element {
                     class: "btn-accent",
                     onclick: move |_| {
                         set_verified(ui, &mark, true);
+                        crate::settings_sync::publish_verified(ui, mark.clone(), true);
                         comparing.set(false);
                     },
                     "They match"

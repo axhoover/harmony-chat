@@ -237,6 +237,8 @@ impl LoopState {
         let state = self.personal_state(engine);
         // What the person read on their other devices (R17).
         self.merge_read_marks(engine, &state);
+        // The person's settings, for the app to apply (R17).
+        self.report_settings(engine, &state);
         tracing::debug!(
             entries = state.entries.len(),
             "following the person's spaces"

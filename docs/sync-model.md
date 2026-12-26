@@ -41,7 +41,7 @@ device.
 | B_d | Blob store: a set of BLAKE3 hashes | Availability: fetched on demand by hash |
 | P_d | Record cache: profiles, account records | Register per account with a total order |
 | Σ_d | Soft state: presence, status, typing, screen share, watchers | Ephemeral, newest beat per device wins, refreshed by heartbeat |
-| U_d | App settings: read marks, verified marks, volumes, notification levels | Device file; person settings to be synced (D3) |
+| U_d | App settings: read marks, verified marks, volumes, notification levels | Read marks: per channel, the ops read named by author device and number (R17); person settings: note to self, newest per key (R17); the rest stays in the device file |
 
 ### Ops and views
 
@@ -87,7 +87,7 @@ A carrier is any path by which state moves between devices.
 - **P7 Soft-state convergence.** Within one heartbeat, every device shows, for account a,
   the same function of the newest beat of each device in D(a).
 - **P8 Person-level coherence.** The settings that describe the person converge across
-  D(a) (which ones: D3).
+  D(a) (which ones: R17).
 - **P9 Honest marks.** A delivery mark is a monotone function of evidence the device has
   observed, and it eventually reflects that evidence whichever carrier produced it.
 
@@ -123,7 +123,8 @@ missed in every configuration where the data comes by another.
 | The person's spaces (joined or left) | the person, from any of their devices | note-to-self ops (`Content::Personal`): its DM routes, relay, bundle | per space, the greatest key(o) wins (R12) | **fixed** (L11) |
 | Where to dial a device for a call (media reach) | each device in a call | signal lane | per device, newest `sent_ms`; forgotten after 35 s (R13) | **fixed** (L12) |
 | A space's deletion, after every member forgot the space | the owner, signed | the deleting commit's context, then tombstones via deletion queries | final; applied only from the owner the asker knows (R14) | **fixed** (L10) |
-| Read marks, verified marks, declined invitations, volumes, notification levels | the person | none (device file) | none | per device only (F7, D3); the carrier is R12's |
+| Read marks | the person, from any of their devices | note-to-self ops (`PersonalKey::ReadMark`, 30-day lifetime) | union per channel: the op numbers read per author device, plus a Lamport floor for ops with no number (R17) | **fixed** (F7, L2) |
+| Verified marks, declined private channels, volumes, notification levels | the person | note-to-self ops (`PersonalKey::{Verified, PrivateLeft, Volume, Notify}`) | per key, the greatest key(o) wins; a verified mark holds only under the root it names (R17) | **fixed** (F7) |
 | Delivery marks | local | acknowledgements | Saved (not handed on yet), Handed on (a neighbour or the relay took it), Received (another device acknowledged it); Received overrides a "not sent" (D5) | **fixed** (F5) |
 
 ## 4. Which carrier triggers which follow-up
@@ -139,6 +140,8 @@ The same op can arrive by seven carriers. A follow-up that is driven from the lo
 | Fetch avatar bytes | `auto_fetch_avatars` on gossip and catch-up steps | gossip, catch-up only |
 | Reply with our own beat | `reply_to_new_presence` on gossip; heartbeat | gossip, heartbeat |
 | Join or leave a space the person joined or left on another device | `loop_state/linked_spaces.rs`: the fold of the note to self, at start, every 15 s, and at once when a personal entry lands | any carrier of the note to self |
+| Count a channel's badges again after another device read it (R17) | `loop_state/read_marks.rs`: each linked-spaces run unions the person's marks into the engine's and emits `ReadMarkChanged` for a mark that grew | any carrier of the note to self |
+| Apply the person's settings (R17) | `loop_state/settings.rs`: each linked-spaces run reports each key's winner (`PersonalSettings`) when the list changed; the app re-applies a verified mark when it meets the account or sees its root rotate | any carrier of the note to self |
 | Dial a call member | `loop_state/reach.rs`: on a roster change, on every reach beat, and every 10 s for a call member we have no media connection to | signal lane, learned peers, gossip neighbours |
 | Ask for ops a device numbered and we lack (D4) | `Engine::note_op_received` (a gap in a device's numbers, on any carrier that decrypts the op) and `on_ack_beat` (the device's own acknowledgement shows a tail), at most every 10 s per space | any carrier |
 | Ask a member for ops in an inner gap (R16) | `Engine::repair_tick`, from every tick: an inner gap in a device's numbers above its floor, whose next op we hold with a link, asked of one member whose acknowledgement holds it (rotating), at most every 30 s per space and 16 ops per ask | any carrier (the gap and the link are recorded on every carrier that decrypts an op) |
@@ -203,13 +206,13 @@ adds it here and checks every obligation against it.
 | F4 | Member state keyed per account: two devices overwrite each other | P7 | R4 | **fixed** |
 | F5 | Delivery mark set once, never revised | P9 | D5 | **fixed**: an acknowledgement marks it Received |
 | F6 | Profile versions tie across devices and stay divergent | P6 | R6 | **fixed** |
-| F7 | Person-level settings stay on one device | P8 | D3 | adopted |
+| F7 | Person-level settings stay on one device | P8 | D3, R17 | **fixed** |
 | F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | research | DEFERRED #6 |
 | F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | **fixed** while every member reaches the relay; a member that cannot still follows gossip |
 | F10 | No repair of history older than the peer buffer | P3 | D4, R16 | **fixed** for inner gaps: any member serves from its log, checked by links; a lost NEWEST op of a device that is gone for good, and history from before a device joined, stay out of reach |
 | F11 | OpenMLS keeps a sender's message key for only 4 newer messages from that sender (`out_of_order_tolerance` 5), so a frame lost on gossip and read later by catch-up or the relay folder, after 5 live ones, can never be decrypted. Found by the simulator (docs/simulator.md) | P3 | R2, R16 | kept at 5 on purpose: the author's resend under the current generation (R2) and repair from any member's copy (R16) deliver the op anyway. Measured for a window of 64 (PQ suite, two members): a message write grows from ~2.35 KB to ~2.65 KB with no loss, up to ~9.3 KB (vs ~2.8 KB) with every other frame lost and ~15.7 KB (vs ~3.2 KB) right after 64 lost in a row, per lossy sender, and the skipped keys would sit on disk until used (forward secrecy, RFC 9420 §9.2) |
 | L1 | One op stamped at the fixed Lamport cap pinned every receiver's engine-wide clock; their later ops were dropped by everyone, in every space | P3 | R7 | **fixed** |
-| L2 | A read mark over Lamport time misses ops that arrive late with a low time (offline posts) | P8 | D3 (per-device receipt order) | adopted, sync thread |
+| L2 | A read mark over Lamport time misses ops that arrive late with a low time (offline posts) | P8 | D3, R17 (ops named by device and number) | **fixed** |
 | L3 | Roles survived a kick or a leave, so rejoining restored them | P2 | R9 | **fixed** |
 | L4 | An older build dropped context fields it did not know when it edited the context | P1 | R11 | **fixed** |
 | L5 | Call ops name an account: one device leaving took the person out of a call another device was in | P4 | R8 | **fixed** |
@@ -380,14 +383,41 @@ adds it here and checks every obligation against it.
   module does not model it: its safety rests on the hash chain, checked by unit tests
   (`engine::repair`), and the end-to-end case is `tests/delivery.rs`.
 
-### Adopted, not yet built
-
-- **D3 Person settings follow the person.** (Its carrier is built: R12.) Read marks, verified marks, declined
-  invitations, notification levels, mutes and per-person volume ride the note-to-self
-  conversation as ops: a max-register per read watermark, a last-writer-wins register per
-  toggle keyed by (logical time, device), and a set with tombstones for verified marks,
-  cleared on `AccountForked` and on root rotation. Theme, text size, audio devices,
-  auto-watch and pane widths stay on the device.
+- **R17 Read marks and settings follow the person (D3, protocol 32).** A channel's read
+  mark is a `ReadMark { logical, devices }`: per author device, the ranges of op numbers
+  read (R2's per-device numbers, the same on every device), and a Lamport floor for ops
+  that carry no number (a newcomer bundle's, a direct conversation's) or come from a
+  device the mark does not name. An op is read if its author device is named and its
+  number is in the ranges, else if its Lamport time is at most the floor; so a post written
+  offline, which lands late with a LOW Lamport time, is unread when it lands (logic review
+  L2, `tests/logic_findings.rs`). Seeing a channel absorbs every op this device holds there
+  and names every roster device (empty ranges for one we hold nothing of), with the floor
+  at the space clock (`Engine::mark_read`). Marks merge by UNION
+  (`ReadMark::merge`), a CRDT, so no device's reading is lost whatever the order; a mark
+  keeps at most 64 devices (the least-read go, falling back to the floor) and 8 ranges per
+  device (the lowest gaps are filled: an op may read as read, never the reverse). The
+  engine keeps the marks (`MembershipSlot::ReadMarks`), lists a channel's unread lines
+  (`Engine::unread_lines`, which the app's badges count) and finds each op's number by id
+  (table `op_numbers`, written with its link). The runner (`loop_state/read_marks.rs`)
+  writes a changed mark into the note to self as `PersonalKey::ReadMark` at most every
+  10 s per channel, with a 30-day lifetime (a device's later mark holds everything its
+  earlier ones did), and every linked-spaces run merges the union of the person's marks
+  and tells the app which channels to count again. The person's SETTINGS ride the same
+  note to self, newest per key: `Verified(account)` (`Some(k)` = verified under the
+  account's k-th root: a device whose view of the account has another root does not show
+  it, so a rotation ends the mark everywhere with no write; a fork keeps the sequence, so
+  the device that sees one writes the mark off), `Volume(account)` (thousandths, ≤ 2000),
+  `Notify(None | space)` and `PrivateLeft(space)`. The runner (`loop_state/settings.rs`)
+  writes the app's changes (newest per key, every 10 s) and reports each key's winner to
+  the app, minus keys it is still writing; once the account has another device and a note
+  to self, the app writes every setting the report lacks. A device alone in its account
+  writes nothing. Residuals: a direct conversation's mark stays on the device (its ops are
+  not numbered); a setting changed while the device could not share it is overwritten by
+  an older entry from another device. A device that joins the note to self later gets
+  each key's NEWEST entry in its bundle (`bundle.rs`), so old read marks never crowd the
+  person's spaces out of the budget; an older concurrent read mark left out only reads as
+  unread. Theme,
+  text size, audio devices, auto-watch and pane widths stay on the device.
 
 ## 7. The TLA+ model
 

@@ -99,6 +99,31 @@ impl<S: EngineStore> Engine<S> {
                     || self.permitted(space, &m.author, &m.content)
             })
             .collect();
+        // Of a person's own entries only each key's newest travels: the fold
+        // keeps nothing else of the newest-wins keys, and for a read mark (merged by
+        // union) an older one only adds what the newest may lack, which then reads as
+        // unread, never the reverse. So years of read marks never push the person's
+        // spaces out of the budget (R17).
+        let mut newest_personal: HashMap<&harmony_core_types::PersonalKey, (u64, &MessageId)> =
+            HashMap::new();
+        for m in &live {
+            if let Content::Personal(entry) = &m.content {
+                let key = (m.time.logical, &m.id);
+                let slot = newest_personal.entry(&entry.key).or_insert(key);
+                if key > *slot {
+                    *slot = key;
+                }
+            }
+        }
+        let live: Vec<&Message> = live
+            .into_iter()
+            .filter(|m| match &m.content {
+                Content::Personal(entry) => {
+                    newest_personal.get(&entry.key) == Some(&(m.time.logical, &m.id))
+                }
+                _ => true,
+            })
+            .collect();
         let mut entries = Vec::new();
         let mut used = 0usize;
         // A member switched history sharing off (`PolicyChange::ShareHistory(false)`,
@@ -379,5 +404,24 @@ impl<S: EngineStore> Engine<S> {
             Some(SpaceEntry::Active(a)) => Ok(a.group.seal_bundle(&self.signer, &body)?),
             _ => Err(EngineError::NotJoined(space.clone())),
         }
+    }
+}
+
+impl<S: EngineStore> Engine<S> {
+    /// Test-only: the contents a newcomer to `space` would get in its state
+    /// bundle now, in bundle order. `#[doc(hidden)]`; production never calls it.
+    #[doc(hidden)]
+    pub fn state_bundle_contents_for_test(
+        &self,
+        space: &SpaceId,
+        now_ms: u64,
+    ) -> Result<Vec<Content>, EngineError> {
+        let body = self.state_bundle_body(space, now_ms)?;
+        let bundle: StateBundle = decode_body(body.get(1..).unwrap_or_default())?;
+        Ok(bundle
+            .entries
+            .into_iter()
+            .map(|e| decode_content(e.wire.content_kind, e.wire.content_body))
+            .collect())
     }
 }

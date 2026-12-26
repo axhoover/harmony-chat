@@ -1045,6 +1045,7 @@ pub(crate) fn apply_participant_volume(mut ui: Ui, identity: IdentityId, percent
         next.volumes.insert(hex, gain);
     }
     ui.settings.set(next);
+    crate::settings_sync::publish_volume(ui, identity.clone(), gain);
     // Apply to the live mixer (the runner owns the authoritative gain state).
     if let Some(session) = ui.session.peek().clone() {
         spawn(async move {

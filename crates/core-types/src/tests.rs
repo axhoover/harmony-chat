@@ -646,3 +646,41 @@ fn signature_key_enforces_its_length_on_every_path() {
     let short = postcard::to_allocvec(&vec![7u8; 32]).expect("serialize");
     assert!(postcard::from_bytes::<SignatureKey>(&short).is_err());
 }
+
+/// R17 settings: a volume entry is refused past 2.0x (limit-1, limit, limit+1),
+/// and a value from another family than its key is refused.
+#[test]
+fn personal_settings_are_checked_at_their_limits() {
+    let who = IdentityId([3; 32]);
+    let volume = |permille| {
+        Content::Personal(PersonalEntry {
+            key: PersonalKey::Volume(who.clone()),
+            value: Some(PersonalValue::Volume(permille)),
+        })
+        .validate()
+    };
+    assert!(volume(MAX_PERSONAL_VOLUME_PERMILLE - 1).is_ok());
+    assert!(volume(MAX_PERSONAL_VOLUME_PERMILLE).is_ok());
+    assert!(volume(MAX_PERSONAL_VOLUME_PERMILLE + 1).is_err());
+    let mismatched = Content::Personal(PersonalEntry {
+        key: PersonalKey::Verified(who.clone()),
+        value: Some(PersonalValue::Volume(1_000)),
+    });
+    assert!(mismatched.validate().is_err());
+    for entry in [
+        PersonalEntry {
+            key: PersonalKey::Verified(who.clone()),
+            value: Some(PersonalValue::Verified(Some(2))),
+        },
+        PersonalEntry {
+            key: PersonalKey::Notify(None),
+            value: Some(PersonalValue::Notify(NotifyChoice::Mentions)),
+        },
+        PersonalEntry {
+            key: PersonalKey::PrivateLeft(SpaceId([4; 32])),
+            value: Some(PersonalValue::PrivateLeft(true)),
+        },
+    ] {
+        assert!(Content::Personal(entry).validate().is_ok());
+    }
+}

@@ -1140,6 +1140,15 @@ pub(crate) enum Command {
         limit: usize,
         reply: oneshot::Sender<Result<Vec<Message>, RunnerError>>,
     },
+    /// One of the person's settings changed here (rule R17).
+    SetPersonal {
+        entry: harmony_core_types::PersonalEntry,
+    },
+    /// How many times an account's root key has been rotated, as we know it.
+    AccountRootSeq {
+        identity: IdentityId,
+        reply: oneshot::Sender<Option<u32>>,
+    },
     Epoch {
         space: SpaceId,
         reply: oneshot::Sender<Option<u64>>,
@@ -2065,6 +2074,26 @@ impl RunnerHandle {
         .await?
     }
 
+    /// One of the person's settings changed on this device: write it into the
+    /// note to self so their other devices follow (rule R17). Nothing happens
+    /// for a device alone in its account.
+    pub async fn set_personal(
+        &self,
+        entry: harmony_core_types::PersonalEntry,
+    ) -> Result<(), RunnerError> {
+        self.commands
+            .send(Command::SetPersonal { entry })
+            .await
+            .map_err(|_| RunnerError::Send)
+    }
+
+    /// The sequence number of `identity`'s current root key as this device
+    /// knows it (0 before any rotation), or `None` for an account we never met.
+    pub async fn account_root_seq(&self, identity: IdentityId) -> Result<Option<u32>, RunnerError> {
+        self.request(|reply| Command::AccountRootSeq { identity, reply })
+            .await
+    }
+
     /// The current MLS epoch for `space`, or `None` if not an active member.
     pub async fn epoch(&self, space: SpaceId) -> Result<Option<u64>, RunnerError> {
         self.request(|reply| Command::Epoch { space, reply }).await
@@ -2570,6 +2599,7 @@ impl Runner {
             follow: crate::loop_state::private_follow::FollowState::default(),
             linked: crate::loop_state::linked_spaces::LinkedState::default(),
             read_marks: crate::loop_state::read_marks::ReadMarkState::default(),
+            settings: crate::loop_state::settings::SettingsState::default(),
             deletion: crate::loop_state::deletion_query::DeletionQueries::default(),
             membership: crate::loop_state::membership::MembershipState {
                 welcome_dest: HashMap::new(),

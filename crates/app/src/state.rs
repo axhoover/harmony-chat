@@ -394,6 +394,9 @@ pub(crate) struct Ui {
     /// Private channels this run already asked to join (so one invitation is
     /// acted on once, whatever happens to the join).
     pub(crate) private_asked: Signal<std::collections::HashSet<SpaceId>>,
+    /// The person's settings as their devices last agreed on them (rule R17),
+    /// kept to apply a verified mark again when an account's root changes.
+    pub(crate) personal_settings: Signal<Vec<harmony_core_types::PersonalEntry>>,
     /// An invite link the next join dialog opens with (set by an invite embed
     /// or the Discover dialog, taken by `AddSpaceModal`).
     pub(crate) join_prefill: Signal<String>,

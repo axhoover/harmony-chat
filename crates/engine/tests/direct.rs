@@ -666,6 +666,50 @@ fn personal_entries_live_only_in_the_note_to_self() {
         0,
         "read on the laptop, read on the phone"
     );
+
+    // A device that joins the note to self later gets each key's newest entry
+    // only, so old read marks never crowd the person's spaces out of the bundle.
+    for k in 1..4u64 {
+        let again = Content::Personal(harmony_core_types::PersonalEntry {
+            key: harmony_core_types::PersonalKey::ReadMark {
+                space: space.clone(),
+                channel: general,
+            },
+            value: Some(harmony_core_types::PersonalValue::ReadMark(
+                harmony_core_types::ReadMark {
+                    logical: k,
+                    devices: Default::default(),
+                },
+            )),
+        });
+        let sent = a
+            .engine
+            .send_op(&notes, again, Some(30 * 24 * 60 * 60 * 1000), t + k)
+            .unwrap();
+        pump(&mut [&mut a, &mut b, &mut phone], 0, sent, t + k);
+    }
+    let bundled = a
+        .engine
+        .state_bundle_contents_for_test(&notes, t + 10)
+        .unwrap();
+    let personal: Vec<_> = bundled
+        .iter()
+        .filter_map(|c| match c {
+            Content::Personal(entry) => Some(entry.key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        personal,
+        vec![
+            harmony_core_types::PersonalKey::Space(space.clone()),
+            harmony_core_types::PersonalKey::ReadMark {
+                space: space.clone(),
+                channel: general,
+            },
+        ],
+        "one entry per key"
+    );
 }
 
 #[test]

@@ -65,6 +65,7 @@ mod profiles;
 pub(crate) mod reach;
 pub(crate) mod read_marks;
 pub(crate) mod screen;
+pub(crate) mod settings;
 pub(crate) mod signals;
 pub(crate) mod space_icons;
 pub(crate) mod sync;
@@ -108,6 +109,8 @@ pub(crate) struct LoopState {
     pub(crate) linked: linked_spaces::LinkedState,
     /// What the person read, shared with their other devices (sync rule R17).
     pub(crate) read_marks: read_marks::ReadMarkState,
+    /// The person's settings shared with their other devices (rule R17).
+    pub(crate) settings: settings::SettingsState,
     /// Asking whether a space was deleted while we were away (logic review L10).
     pub(crate) deletion: deletion_query::DeletionQueries,
     /// Invites v2 (DEFERRED.md #117): join tickets, queued context edits,
@@ -616,6 +619,11 @@ impl LoopState {
                         msgs
                     });
                 let _ = reply.send(lines.map_err(RunnerError::Engine));
+            }
+            Command::SetPersonal { entry } => self.on_set_personal(entry),
+            Command::AccountRootSeq { identity, reply } => {
+                let seq = engine.account_of(&identity).map(|a| a.log().seq());
+                let _ = reply.send(seq);
             }
             Command::MarkRead { space, channel } => {
                 self.on_mark_read(engine, space, channel);
@@ -1190,6 +1198,7 @@ impl LoopState {
         self.pump_linked_spaces(engine).await;
         // What the person read follows them to every device too (R17).
         self.pump_read_marks(engine).await;
+        self.pump_settings(engine).await;
         // Calls: say where to dial us, and dial call members we cannot reach yet.
         self.pump_media_reach(engine).await;
         // Offline invites (DEFERRED.md #8): ask the next contact of each pending

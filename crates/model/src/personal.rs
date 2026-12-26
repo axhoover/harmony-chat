@@ -14,8 +14,8 @@
 use std::collections::BTreeMap;
 
 use harmony_core_types::{
-    ChannelId, Content, IdentityId, Message, PersonalKey, PersonalValue, ReadMark, SpaceFollow,
-    SpaceId,
+    ChannelId, Content, IdentityId, Message, PersonalEntry, PersonalKey, PersonalValue, ReadMark,
+    SpaceFollow, SpaceId,
 };
 
 use crate::{order_key, ordered_valid, OrderKey};
@@ -51,6 +51,19 @@ impl PersonalState {
             .collect()
     }
 
+    /// The person's settings (verified people, volumes, notify levels, private
+    /// channels left; R17), each key's winning entry, cleared ones included.
+    pub fn settings(&self) -> Vec<PersonalEntry> {
+        self.entries
+            .iter()
+            .filter(|(key, _)| is_setting(key))
+            .map(|(key, (_, value))| PersonalEntry {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect()
+    }
+
     /// Every space the person left (their devices leave it too).
     pub fn left_spaces(&self) -> Vec<SpaceId> {
         self.entries
@@ -62,6 +75,17 @@ impl PersonalState {
                 _ => None,
             })
             .collect()
+    }
+}
+
+/// Whether `key` is one of the person's settings (newest-wins, applied by the app).
+pub fn is_setting(key: &PersonalKey) -> bool {
+    match key {
+        PersonalKey::Verified(_)
+        | PersonalKey::Volume(_)
+        | PersonalKey::Notify(_)
+        | PersonalKey::PrivateLeft(_) => true,
+        PersonalKey::Space(_) | PersonalKey::ReadMark { .. } => false,
     }
 }
 

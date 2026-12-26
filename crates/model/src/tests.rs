@@ -1020,7 +1020,33 @@ fn mixed_log() -> Vec<Message> {
         read_mark(204, ALICE, 13, &[(1, 5)], 40),
         read_mark(205, ALICE, 14, &[(1, 3), (2, 7)], 30),
         read_mark(206, BOB, 15, &[(3, 9)], 90),
+        // Alice's settings: two volumes for Bob, the newest wins; Bob's own
+        // entry about her notify level is not hers.
+        setting(207, ALICE, 16, volume_of(BOB, 500)),
+        setting(208, ALICE, 17, volume_of(BOB, 1_500)),
+        setting(
+            209,
+            BOB,
+            18,
+            harmony_core_types::PersonalEntry {
+                key: harmony_core_types::PersonalKey::Notify(None),
+                value: Some(harmony_core_types::PersonalValue::Notify(
+                    harmony_core_types::NotifyChoice::Nothing,
+                )),
+            },
+        ),
     ]
+}
+
+fn setting(tag: u8, author: u8, logical: u64, entry: harmony_core_types::PersonalEntry) -> Message {
+    op(tag, author, logical, Content::Personal(entry))
+}
+
+fn volume_of(account: u8, permille: u16) -> harmony_core_types::PersonalEntry {
+    harmony_core_types::PersonalEntry {
+        key: harmony_core_types::PersonalKey::Volume(who(account)),
+        value: Some(harmony_core_types::PersonalValue::Volume(permille)),
+    }
 }
 
 fn follow(tag: u8, author: u8, logical: u64, space: u8, joined: bool) -> Message {
@@ -1212,6 +1238,11 @@ fn every_fold_is_independent_of_arrival_order() {
             .devices
             .contains_key(&harmony_core_types::DeviceId([3; 16])),
         "only Alice's own marks count"
+    );
+    assert_eq!(
+        personal.settings(),
+        vec![volume_of(BOB, 1_500)],
+        "the newest of Alice's own settings, and only hers"
     );
     for seed in 0..200 {
         let permuted = shuffled(&log, seed);
