@@ -12,7 +12,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -22,7 +21,7 @@ use harmony_core_types::{
 use harmony_crypto::SpaceGroup;
 use harmony_engine::{Engine, EngineConfig, EngineStep, KeyExchange, RelayInstance};
 use harmony_identity::Keystore;
-use harmony_relay::{FrameKind, Relay};
+use harmony_relay::{FrameTag, OpRef, Relay};
 use harmony_store::{GroupStateStore, MessageLog, RedbStore, WriteBatch};
 
 fn relay_instance() -> RelayInstance {
@@ -409,21 +408,29 @@ fn section_relay() {
         let mut relay = Relay::new(relay_instance());
         let ch = SpaceId::from_label("general");
         let origin = harmony_core_types::DeviceId([7; 16]);
+        let tag = |seq: u64| {
+            FrameTag::app(
+                1,
+                Some(OpRef {
+                    device: origin,
+                    seq,
+                }),
+            )
+        };
         // Cap = `frames` 1 KiB frames; we push 2x that, so the second half evicts.
         relay.set_max_buffered_bytes(frames * 1024);
         let t = Instant::now();
         for i in 0..frames {
-            relay.observe(&ch, &origin, i as u64, FrameKind::App, vec![0u8; 1024]);
+            relay.observe(&ch, i as u64, tag(i as u64 + 1), vec![0u8; 1024]);
         }
         let fill = t.elapsed();
         let t = Instant::now();
         for i in 0..frames {
-            relay.observe(&ch, &origin, i as u64, FrameKind::App, vec![0u8; 1024]);
+            relay.observe(&ch, i as u64, tag(i as u64 + 1), vec![0u8; 1024]);
         }
         let evicting = t.elapsed();
-        let rosters = HashMap::new();
         let t = Instant::now();
-        relay.prune(10, &rosters);
+        relay.prune(10, |_, tag| tag.op.is_some_and(|op| op.seq % 2 == 0));
         let prune = t.elapsed();
         println!(
             "{frames:>6} frames: observe {:>7.3}us/frame filling, {:>9.3}us/frame at cap; prune {:>7.3}ms",

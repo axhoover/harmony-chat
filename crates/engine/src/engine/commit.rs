@@ -210,7 +210,7 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         }
         // Observe the WINNER so catch-up serves the converged commit, not a loser.
-        self.observe_commit(space, None, now_ms, commit_bytes)?;
+        self.observe_commit(space, now_ms, commit_bytes)?;
         self.persist_group(space)?;
         // Epoch advanced: re-key the call plane and recompute KIDs from the new roster.
         self.epoch_advanced(space, step)?;
@@ -361,24 +361,13 @@ impl<S: EngineStore> Engine<S> {
     pub(super) fn observe_commit(
         &mut self,
         space: &SpaceId,
-        origin: Option<DeviceId>,
         now_ms: u64,
         bytes: Vec<u8>,
     ) -> Result<(), EngineError> {
         let durable = self.relay.relay_enabled().then(|| bytes.clone());
-        // Acknowledgements are per DEVICE (docs/sync-model.md, F2). A foreign
-        // commit names only the committer's account, so it acks nobody; the
-        // committer's device acks with its next application frame.
-        match origin {
-            Some(device) => {
-                self.relay
-                    .observe(space, &device, now_ms, FrameKind::Commit, bytes);
-            }
-            None => {
-                self.relay
-                    .observe_unacked(space, now_ms, FrameKind::Commit, bytes);
-            }
-        }
+        let epoch = harmony_crypto::frame_meta(&bytes).ok().map(|m| m.epoch);
+        self.relay
+            .observe(space, now_ms, FrameTag::commit(epoch), bytes);
         if let Some(bytes) = durable {
             self.store.append_relay_commit(space, now_ms, &bytes)?;
             // The byte cap may have evicted an old commit to make room.
@@ -414,7 +403,7 @@ impl<S: EngineStore> Engine<S> {
                 invitee,
             )
         };
-        self.observe_commit(space, Some(self.device_id()), now_ms, commit_bytes)?;
+        self.observe_commit(space, now_ms, commit_bytes)?;
         self.persist_group(space)?;
         // Epoch advanced (uncontested commit finalized): re-key the call plane.
         self.epoch_advanced(space, step)?;
@@ -459,6 +448,10 @@ impl<S: EngineStore> Engine<S> {
         // Departed leaves this commit removed are no longer owed a removal.
         self.prune_departures(space)?;
         self.emit_context_if_changed(space, step);
+        // Note who was seated in this epoch (D4): a device added now needs only
+        // the ops sent from here on.
+        self.delivery_mut(space)?;
+        self.note_roster(space)?;
         // A deleted space keeps no history (DEFERRED.md #119). Idempotent; runs
         // only on an epoch change, which a deleted space no longer has but for a
         // removal.

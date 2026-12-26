@@ -425,12 +425,13 @@ that still binds new work:
   (`crates/engine/src/engine/codec.rs`, the ONLY app-frame decoder; `relay` forwards opaque
   ciphertext and `store` logs typed `Message`s). Envelope kinds are an APPEND-ONLY registry
   (`KIND_CHAT`=0 / `KIND_PROFILE`=1 / `KIND_ACCOUNT`=2; 3 to 7 were the beats, now retired to the
-  signal lane below): never reorder or renumber, and new
+  signal lane below; `KIND_OP`=8 is a chat op with its per-device number, see the
+  acknowledgements rule below): never reorder or renumber, and new
   wire info rides a NEW kind, NEVER a positional field on an existing wire struct. A kind this build
-  does not know is SKIPPED (`decode_payload` → `Ok(None)`, one `Warning`, the ratchet still
+  does not know is SKIPPED (`decode_numbered` → `Ok(None)`, one `Warning`, the ratchet still
   advances). The version byte is the hard boundary: any other value is a typed error, and no older
   frame form is read (refresh rule: no deployed peers).
-- **Every logged message rides `KIND_CHAT` as `WireMessage { time, lifetime_ms, content_kind,
+- **Every logged message rides `KIND_CHAT` (or `KIND_OP`, numbered) as `WireMessage { time, lifetime_ms, content_kind,
   content_body }`, and the RECEIVER derives its id, author and space.** `content_kind` is from
   the append-only `codec::content_kinds` registry (`POST`=0 / `EDIT`=1 / `DELETE`=2 /
   `REACTION`=3 / `EMOJI`=4 / `CALL`=5 / `LEAVE`=6 / `CHANNEL`=7 / `ADMISSION`=8 / `PIN`=9 / `VOTE`=10 / `POLICY`=11 / `MODERATE`=12 / `PERSONAL`=13; renumbered at protocol v12 when
@@ -459,9 +460,10 @@ that still binds new work:
   custom, sharing_screen, protocol, sent_ms })`, a member's WHOLE ephemeral state in one beat
   (presence, manual status, screen share and protocol version), and `Signal::Typing(TypingBeat)`;
   protocol v27 added `Signal::Watching(WatchBeat)` (see the watchers rule below) and protocol 29
-  `Signal::Reach(MediaReach)` (where to dial a device for a call, see the call rule below).
+  `Signal::Reach(MediaReach)` (where to dial a device for a call, see the call rule below), and
+  protocol 30 `Signal::Ack(AckBeat)` (what a device holds, see the acknowledgements rule below).
   They are encoded as `[SIGNAL_VERSION=1] ‖ postcard(AppEnvelope { kind, body })` with their own
-  append-only registry (`codec::signal_kinds`: `TYPING`=4 / `STATE`=5 / `WATCHING`=6 / `REACH`=7; 0 to 3 were the separate
+  append-only registry (`codec::signal_kinds`: `TYPING`=4 / `STATE`=5 / `WATCHING`=6 / `REACH`=7 / `ACK`=8; 0 to 3 were the separate
   presence/version/status/screen-share beats, RETIRED, never reused; an unknown kind is skipped
   quietly). `MemberState` is FROZEN so every later build can still read `protocol`: new member-state
   information rides a NEW signal kind, never a new field. The beat is sent on every heartbeat
@@ -485,7 +487,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 29) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 30) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -1156,6 +1158,21 @@ that still binds new work:
   records nothing on completion; the app's link-time joins are followed too), and quietly leaves
   one an entry says left. Never record "joined" just because a device is in a space (a stale
   device would undo a leave made elsewhere), and never act on a space with a write of ours waiting.
+- **Ops are numbered per DEVICE and acknowledged EXPLICITLY (sync rule R2, D4/D5, protocol 30).**
+  `Engine::dispatch_send` gives every chat op our device's next number in the space
+  (`KIND_OP` = `[FRAME_VERSION] ‖ AppEnvelope { 8, NumberedOp { seq, wire } }`; the id still
+  hashes the `WireMessage` alone); a resend keeps the number, and leaving keeps the counter
+  (`MembershipSlot::DeliveryOut`) so a rejoin never reuses one. Every carrier that decrypts an
+  op records `(device, seq)` in `MembershipSlot::DeliveryIn` BEFORE any check that drops it; a
+  number past the next expected one (or past a device's own advertised head) asks for
+  catch-up (`EngineEvent::GapDetected`). Each device sends `Signal::Ack(AckBeat { sent_ms,
+  epoch, held })` from `Engine::tick` (2 s after a change, every 60 s). The relay buffer drops
+  a frame ONLY when every roster device that needs it holds it (`Relay::prune` with the
+  engine's `HoldJudge`; `FrameTag` carries the epoch and op number), or past the TTL: NEVER
+  because a device sent something (F2b). The author marks an op Received on the first other
+  device's ack (`EngineEvent::MessageDelivered`, which overrides a failed send in the app)
+  and resends it under the current epoch to a device whose fresh ack lacks it. A resend of
+  an op we already hold is not surfaced again. Direct conversations are not numbered.
 - **A call member is dialed where it says it is (R13, protocol 29).** Each device in a call sends
   `Signal::Reach(MediaReach { endpoint, relay_url, direct_addrs, sent_ms })` every 10 s
   (`loop_state/reach.rs`): ONLY the relay url when it has a relay (no IP to members outside the
@@ -1182,7 +1199,7 @@ wrong (acknowledgements, downloads, commit winners) against their expected outco
   live op references, allowed by the carrier-independent policy `auto_downloads`, not held;
   provider rotation with backoff; full rescan at start, on join, and every 10 minutes).
 - **Per device, not per account**, for anything a device does or holds: acknowledgements
-  (`harmony_relay::Relay` marks per `DeviceId`), soft state (presence, status, screen share
+  (`Signal::Ack`, per `DeviceId`), soft state (presence, status, screen share
   per device; the account view is a join), leaves, media keys. Authorship stays per account.
 - **A tie must break the same way everywhere**: order by a total key that includes a hash
   (`(logical, id)` for ops, `(version, H(record))` for profiles), never by arrival.

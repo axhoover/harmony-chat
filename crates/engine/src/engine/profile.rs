@@ -345,13 +345,8 @@ impl<S: EngineStore> Engine<S> {
             active.group.encrypt_app(&self.signer, &plaintext)?
         };
         // Buffer for catch-up (reliable joiner delivery) and broadcast live.
-        self.relay.observe(
-            space,
-            &self.device_id(),
-            now_ms,
-            FrameKind::App,
-            mls.clone(),
-        );
+        self.relay
+            .observe(space, now_ms, app_frame_tag(&mls, None), mls.clone());
         // A profile announce is an app frame too: `encrypt_app` advanced the sender
         // ratchet, so persist it or a restart rewinds it (same rule as `send_op`).
         self.persist_group(space)?;

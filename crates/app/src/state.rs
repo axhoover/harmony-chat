@@ -244,6 +244,10 @@ pub(crate) enum SendStatus {
     /// A direct message held on this device because the two people share no space
     /// right now (`EngineEvent::DirectWaiting`); it goes out once they do.
     Waiting,
+    /// Another device in the space acknowledged holding it
+    /// (`EngineEvent::MessageDelivered`, docs/sync-model.md D5). Overrides an
+    /// earlier `Failed`: the message got out after all (F5).
+    Received,
 }
 
 /// Fetch state of a file attachment whose bytes we do not yet hold locally.

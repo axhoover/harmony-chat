@@ -3586,6 +3586,13 @@ select:focus {
   font-style: normal;
 }
 
+/* D5: another device acknowledged the message. */
+.msg-tag.received {
+  display: inline-flex;
+  align-items: center;
+  vertical-align: middle;
+}
+
 /* ===================== Redesign R4: the home screen ===================== */
 
 .home {

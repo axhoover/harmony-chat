@@ -172,7 +172,18 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         }
         let origin = message.id.clone();
-        let plaintext = encode_payload(&AppPayload::Chat(message))?;
+        let epoch = self
+            .epoch(space)
+            .ok_or_else(|| EngineError::NotJoined(space.clone()))?;
+        // Number the op on our device (docs/sync-model.md D4), keeping its number
+        // when this is a resend. A direct conversation has no acknowledgements to
+        // read the numbers from, so its ops go out unnumbered.
+        let seq = if self.direct.contains_key(space) {
+            None
+        } else {
+            Some(self.assign_op_seq(space, &origin, epoch, now_ms)?)
+        };
+        let plaintext = encode_numbered(&AppPayload::Chat(message), seq)?;
         let mls = {
             let active = match self.spaces.get_mut(space) {
                 Some(SpaceEntry::Active(a)) => a,
@@ -181,13 +192,12 @@ impl<S: EngineStore> Engine<S> {
             active.group.encrypt_app(&self.signer, &plaintext)?
         };
         // Buffer so we can serve this frame to catch-up peers.
-        self.relay.observe(
-            space,
-            &self.device_id(),
-            now_ms,
-            FrameKind::App,
-            mls.clone(),
-        );
+        let op = seq.map(|seq| OpRef {
+            device: self.device_id(),
+            seq,
+        });
+        self.relay
+            .observe(space, now_ms, FrameTag::app(epoch, op), mls.clone());
         // `encrypt_app` advanced our MLS sender ratchet. Persist it NOW: only
         // commits persisted before, so a restart would rewind the ratchet and the
         // next send would reuse an already-consumed generation (SecretReuseError on

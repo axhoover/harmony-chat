@@ -14,14 +14,14 @@
 //! Milestone one (the commit-conflict resolver) lives in `tests/resolver.rs` and
 //! is untouched.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
 use harmony_core_types::{DeviceId, IdentityId, SpaceId};
 use harmony_relay::{
-    frame_relay, AppliedBatch, BufferedFrame, CatchUpCursor, FrameKind, Relay, RelayInstance,
-    RelayMsg, StoreForwardError, DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE, DEFAULT_TTL_MS,
-    DIRECT_TTL_MS, MAX_BUFFERED_DIRECT_BYTES_PER_SPACE, MAX_CATCH_UP_BATCH_FRAMES,
+    frame_relay, AppliedBatch, BufferedFrame, CatchUpCursor, FrameKind, FrameTag, OpRef, Relay,
+    RelayInstance, RelayMsg, StoreForwardError, DEFAULT_MAX_BUFFERED_BYTES_PER_SPACE,
+    DEFAULT_TTL_MS, DIRECT_TTL_MS, MAX_BUFFERED_DIRECT_BYTES_PER_SPACE, MAX_CATCH_UP_BATCH_FRAMES,
     MAX_CATCH_UP_CURSORS,
 };
 use harmony_store::RedbStore;
@@ -42,10 +42,64 @@ fn relay() -> Relay {
     Relay::new(fresh_instance())
 }
 
-/// An empty roster map: commit retention then falls back to the best-effort
-/// application rule. Tests that only exercise application frames use this.
-fn no_rosters() -> HashMap<SpaceId, Vec<DeviceId>> {
-    HashMap::new()
+/// A numbered application frame from `device` (sequence numbers from one
+/// counter per test binary: only their identity matters here).
+fn app_from(device: &DeviceId) -> FrameTag {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    FrameTag::app(
+        0,
+        Some(OpRef {
+            device: *device,
+            seq: NEXT.fetch_add(1, Ordering::Relaxed),
+        }),
+    )
+}
+
+/// A commit closing epoch 0 (who committed does not matter to the buffer).
+fn commit_from(_device: &DeviceId) -> FrameTag {
+    FrameTag::commit(Some(0))
+}
+
+/// The judgement when every device holds every frame.
+fn everyone_holds(_: &SpaceId, _: &FrameTag) -> bool {
+    true
+}
+
+/// The judgement when no device acknowledged anything yet.
+fn nobody_holds(_: &SpaceId, _: &FrameTag) -> bool {
+    false
+}
+
+/// A test stand-in for the engine's judgement: each roster device's explicit
+/// acknowledgement (the ops it holds, the epoch it reached).
+#[derive(Default)]
+struct Acks {
+    roster: Vec<DeviceId>,
+    ops: HashMap<DeviceId, HashSet<OpRef>>,
+    epoch: HashMap<DeviceId, u64>,
+}
+
+impl Acks {
+    fn holds(&self, device: &DeviceId, tag: &FrameTag) -> bool {
+        match tag.kind {
+            FrameKind::Commit => {
+                matches!((self.epoch.get(device), tag.epoch), (Some(d), Some(e)) if *d > e)
+            }
+            _ => tag.op.is_some_and(|op| {
+                op.device == *device || self.ops.get(device).is_some_and(|s| s.contains(&op))
+            }),
+        }
+    }
+
+    fn judge(&self) -> impl Fn(&SpaceId, &FrameTag) -> bool + '_ {
+        move |_, tag| self.roster.iter().all(|d| self.holds(d, tag))
+    }
+
+    fn ack(&mut self, device: DeviceId, tag: FrameTag) {
+        if let Some(op) = tag.op {
+            self.ops.entry(device).or_default().insert(op);
+        }
+    }
 }
 
 /// Everything `server` would serve on `space` to a requester with no cursor,
@@ -150,11 +204,11 @@ fn cursors_are_per_space_not_global() {
     let a = DeviceId([1; 16]);
 
     let mut server = relay();
-    server.observe(&x, &a, 0, FrameKind::App, b"x1".to_vec()); // X seq 1
-    server.observe(&x, &a, 0, FrameKind::App, b"x2".to_vec()); // X seq 2
-    server.observe(&y, &a, 0, FrameKind::App, b"y1".to_vec()); // Y seq 1
-    server.observe(&y, &a, 0, FrameKind::App, b"y2".to_vec()); // Y seq 2
-    server.observe(&y, &a, 0, FrameKind::App, b"y3".to_vec()); // Y seq 3
+    server.observe(&x, 0, app_from(&a), b"x1".to_vec()); // X seq 1
+    server.observe(&x, 0, app_from(&a), b"x2".to_vec()); // X seq 2
+    server.observe(&y, 0, app_from(&a), b"y1".to_vec()); // Y seq 1
+    server.observe(&y, 0, app_from(&a), b"y2".to_vec()); // Y seq 2
+    server.observe(&y, 0, app_from(&a), b"y3".to_vec()); // Y seq 3
 
     let mut client = relay();
     let got_x = catch_up(&server, &mut client, &x);
@@ -179,7 +233,7 @@ fn catch_up_is_incremental_from_the_cursor() {
     let a = DeviceId([1; 16]);
     let mut server = relay();
     for i in 1u8..=5 {
-        server.observe(&ch, &a, 0, FrameKind::App, vec![i]); // seq 1..5
+        server.observe(&ch, 0, app_from(&a), vec![i]); // seq 1..5
     }
 
     let mut client = relay();
@@ -210,8 +264,8 @@ fn disabled_relay_serves_nothing() {
     let ch = space();
     let a = DeviceId([1; 16]);
     let mut server = relay();
-    server.observe(&ch, &a, 0, FrameKind::App, b"f1".to_vec());
-    server.observe(&ch, &a, 0, FrameKind::App, b"f2".to_vec());
+    server.observe(&ch, 0, app_from(&a), b"f1".to_vec());
+    server.observe(&ch, 0, app_from(&a), b"f2".to_vec());
 
     server.set_relay_enabled(false);
     assert!(!server.relay_enabled());
@@ -222,186 +276,6 @@ fn disabled_relay_serves_nothing() {
 
     server.set_relay_enabled(true);
     assert_eq!(batch_seqs(&serve_all(&server, &ch)), vec![1, 2]);
-}
-
-// 5. IMPLICIT-ACK GC: once every known member has originated past seq N, prune
-//    drops frames <= N; a frame not yet acked by all known members is NOT dropped
-//    by the ack rule.
-#[test]
-fn prune_drops_frames_every_member_has_acked_past() {
-    let ch = space();
-    let a = DeviceId([1; 16]);
-    let b = DeviceId([2; 16]);
-
-    let mut relay = relay();
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![1]); // seq 1, origin A -> acked A=1
-    relay.observe(&ch, &b, 0, FrameKind::App, vec![2]); // seq 2, origin B -> acked B=2
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![3]); // seq 3, origin A -> acked A=3
-    relay.observe(&ch, &b, 0, FrameKind::App, vec![4]); // seq 4, origin B -> acked B=4
-
-    // Known members A,B; the ack threshold is min(A=3, B=4) = 3. Prune well
-    // within the TTL so only the implicit-ack rule can fire.
-    let dropped = relay.prune(1_000, &no_rosters());
-    assert_eq!(dropped, 3, "frames seq 1..3 are acked by both A and B");
-
-    // seq 4 is acked by B (it originated it) but NOT by A, so it survives: a
-    // frame not acked by every known member is kept by the ack rule.
-    let remaining = serve_all(&relay, &ch);
-    assert_eq!(batch_seqs(&remaining), vec![4]);
-
-    // Idempotent: nothing new is droppable on a second prune within the TTL.
-    assert_eq!(relay.prune(1_000, &no_rosters()), 0);
-}
-
-// 6. TTL GC: a frame older than the TTL is pruned even if un-acked (the silent
-//    lurker case); the default TTL is 3 days and the TTL is configurable.
-#[test]
-fn prune_reaps_un_acked_frames_past_the_ttl() {
-    // Default TTL is 3 days; it is per-client-settable.
-    assert_eq!(DEFAULT_TTL_MS, 3 * 24 * 60 * 60 * 1000);
-    assert_eq!(relay().ttl_ms(), DEFAULT_TTL_MS);
-
-    let ch = space();
-    let a = DeviceId([1; 16]);
-    let lurker = DeviceId([2; 16]);
-
-    let ttl = 1_000u64;
-    let mut relay = Relay::with_config(fresh_instance(), true, ttl);
-    assert_eq!(relay.ttl_ms(), ttl);
-
-    // The lurker originates once early (seq 1) then goes silent; A keeps going.
-    relay.observe(&ch, &lurker, 0, FrameKind::App, vec![1]); // seq 1, origin lurker -> acked=1
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![2]); // seq 2, origin A -> acked A=2
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![3]); // seq 3, origin A -> acked A=3
-
-    // Ack threshold = min(lurker=1, A=3) = 1, so seq 2 and 3 are NOT
-    // ack-droppable (the lurker never caught up). Within the TTL only seq 1 goes.
-    let dropped_fresh = relay.prune(500, &no_rosters());
-    assert_eq!(
-        dropped_fresh, 1,
-        "only the all-acked seq 1 drops while fresh"
-    );
-    let still_buffered = serve_all(&relay, &ch);
-    assert_eq!(
-        batch_seqs(&still_buffered),
-        vec![2, 3],
-        "un-acked frames survive while inside the TTL"
-    );
-
-    // Advance the clock past the TTL: now the un-acked frames the lurker still
-    // needs are reaped by the TTL backstop.
-    let dropped_expired = relay.prune(ttl + 1, &no_rosters());
-    assert_eq!(
-        dropped_expired, 2,
-        "the TTL reaps the lingering un-acked frames"
-    );
-    let empty = serve_all(&relay, &ch);
-    assert!(batch_seqs(&empty).is_empty());
-}
-
-// 6b. QUIET-MEMBER COMMIT RETENTION (the epoch-divergence defense-in-depth): a
-//     member that joined but never originated must still be able to pull a commit
-//     it missed. Pre-fix GC counted only originators, so once the TALKERS acked
-//     past the commit it was pruned out from under the quiet member. Post-fix,
-//     COMMIT retention is keyed on the CURRENT ROSTER, so a quiet member (acked 0)
-//     pins the commit until the TTL — while application frames stay best-effort.
-#[test]
-fn commit_is_retained_for_a_quiet_roster_member() {
-    let ch = space();
-    let a = DeviceId([1; 16]); // talker (the committer)
-    let b = DeviceId([2; 16]); // talker
-    let c = DeviceId([3; 16]); // joined, but never originates (the quiet member)
-
-    // Observe the SAME stream into two relays: a COMMIT, then app frames from the
-    // two talkers — who thereby ack PAST the commit. C never originates.
-    let observe_stream = |relay: &mut Relay| {
-        relay.observe(&ch, &a, 0, FrameKind::Commit, b"commit".to_vec()); // seq 1
-        relay.observe(&ch, &a, 0, FrameKind::App, b"a1".to_vec()); // seq 2 -> acked A=2
-        relay.observe(&ch, &b, 0, FrameKind::App, b"b1".to_vec()); // seq 3 -> acked B=3
-    };
-
-    // PRE-FIX equivalent: NO roster supplied, so the commit falls back to the
-    // best-effort application rule. Both talkers (A=2, B=3) have acked past the
-    // commit at seq 1, so it is pruned — exactly the bug.
-    let mut pre_fix = relay();
-    observe_stream(&mut pre_fix);
-    let dropped = pre_fix.prune(1_000, &no_rosters());
-    assert!(
-        dropped >= 1,
-        "pre-fix prune drops the commit the talkers already acked past"
-    );
-    let pre = serve_all(&pre_fix, &ch);
-    assert!(
-        !batch_seqs(&pre).contains(&1),
-        "pre-fix: the missed commit (seq 1) was pruned out from under the quiet member"
-    );
-
-    // POST-FIX: the current roster includes the quiet member C. C has never acked
-    // (acked 0), so the commit-retention threshold is 0 and the commit at seq 1
-    // SURVIVES — C can still pull it. (The TTL is the only backstop for a member
-    // that never acks; we are well within it here.)
-    let mut post_fix = relay();
-    observe_stream(&mut post_fix);
-    let mut rosters = HashMap::new();
-    rosters.insert(ch.clone(), vec![a, b, c]);
-    post_fix.prune(1_000, &rosters);
-    let post = serve_all(&post_fix, &ch);
-    assert!(
-        batch_seqs(&post).contains(&1),
-        "post-fix: the commit survives until the quiet roster member C acks past it"
-    );
-
-    // And it really is gated on C: once C finally acks past the commit (it
-    // originates, advancing its mark), the commit becomes collectable again.
-    post_fix.observe(&ch, &c, 0, FrameKind::App, b"c1".to_vec()); // seq 4 -> acked C=4
-    post_fix.prune(1_000, &rosters);
-    let after = serve_all(&post_fix, &ch);
-    assert!(
-        !batch_seqs(&after).contains(&1),
-        "once every roster member (incl. C) acks past it, the commit is collectable"
-    );
-}
-
-// 6c. QUIET-MEMBER APPLICATION RETENTION: the same rule for application frames.
-//     Found in the multi-instance GUI test: with only originators counted, a lone
-//     founder's frames were collectable at once (it was the only originator), so a
-//     newcomer's catch-up found none of the profile announces and messages sent
-//     between its add and its own first frame, and a quiet member lost what was
-//     sent while it was offline.
-#[test]
-fn app_frames_are_retained_for_a_quiet_roster_member() {
-    let ch = space();
-    let a = DeviceId([1; 16]); // the founder, the only talker so far
-    let b = DeviceId([2; 16]); // just added, has not originated yet
-    let mut rosters = HashMap::new();
-    rosters.insert(ch.clone(), vec![a, b]);
-
-    let mut r = relay();
-    r.observe(&ch, &a, 0, FrameKind::Commit, b"add b".to_vec()); // seq 1
-    r.observe(&ch, &a, 0, FrameKind::App, b"a's profile".to_vec()); // seq 2
-    r.observe(&ch, &a, 0, FrameKind::App, b"a: hi".to_vec()); // seq 3
-    r.prune(1_000, &rosters);
-    assert_eq!(
-        batch_seqs(&serve_all(&r, &ch)),
-        vec![1, 2, 3],
-        "B has acked nothing yet, so everything A sent stays for B's catch-up"
-    );
-
-    // Once B originates (acking past them), A's frames are collectable; B's own
-    // frame stays until A acks past it in turn.
-    r.observe(&ch, &b, 0, FrameKind::App, b"b's profile".to_vec()); // seq 4
-    r.prune(1_000, &rosters);
-    assert_eq!(
-        batch_seqs(&serve_all(&r, &ch)),
-        vec![4],
-        "A's frames are acked by all; B's waits for A"
-    );
-
-    // Without a roster the best-effort originator rule still applies.
-    let mut no_roster = relay();
-    no_roster.observe(&ch, &a, 0, FrameKind::App, b"a1".to_vec());
-    no_roster.prune(1_000, &no_rosters());
-    assert!(batch_seqs(&serve_all(&no_roster, &ch)).is_empty());
 }
 
 // 7. RESTART: persisted cursors survive a store reopen, in most-recently-used
@@ -529,15 +403,9 @@ fn replay_preserves_commit_before_app_frame_so_offline_peer_decrypts() {
     // A buffering server observes the three frames in that exact order: one
     // per-space sequence over BOTH app frames and the commit.
     let mut server = relay();
-    let s0 = server.observe(&ch, &DeviceId([1; 16]), 0, FrameKind::App, app0.clone());
-    let s1 = server.observe(
-        &ch,
-        &DeviceId([1; 16]),
-        0,
-        FrameKind::Commit,
-        commit.clone(),
-    );
-    let s2 = server.observe(&ch, &DeviceId([1; 16]), 0, FrameKind::App, app1.clone());
+    let s0 = server.observe(&ch, 0, app_from(&DeviceId([1; 16])), app0.clone());
+    let s1 = server.observe(&ch, 0, commit_from(&DeviceId([1; 16])), commit.clone());
+    let s2 = server.observe(&ch, 0, app_from(&DeviceId([1; 16])), app1.clone());
     assert_eq!((s0, s1, s2), (1, 2, 3));
 
     // B was offline (still at base): it pulls everything and applies in seq order.
@@ -587,9 +455,9 @@ fn forget_space_drops_only_that_space() {
     let a = DeviceId([1; 16]);
 
     let mut server = relay();
-    server.observe(&x, &a, 0, FrameKind::App, b"x1".to_vec());
-    server.observe(&x, &a, 0, FrameKind::App, b"x2".to_vec());
-    server.observe(&y, &a, 0, FrameKind::App, b"y1".to_vec());
+    server.observe(&x, 0, app_from(&a), b"x1".to_vec());
+    server.observe(&x, 0, app_from(&a), b"x2".to_vec());
+    server.observe(&y, 0, app_from(&a), b"y1".to_vec());
 
     // Sanity: before leaving, a fresh client pulls X's two frames.
     let mut before = relay();
@@ -636,8 +504,8 @@ fn buffer_byte_cap_defaults_and_counter_tracks_pushes() {
     relay.set_max_buffered_bytes(1_000); // generous; not tripped here
     assert_eq!(relay.max_buffered_bytes(), 1_000);
 
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![0u8; 10]);
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![0u8; 20]);
+    relay.observe(&ch, 0, app_from(&a), vec![0u8; 10]);
+    relay.observe(&ch, 0, app_from(&a), vec![0u8; 20]);
     assert_eq!(
         relay.buffered_bytes(&ch),
         30,
@@ -655,14 +523,14 @@ fn observe_evicts_oldest_app_frames_before_commits_over_the_cap() {
     let mut relay = relay();
     relay.set_max_buffered_bytes(30); // holds ~3 ten-byte frames
 
-    relay.observe(&ch, &a, 0, FrameKind::Commit, vec![1u8; 10]); // seq 1, COMMIT
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![2u8; 10]); // seq 2, app
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![3u8; 10]); // seq 3, app
+    relay.observe(&ch, 0, commit_from(&a), vec![1u8; 10]); // seq 1, COMMIT
+    relay.observe(&ch, 0, app_from(&a), vec![2u8; 10]); // seq 2, app
+    relay.observe(&ch, 0, app_from(&a), vec![3u8; 10]); // seq 3, app
     assert_eq!(relay.buffered_bytes(&ch), 30, "at cap, nothing evicted yet");
 
     // One more app frame pushes to 40 > 30 -> evict the OLDEST app (seq 2), NOT the
     // older commit (seq 1). Buffer holds seq 1 (commit), 3, 4 = 30 bytes.
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![4u8; 10]); // seq 4, app
+    relay.observe(&ch, 0, app_from(&a), vec![4u8; 10]); // seq 4, app
     assert_eq!(
         relay.buffered_bytes(&ch),
         30,
@@ -679,7 +547,7 @@ fn observe_evicts_oldest_app_frames_before_commits_over_the_cap() {
     // apps are evicted before the commit is even considered, so the commit (seq 1)
     // is the sole survivor — app-before-commit priority at the extreme.
     relay.set_max_buffered_bytes(10);
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![5u8; 10]); // seq 5, app
+    relay.observe(&ch, 0, app_from(&a), vec![5u8; 10]); // seq 5, app
     let after = serve_all(&relay, &ch);
     assert_eq!(
         batch_seqs(&after),
@@ -691,7 +559,7 @@ fn observe_evicts_oldest_app_frames_before_commits_over_the_cap() {
     // Now exercise the LAST-RESORT commit eviction: a cap below a single frame's
     // size means even the lone commit must go once no app frame remains.
     relay.set_max_buffered_bytes(5);
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![6u8; 10]); // seq 6, app
+    relay.observe(&ch, 0, app_from(&a), vec![6u8; 10]); // seq 6, app
     let empty = serve_all(&relay, &ch);
     assert!(
         batch_seqs(&empty).is_empty(),
@@ -700,34 +568,11 @@ fn observe_evicts_oldest_app_frames_before_commits_over_the_cap() {
     assert_eq!(relay.buffered_bytes(&ch), 0, "byte counter exact at empty");
 
     // next_seq is untouched by all that eviction: the next observed frame is seq 7.
-    let seq7 = relay.observe(&ch, &a, 0, FrameKind::App, vec![7u8; 10]);
+    let seq7 = relay.observe(&ch, 0, app_from(&a), vec![7u8; 10]);
     assert_eq!(seq7, 7, "eviction never disturbs the seq counter");
 }
 
-// 10. prune keeps the byte counter accurate: after frames are reaped, the counter
 //     reflects only the survivors.
-#[test]
-fn prune_keeps_the_byte_counter_accurate() {
-    let ch = space();
-    let a = DeviceId([1; 16]);
-    let b = DeviceId([2; 16]);
-    let mut relay = relay();
-
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![0u8; 10]); // seq 1, acked A=1
-    relay.observe(&ch, &b, 0, FrameKind::App, vec![0u8; 10]); // seq 2, acked B=2
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![0u8; 10]); // seq 3, acked A=3
-    assert_eq!(relay.buffered_bytes(&ch), 30);
-
-    // Ack threshold = min(A=3, B=2) = 2, so seq 1 and 2 drop, seq 3 survives.
-    let dropped = relay.prune(1_000, &no_rosters());
-    assert_eq!(dropped, 2);
-    assert_eq!(
-        relay.buffered_bytes(&ch),
-        10,
-        "counter reflects only the surviving frame after prune"
-    );
-}
-
 // === LOW-2: catch-up batch length cap (attacker-controlled work) ===
 
 // 11. An over-cap inbound batch is REJECTED (BatchTooLarge) and applies NOTHING:
@@ -784,7 +629,7 @@ fn handle_request_caps_the_served_frame_count_and_requester_follows_more() {
     let mut server = relay();
     let total = MAX_CATCH_UP_BATCH_FRAMES + 10;
     for i in 0..total {
-        server.observe(&ch, &a, 0, FrameKind::App, vec![(i & 0xff) as u8]);
+        server.observe(&ch, 0, app_from(&a), vec![(i & 0xff) as u8]);
     }
     let mut client = relay();
 
@@ -817,7 +662,7 @@ fn catch_up_from_a_restarted_peer_after_a_far_along_peer_misses_nothing() {
     let origin = DeviceId([1; 16]);
     let mut a = relay();
     for i in 0..5_000u32 {
-        a.observe(&ch, &origin, 0, FrameKind::App, i.to_be_bytes().to_vec());
+        a.observe(&ch, 0, app_from(&origin), i.to_be_bytes().to_vec());
     }
     let mut b = relay();
     let from_a = catch_up(&a, &mut b, &ch);
@@ -827,12 +672,12 @@ fn catch_up_from_a_restarted_peer_after_a_far_along_peer_misses_nothing() {
     // C ran before, B caught up from that run, then C restarted: new instance.
     let mut c_old = relay();
     for i in 0..300u32 {
-        c_old.observe(&ch, &origin, 0, FrameKind::App, i.to_be_bytes().to_vec());
+        c_old.observe(&ch, 0, app_from(&origin), i.to_be_bytes().to_vec());
     }
     assert_eq!(catch_up(&c_old, &mut b, &ch).len(), 300);
     let mut c = relay(); // restart
     for i in 0..3u8 {
-        c.observe(&ch, &origin, 0, FrameKind::App, vec![0xC0, i]);
+        c.observe(&ch, 0, app_from(&origin), vec![0xC0, i]);
     }
     let from_c = catch_up(&c, &mut b, &ch);
     assert_eq!(
@@ -852,7 +697,7 @@ fn a_forged_max_seq_batch_cannot_disable_catch_up_from_honest_peers() {
     let origin = DeviceId([1; 16]);
     let mut honest = relay();
     for i in 1u8..=5 {
-        honest.observe(&ch, &origin, 0, FrameKind::App, vec![i]);
+        honest.observe(&ch, 0, app_from(&origin), vec![i]);
     }
     let mut victim = relay();
     let forged = victim
@@ -884,7 +729,7 @@ fn an_impossible_cursor_for_a_real_instance_self_heals() {
     let origin = DeviceId([1; 16]);
     let mut honest = relay();
     for i in 1u8..=4 {
-        honest.observe(&ch, &origin, 0, FrameKind::App, vec![i]);
+        honest.observe(&ch, 0, app_from(&origin), vec![i]);
     }
     let mut victim = relay();
     victim
@@ -1050,7 +895,7 @@ fn request_cursor_count_is_capped_and_only_our_own_entry_counts() {
     let origin = DeviceId([1; 16]);
     let mut server = relay();
     for i in 1u8..=3 {
-        server.observe(&ch, &origin, 0, FrameKind::App, vec![i]);
+        server.observe(&ch, 0, app_from(&origin), vec![i]);
     }
     let too_many = RelayMsg::CatchUpRequest {
         space: ch.clone(),
@@ -1105,7 +950,7 @@ fn byte_bounded_windows_fit_the_budget_and_deliver_everything_in_order() {
         let mut bytes = vec![(i & 0xff) as u8; len];
         bytes[0] = (i >> 8) as u8;
         expected.push(bytes.clone());
-        server.observe(&ch, &origin, 0, FrameKind::App, bytes);
+        server.observe(&ch, 0, app_from(&origin), bytes);
     }
     let budget = 4_000;
     let mut client = relay();
@@ -1136,13 +981,7 @@ fn byte_budget_accounting_is_exact() {
     let origin = DeviceId([1; 16]);
     let mut server = relay();
     for i in 0..300u32 {
-        server.observe(
-            &ch,
-            &origin,
-            0,
-            FrameKind::App,
-            vec![7; (i as usize % 7) * 40],
-        );
+        server.observe(&ch, 0, app_from(&origin), vec![7; (i as usize % 7) * 40]);
     }
     let client = relay();
     let all = request(&server, &client, &ch, usize::MAX).expect("served");
@@ -1191,8 +1030,8 @@ fn an_oversized_frame_is_served_alone_never_skipped() {
     let ch = space();
     let origin = DeviceId([1; 16]);
     let mut server = relay();
-    server.observe(&ch, &origin, 0, FrameKind::App, vec![1; 5_000]);
-    server.observe(&ch, &origin, 0, FrameKind::App, vec![2; 10]);
+    server.observe(&ch, 0, app_from(&origin), vec![1; 5_000]);
+    server.observe(&ch, 0, app_from(&origin), vec![2; 10]);
     let mut client = relay();
 
     let first = request(&server, &client, &ch, 1_000);
@@ -1215,7 +1054,7 @@ fn a_far_behind_peer_catches_up_through_a_gossip_sized_budget() {
     let origin = DeviceId([1; 16]);
     let mut server = relay();
     for i in 0..2_000u32 {
-        server.observe(&ch, &origin, 0, FrameKind::App, vec![(i & 0xff) as u8; 900]);
+        server.observe(&ch, 0, app_from(&origin), vec![(i & 0xff) as u8; 900]);
     }
     let mut client = relay();
     let (frames, batches) = pull_all(&server, &mut client, &ch, 3_800);
@@ -1233,9 +1072,9 @@ fn direct_envelopes_are_served_in_order_and_kept_apart_on_replay() {
     let ch = space();
     let a = DeviceId([1; 16]);
     let mut server = relay();
-    server.observe(&ch, &a, 0, FrameKind::App, vec![1]);
+    server.observe(&ch, 0, app_from(&a), vec![1]);
     server.observe_direct(&ch, 0, vec![2]);
-    server.observe(&ch, &a, 0, FrameKind::Commit, vec![3]);
+    server.observe(&ch, 0, commit_from(&a), vec![3]);
     server.observe_direct(&ch, 0, vec![4]);
 
     let served = serve_all(&server, &ch).expect("served");
@@ -1257,15 +1096,14 @@ fn direct_envelopes_ignore_acks_and_live_for_their_own_ttl() {
     let a = DeviceId([1; 16]);
     let mut relay = relay();
     relay.observe_direct(&ch, 0, vec![9]);
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![1]);
-    // The only roster member acked past everything: its own frame goes, the
-    // envelope (which nobody acks) stays.
-    let rosters = HashMap::from([(ch.clone(), vec![a])]);
-    assert_eq!(relay.prune(1_000, &rosters), 1);
+    relay.observe(&ch, 0, app_from(&a), vec![1]);
+    // Every device holds everything: the space's frame goes, the envelope
+    // (which nobody acknowledges) stays.
+    assert_eq!(relay.prune(1_000, everyone_holds), 1);
     assert_eq!(batch_seqs(&serve_all(&relay, &ch)), vec![1]);
     // Past the space TTL it is still there; past the direct TTL it is gone.
-    assert_eq!(relay.prune(DEFAULT_TTL_MS + 1, &rosters), 0);
-    assert_eq!(relay.prune(DIRECT_TTL_MS + 1, &rosters), 1);
+    assert_eq!(relay.prune(DEFAULT_TTL_MS + 1, everyone_holds), 0);
+    assert_eq!(relay.prune(DIRECT_TTL_MS + 1, everyone_holds), 1);
     assert!(serve_all(&relay, &ch).is_none());
     assert_eq!(relay.buffered_direct_bytes(&ch), 0);
 }
@@ -1276,7 +1114,7 @@ fn the_direct_lane_has_its_own_budget() {
     let a = DeviceId([1; 16]);
     let mut relay = relay();
     relay.set_max_buffered_bytes(10);
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![0; 8]);
+    relay.observe(&ch, 0, app_from(&a), vec![0; 8]);
     let big = MAX_BUFFERED_DIRECT_BYTES_PER_SPACE / 2 + 1;
     relay.observe_direct(&ch, 0, vec![1; big]);
     relay.observe_direct(&ch, 0, vec![2; big]);
@@ -1285,6 +1123,135 @@ fn the_direct_lane_has_its_own_budget() {
     assert_eq!(relay.buffered_bytes(&ch), 8);
     assert_eq!(batch_seqs(&serve_all(&relay, &ch)), vec![1, 3]);
     // And the space's cap never evicts an envelope.
-    relay.observe(&ch, &a, 0, FrameKind::App, vec![0; 8]);
+    relay.observe(&ch, 0, app_from(&a), vec![0; 8]);
     assert_eq!(relay.buffered_direct_bytes(&ch), big);
+}
+
+// 5. EXPLICIT-ACK GC: a frame goes once every roster device holds it, and not
+//    before; the TTL reaps whatever a silent device never acknowledges.
+#[test]
+fn prune_drops_a_frame_once_every_roster_device_holds_it() {
+    let ch = space();
+    let a = DeviceId([1; 16]);
+    let b = DeviceId([2; 16]);
+    let mut acks = Acks {
+        roster: vec![a, b],
+        ..Acks::default()
+    };
+    let mut relay = relay();
+    let t1 = app_from(&a);
+    let t2 = app_from(&b);
+    relay.observe(&ch, 0, t1, vec![1]);
+    relay.observe(&ch, 0, t2, vec![2]);
+    assert_eq!(relay.prune(1_000, acks.judge()), 0, "nobody acknowledged");
+    acks.ack(b, t1);
+    assert_eq!(relay.prune(1_000, acks.judge()), 1, "B holds A's op now");
+    assert_eq!(batch_seqs(&serve_all(&relay, &ch)), vec![2]);
+    assert_eq!(relay.prune(1_000, acks.judge()), 0, "idempotent");
+    // A silent A never acknowledges B's op: only the TTL reaps it.
+    assert_eq!(relay.prune(DEFAULT_TTL_MS, acks.judge()), 0);
+    assert_eq!(relay.prune(DEFAULT_TTL_MS + 1, acks.judge()), 1);
+    assert!(batch_seqs(&serve_all(&relay, &ch)).is_empty());
+}
+
+// 6. TTL GC: a frame older than the TTL is pruned even if un-acked (the silent
+//    lurker case); the default TTL is 3 days and the TTL is configurable.
+#[test]
+fn prune_reaps_un_acked_frames_past_the_ttl() {
+    assert_eq!(DEFAULT_TTL_MS, 3 * 24 * 60 * 60 * 1000);
+    assert_eq!(relay().ttl_ms(), DEFAULT_TTL_MS);
+    let ch = space();
+    let a = DeviceId([1; 16]);
+    let ttl = 1_000u64;
+    let mut relay = Relay::with_config(fresh_instance(), true, ttl);
+    assert_eq!(relay.ttl_ms(), ttl);
+    relay.observe(&ch, 0, app_from(&a), vec![1]);
+    relay.observe(&ch, 600, app_from(&a), vec![2]);
+    assert_eq!(relay.prune(500, nobody_holds), 0, "fresh frames stay");
+    assert_eq!(
+        relay.prune(ttl + 1, nobody_holds),
+        1,
+        "the older one expired"
+    );
+    assert_eq!(batch_seqs(&serve_all(&relay, &ch)), vec![2]);
+}
+
+// 6b. A commit stays until every roster device has moved past its epoch, so a
+//     quiet member (one that never sends) can still pull a commit it missed.
+#[test]
+fn commit_is_retained_until_every_roster_device_passed_its_epoch() {
+    let ch = space();
+    let a = DeviceId([1; 16]);
+    let b = DeviceId([2; 16]);
+    let c = DeviceId([3; 16]); // quiet: never sends
+    let mut acks = Acks {
+        roster: vec![a, b, c],
+        ..Acks::default()
+    };
+    let mut relay = relay();
+    relay.observe(&ch, 0, FrameTag::commit(Some(4)), b"commit".to_vec());
+    acks.epoch.insert(a, 5);
+    acks.epoch.insert(b, 5);
+    relay.prune(1_000, acks.judge());
+    assert_eq!(
+        batch_seqs(&serve_all(&relay, &ch)),
+        vec![1],
+        "C is still at 4"
+    );
+    acks.epoch.insert(c, 5);
+    relay.prune(1_000, acks.judge());
+    assert!(batch_seqs(&serve_all(&relay, &ch)).is_empty());
+}
+
+// 6c. F2b (docs/sync-model.md): a device that SENDS has not thereby RECEIVED
+//     what was buffered before its send. B comes back and posts before its
+//     catch-up finished: its post acknowledges nothing (acks are explicit).
+#[test]
+fn a_send_does_not_acknowledge_frames_the_sender_never_got() {
+    let ch = space();
+    let a = DeviceId([1; 16]);
+    let b = DeviceId([2; 16]);
+    let mut acks = Acks {
+        roster: vec![a, b],
+        ..Acks::default()
+    };
+    let mut r = relay();
+    let away = app_from(&a);
+    let back = app_from(&b);
+    let welcome = app_from(&a);
+    r.observe(&ch, 0, away, b"a: while b is away".to_vec()); // seq 1
+    r.observe(&ch, 0, back, b"b: back".to_vec()); // seq 2, before B pulled seq 1
+    r.observe(&ch, 0, welcome, b"a: welcome back".to_vec()); // seq 3
+    acks.ack(a, back);
+    acks.ack(b, welcome);
+    r.prune(1_000, acks.judge());
+    assert_eq!(
+        batch_seqs(&serve_all(&r, &ch)),
+        vec![1],
+        "B never acknowledged seq 1, so it stays for B's catch-up"
+    );
+    acks.ack(b, away);
+    r.prune(1_000, acks.judge());
+    assert!(batch_seqs(&serve_all(&r, &ch)).is_empty());
+}
+
+// 6d. prune keeps the byte counter exact.
+#[test]
+fn prune_keeps_the_byte_counter_accurate() {
+    let ch = space();
+    let a = DeviceId([1; 16]);
+    let b = DeviceId([2; 16]);
+    let mut acks = Acks {
+        roster: vec![a, b],
+        ..Acks::default()
+    };
+    let mut relay = relay();
+    let t1 = app_from(&a);
+    relay.observe(&ch, 0, t1, vec![0u8; 10]);
+    relay.observe(&ch, 0, app_from(&b), vec![0u8; 10]);
+    relay.observe(&ch, 0, app_from(&a), vec![0u8; 10]);
+    assert_eq!(relay.buffered_bytes(&ch), 30);
+    acks.ack(b, t1);
+    assert_eq!(relay.prune(1_000, acks.judge()), 1);
+    assert_eq!(relay.buffered_bytes(&ch), 20);
 }

@@ -1,0 +1,357 @@
+//! Per-device op numbering, explicit acknowledgements and delivery marks
+//! (docs/sync-model.md D4, D5 and R2).
+//!
+//! Deterministic and offline: in-memory engines shuttle frames by hand, and a
+//! "lost" frame is simply one the test does not deliver.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use harmony_core_types::{Content, IdentityId, Post, SpaceId};
+use harmony_engine::{Engine, EngineConfig, EngineEvent, EngineStep, KeyExchange, RelayInstance};
+use harmony_identity::Keystore;
+use harmony_store::MemoryStore;
+use tempfile::TempDir;
+
+fn relay_instance() -> RelayInstance {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::Relaxed).to_be_bytes());
+    RelayInstance(bytes)
+}
+
+fn config() -> EngineConfig {
+    EngineConfig {
+        settle_window_ms: 1_000,
+        passive_settle_window_ms: 1,
+        ttl_ms: 600_000,
+        relay_enabled: true,
+        ..EngineConfig::default()
+    }
+}
+
+fn space() -> SpaceId {
+    SpaceId([9u8; 32])
+}
+
+struct Dev {
+    engine: Engine<MemoryStore>,
+    id: IdentityId,
+    _dir: TempDir,
+}
+
+fn new_account(name: &str) -> Dev {
+    let dir = tempfile::tempdir().unwrap();
+    let keystore = Keystore::create(dir.path().join("keystore.json"), name, "pw").unwrap();
+    let id = keystore.identity();
+    let engine = Engine::new(keystore, MemoryStore::new(), config(), relay_instance()).unwrap();
+    Dev {
+        engine,
+        id,
+        _dir: dir,
+    }
+}
+
+fn deliver(step: &EngineStep, to: &mut Dev, from: &IdentityId, now: u64) -> EngineStep {
+    let mut acc = EngineStep::default();
+    for out in step.outbound() {
+        acc.append(
+            to.engine
+                .handle_inbound(&out.space, from, &out.frame, now)
+                .unwrap(),
+        );
+    }
+    acc
+}
+
+fn post(text: &str) -> Content {
+    Content::Post(Post::text(text))
+}
+
+fn has_post(dev: &Dev, text: &str) -> bool {
+    dev.engine
+        .history(&space())
+        .unwrap()
+        .iter()
+        .any(|m| m.content.post().is_some_and(|p| p.text == text))
+}
+
+fn delivered(step: &EngineStep) -> usize {
+    step.events
+        .iter()
+        .filter(|e| matches!(e, EngineEvent::MessageDelivered { .. }))
+        .count()
+}
+
+/// Alice founds the space and adds Bob; both are at the same epoch.
+fn pair() -> (Dev, Dev) {
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    alice.engine.create_space(&space(), "s").unwrap();
+    let kp = bob
+        .engine
+        .publish_key_package(&space())
+        .unwrap()
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .unwrap();
+    alice.engine.add_member(&space(), &kp, 1_000).unwrap();
+    let finalized = alice.engine.tick(1_000).unwrap();
+    let welcome = finalized
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .unwrap();
+    bob.engine
+        .join_from_welcome(&space(), &welcome, 1_000)
+        .unwrap();
+    (alice, bob)
+}
+
+#[test]
+fn an_op_bob_acknowledges_is_marked_received_and_no_longer_tracked() {
+    let (mut alice, mut bob) = pair();
+    let sent = alice
+        .engine
+        .send_op(&space(), post("hi"), None, 2_000)
+        .unwrap();
+    assert_eq!(alice.engine.last_op_seq(&space()), 1);
+    assert_eq!(alice.engine.undelivered_ops(&space()), 1);
+    deliver(&sent, &mut bob, &alice.id.clone(), 2_000);
+    assert!(has_post(&bob, "hi"));
+    assert!(bob
+        .engine
+        .held_ops(&space(), &alice.engine.device_id())
+        .contains(1));
+
+    // Bob's next tick acknowledges what he holds; Alice reads it.
+    let ack = bob.engine.tick(3_000).unwrap();
+    let read = deliver(&ack, &mut alice, &bob.id.clone(), 3_000);
+    assert_eq!(delivered(&read), 1, "{:?}", read.events);
+    assert_eq!(alice.engine.undelivered_ops(&space()), 0);
+
+    // At most once: a repeated acknowledgement marks nothing again.
+    let again = bob.engine.tick(70_000).unwrap();
+    let read = deliver(&again, &mut alice, &bob.id.clone(), 70_000);
+    assert_eq!(delivered(&read), 0);
+}
+
+#[test]
+fn an_op_lost_on_the_way_is_resent_when_an_acknowledgement_lacks_it() {
+    let (mut alice, mut bob) = pair();
+    // The first post never reaches Bob; the second does.
+    let _lost = alice
+        .engine
+        .send_op(&space(), post("lost"), None, 2_000)
+        .unwrap();
+    let kept = alice
+        .engine
+        .send_op(&space(), post("kept"), None, 2_100)
+        .unwrap();
+    deliver(&kept, &mut bob, &alice.id.clone(), 2_100);
+    assert!(!has_post(&bob, "lost"));
+
+    // Bob acknowledges early: too soon after the send to call it lost.
+    let early = bob.engine.tick(3_000).unwrap();
+    let read = deliver(&early, &mut alice, &bob.id.clone(), 3_000);
+    assert!(read.outbound().is_empty(), "no resend inside the grace");
+    assert_eq!(delivered(&read), 1, "the second post counts as received");
+
+    // A minute later Bob's heartbeat still lacks it: Alice resends it, with
+    // the same number, under the current epoch.
+    let later = bob.engine.tick(64_000).unwrap();
+    let read = deliver(&later, &mut alice, &bob.id.clone(), 64_000);
+    assert!(
+        !read.outbound().is_empty(),
+        "Alice resends the missing op: {:?}",
+        read.events
+    );
+    deliver(&read, &mut bob, &alice.id.clone(), 64_000);
+    assert!(has_post(&bob, "lost"));
+    let held = bob.engine.held_ops(&space(), &alice.engine.device_id());
+    assert!(held.contains(1) && held.contains(2));
+    assert_eq!(
+        alice.engine.last_op_seq(&space()),
+        2,
+        "a resend keeps its number"
+    );
+
+    // Bob's next acknowledgement settles it.
+    let ack = bob.engine.tick(70_000).unwrap();
+    let read = deliver(&ack, &mut alice, &bob.id.clone(), 70_000);
+    assert_eq!(delivered(&read), 1);
+    assert_eq!(alice.engine.undelivered_ops(&space()), 0);
+}
+
+#[test]
+fn a_resend_of_an_op_already_held_is_not_surfaced_twice() {
+    let (mut alice, mut bob) = pair();
+    let sent = alice
+        .engine
+        .send_op(&space(), post("once"), None, 2_000)
+        .unwrap();
+    deliver(&sent, &mut bob, &alice.id.clone(), 2_000);
+    // Bob's acknowledgements never reach Alice, and she resends on a (fake)
+    // acknowledgement from long ago: here, by re-dispatching the stored op.
+    let id = alice.engine.history(&space()).unwrap()[0].id.clone();
+    let again = alice.engine.resend(&space(), &id, 80_000).unwrap();
+    let got = deliver(&again, &mut bob, &alice.id.clone(), 80_000);
+    assert!(
+        !got.events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::MessageReceived(_))),
+        "{:?}",
+        got.events
+    );
+}
+
+#[test]
+fn a_gap_in_a_devices_numbering_asks_for_catch_up() {
+    let (mut alice, mut bob) = pair();
+    let first = alice
+        .engine
+        .send_op(&space(), post("1"), None, 2_000)
+        .unwrap();
+    let _second = alice
+        .engine
+        .send_op(&space(), post("2"), None, 2_100)
+        .unwrap();
+    let third = alice
+        .engine
+        .send_op(&space(), post("3"), None, 2_200)
+        .unwrap();
+    let a = alice.id.clone();
+    let got = deliver(&first, &mut bob, &a, 2_000);
+    assert!(!got
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::GapDetected { .. })));
+    let got = deliver(&third, &mut bob, &a, 2_200);
+    assert!(
+        got.events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::GapDetected { .. })),
+        "{:?}",
+        got.events
+    );
+    assert!(!got.outbound().is_empty(), "a catch-up request goes out");
+    assert_eq!(
+        bob.engine
+            .held_ops(&space(), &alice.engine.device_id())
+            .missing(8),
+        vec![2]
+    );
+}
+
+#[test]
+fn a_tail_bob_never_got_shows_in_alices_acknowledgement() {
+    let (mut alice, mut bob) = pair();
+    let a = alice.id.clone();
+    let first = alice
+        .engine
+        .send_op(&space(), post("1"), None, 2_000)
+        .unwrap();
+    deliver(&first, &mut bob, &a, 2_000);
+    // The second post is lost, and nothing follows it: only Alice's own
+    // acknowledgement (every op she sent) shows Bob the tail.
+    let _lost = alice
+        .engine
+        .send_op(&space(), post("2"), None, 2_100)
+        .unwrap();
+    let ack = alice.engine.tick(3_000).unwrap();
+    let got = deliver(&ack, &mut bob, &a, 3_000);
+    assert!(
+        got.events
+            .iter()
+            .any(|e| matches!(e, EngineEvent::GapDetected { .. })),
+        "{:?}",
+        got.events
+    );
+}
+
+#[test]
+fn ops_sent_before_a_device_joined_are_neither_asked_for_nor_resent() {
+    let mut alice = new_account("alice");
+    let mut bob = new_account("bob");
+    alice.engine.create_space(&space(), "s").unwrap();
+    // Alice posts while alone.
+    alice
+        .engine
+        .send_op(&space(), post("before"), None, 500)
+        .unwrap();
+    let kp = bob
+        .engine
+        .publish_key_package(&space())
+        .unwrap()
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::KeyPackage { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .unwrap();
+    alice.engine.add_member(&space(), &kp, 1_000).unwrap();
+    let welcome = alice
+        .engine
+        .tick(1_000)
+        .unwrap()
+        .key_exchange()
+        .iter()
+        .find_map(|k| match k {
+            KeyExchange::Welcome { bytes, .. } => Some(bytes.clone()),
+            _ => None,
+        })
+        .unwrap();
+    bob.engine
+        .join_from_welcome(&space(), &welcome, 1_000)
+        .unwrap();
+    let a = alice.id.clone();
+    let b = bob.id.clone();
+    // Bob hears Alice's acknowledgement (her head is 1) before any op of hers.
+    let ack = alice.engine.tick(2_000).unwrap();
+    let got = deliver(&ack, &mut bob, &a, 2_000);
+    assert!(!got
+        .events
+        .iter()
+        .any(|e| matches!(e, EngineEvent::GapDetected { .. })));
+    // Bob's acknowledgements lack it, and Alice never resends it.
+    for now in [70_000, 140_000, 210_000] {
+        let ack = bob.engine.tick(now).unwrap();
+        let read = deliver(&ack, &mut alice, &b, now);
+        assert!(read.outbound().is_empty(), "{:?}", read.events);
+    }
+    assert!(!has_post(&bob, "before"));
+}
+
+#[test]
+fn the_op_counter_survives_leaving_and_rejoining() {
+    let mut alice = new_account("alice");
+    alice.engine.create_space(&space(), "s").unwrap();
+    alice
+        .engine
+        .send_op(&space(), post("1"), None, 500)
+        .unwrap();
+    alice
+        .engine
+        .send_op(&space(), post("2"), None, 600)
+        .unwrap();
+    assert_eq!(alice.engine.last_op_seq(&space()), 2);
+    alice.engine.leave_space(&space()).unwrap();
+    alice.engine.create_space(&space(), "s").unwrap();
+    alice
+        .engine
+        .send_op(&space(), post("3"), None, 700)
+        .unwrap();
+    assert_eq!(
+        alice.engine.last_op_seq(&space()),
+        3,
+        "a rejoined device never reuses a number its old peers hold"
+    );
+}

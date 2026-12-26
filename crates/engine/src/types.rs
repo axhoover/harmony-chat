@@ -311,12 +311,21 @@ pub enum EngineEvent {
         from: IdentityId,
         count: usize,
     },
-    /// One of OUR messages was handed to a LIVE space overlay (broadcast with at
-    /// least one connected neighbour). Emitted by the RUNNER, not the engine core —
-    /// only the transport shell knows whether a frame reached the overlay. Lets the
-    /// UI clear a message's "sending…" state. NOT a delivery/read receipt: gossip is
-    /// best-effort and there is no per-message ack (see DEFERRED.md).
+    /// One of OUR messages was HANDED ON (docs/sync-model.md D5): put on a live
+    /// space overlay with a connected neighbour, or stored in the space's relay
+    /// folder. Emitted by the RUNNER (only the transport shell knows). Clears the
+    /// "sending…" state. Not yet a receipt: see [`EngineEvent::MessageDelivered`].
     MessageSent { space: SpaceId, message: MessageId },
+    /// Another device in the space acknowledged holding one of OUR messages
+    /// (docs/sync-model.md D5, "received"). Engine-emitted from explicit
+    /// acknowledgements, at most once per message; it overrides an earlier
+    /// [`EngineEvent::MessageSendFailed`] (F5). Never for a direct conversation,
+    /// which sends no acknowledgements.
+    MessageDelivered { space: SpaceId, message: MessageId },
+    /// A device's op numbering in `space` shows ops we never got (a gap, or a
+    /// tail its acknowledgement lists): the engine asked for catch-up. For
+    /// diagnostics; the repair needs nothing from the host.
+    GapDetected { space: SpaceId },
     /// One of OUR messages could NOT be put on a live overlay (no connected peer
     /// within the send window, or the broadcast errored). RUNNER-emitted. The UI
     /// marks it failed and offers resend/delete; the runner retains the frame so a

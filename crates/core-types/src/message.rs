@@ -922,6 +922,9 @@ pub enum Signal {
     Watching(WatchBeat),
     /// Where to dial the sender's device for call media (see [`MediaReach`]).
     Reach(MediaReach),
+    /// What the sender holds: its explicit acknowledgement (see
+    /// [`crate::AckBeat`]).
+    Ack(crate::AckBeat),
 }
 
 /// One member's whole ephemeral state on a space, in ONE beat: whether it is

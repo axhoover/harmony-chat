@@ -101,7 +101,7 @@ missed in every configuration where the data comes by another.
 | Datum | Who may write | Carriers | Merge rule | Status |
 |---|---|---|---|---|
 | Commits and space context | committer, checked by every member (`authorize_commit`, `authorize_context_change`) | gossip, peer buffer (durable), relay folder, Welcome | one chain; while the relay works its folder alone decides: min-hash within its window (D2); otherwise two-way race by BLAKE3 min-hash (`relay::winner`) | 3 or more racing commits and a late lower hash fork without a relay (F8, DEFERRED #6); members that cannot reach a working relay still follow gossip (F9 residual) |
-| Chat ops: posts, polls, votes, pins | author account, gated by roles at e(o) | gossip, peer buffer, relay folder, bundle, link history, DM route | grow-only set; fold by key(o) | lost if decrypted more than one epoch, or more than 10 minutes, after its epoch ended (F3, D1); lost after 3 days without a relay (F10, D4) |
+| Chat ops: posts, polls, votes, pins | author account, gated by roles at e(o) | gossip, peer buffer, relay folder, bundle, link history, DM route | grow-only set; fold by key(o) | numbered per device (D4): a receiver sees a gap and asks for catch-up, and the author resends an op a device's acknowledgement lacks, under the current epoch; still lost once its author has given up (5 resends, 3 days) and no holder can serve it (F10) |
 | Edits, deletes, moderation | target's author, or a higher-ranked moderator | as chat ops | newest edit by key wins; delete permanent, in either order | sound (permutation-tested) |
 | Reactions | reactor | as chat ops | newest op per (target, emoji, reactor) | sound |
 | Space-state ops: channels, emoji, pins, policy | per permission | as chat ops, always in the bundle | per-kind folds | sound |
@@ -116,14 +116,14 @@ missed in every configuration where the data comes by another.
 | Space icon | Manage space | blob fetch, relay file buffer | content-addressed; level-triggered with retries | sound |
 | Member state: presence, status, screen share, protocol | each device | signal lane | per device, newest `sent_ms`; account view is a join (R4) | **fixed** (F4) |
 | Typing, watching | each device | signal lane | per beat / per device | sound |
-| Peer buffer acknowledgements | each device, implicitly by its sends | peer buffer | lowest mark across the roster's DEVICES (R2) | **fixed** per device (F2); implicit acks keep a narrow gap (F2b) |
+| Peer buffer acknowledgements | each device, explicitly (`Signal::Ack`: per originating device, the op numbers it holds, and its epoch) | signal lane | per device, newest `sent_ms`; a frame goes once every roster device that needs it holds it (R2) | **fixed** per device (F2) and explicit (F2b) |
 | Relay acknowledgements | each device | relay folder ack files | per device | sound |
 | Join requests, Welcome mailbox | joiner, admitter | direct, relay join folder | durable retry until delivered or 7 days | DEFERRED #8 |
 | The person's spaces (joined or left) | the person, from any of their devices | note-to-self ops (`Content::Personal`): its DM routes, relay, bundle | per space, the greatest key(o) wins (R12) | **fixed** (L11) |
 | Where to dial a device for a call (media reach) | each device in a call | signal lane | per device, newest `sent_ms`; forgotten after 35 s (R13) | **fixed** (L12) |
 | A space's deletion, after every member forgot the space | the owner, signed | the deleting commit's context, then tombstones via deletion queries | final; applied only from the owner the asker knows (R14) | **fixed** (L10) |
 | Read marks, verified marks, declined invitations, volumes, notification levels | the person | none (device file) | none | per device only (F7, D3); the carrier is R12's |
-| Delivery marks | local | none | set once per send outcome | not revised by later evidence (F5, D5) |
+| Delivery marks | local | acknowledgements | Saved (not handed on yet), Handed on (a neighbour or the relay took it), Received (another device acknowledged it); Received overrides a "not sent" (D5) | **fixed** (F5) |
 
 ## 4. Which carrier triggers which follow-up
 
@@ -139,6 +139,8 @@ The same op can arrive by six carriers. A follow-up that is driven from the log 
 | Reply with our own beat | `reply_to_new_presence` on gossip; heartbeat | gossip, heartbeat |
 | Join or leave a space the person joined or left on another device | `loop_state/linked_spaces.rs`: the fold of the note to self, at start, every 15 s, and at once when a personal entry lands | any carrier of the note to self |
 | Dial a call member | `loop_state/reach.rs`: on a roster change, on every reach beat, and every 10 s for a call member we have no media connection to | signal lane, learned peers, gossip neighbours |
+| Ask for ops a device numbered and we lack (D4) | `Engine::note_op_received` (a gap in a device's numbers, on any carrier that decrypts the op) and `on_ack_beat` (the device's own acknowledgement shows a tail), at most every 10 s per space | any carrier |
+| Resend our op a device lacks (D4) | `Engine::review_sent`, on every acknowledgement and every tick: a device whose acknowledgement, made 30 s or more after the send and at or past the op's epoch, lacks it | acknowledgements |
 | Learn that a space was deleted while away | `loop_state/deletion_query.rs`: every space we hold, 3 s after we first see it, then every 6 hours, asks up to 8 remembered peers | deletion query (a former member's tombstone) |
 
 **The download reconciler (rule R1).** The want set is a predicate over local state: every
@@ -191,15 +193,15 @@ adds it here and checks every obligation against it.
 |---|---|---|---|---|
 | F1 | Files fetched only on live arrival, from one peer, once | P5 | R1 + D6 | **fixed**: one download reconciler |
 | F2 | Peer buffer acknowledged per account, so a sibling's sends let frames be pruned before the other device got them | P3 | R2 | **fixed**: per device |
-| F2b | Acknowledgements are implicit (a device's send acknowledges everything buffered), so a device that sends before its catch-up finished acknowledges ops it never got | P3 | R2, explicit | open: explicit cursors with D5 (the model shows the gap) |
+| F2b | Acknowledgements are implicit (a device's send acknowledges everything buffered), so a device that sends before its catch-up finished acknowledges ops it never got | P3 | R2, explicit | **fixed**: explicit acknowledgements in D4's numbers |
 | F3 | No past-epoch keys: an op decrypted after the next commit is lost, its sender sees Sent | P3, P9 | D1 | **fixed** for the previous epoch, 10 minutes; older stays lost (D4 repairs) |
 | F4 | Member state keyed per account: two devices overwrite each other | P7 | R4 | **fixed** |
-| F5 | Delivery mark set once, never revised | P9 | D5 | adopted |
+| F5 | Delivery mark set once, never revised | P9 | D5 | **fixed**: an acknowledgement marks it Received |
 | F6 | Profile versions tie across devices and stay divergent | P6 | R6 | **fixed** |
 | F7 | Person-level settings stay on one device | P8 | D3 | adopted |
 | F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | research | DEFERRED #6 |
 | F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | **fixed** while every member reaches the relay; a member that cannot still follows gossip |
-| F10 | No repair of history older than the peer buffer | P3 | D4 | adopted |
+| F10 | No repair of history older than the peer buffer | P3 | D4 | gaps detected and author resends built; repair from any member's log next |
 | L1 | One op stamped at the fixed Lamport cap pinned every receiver's engine-wide clock; their later ops were dropped by everyone, in every space | P3 | R7 | **fixed** |
 | L2 | A read mark over Lamport time misses ops that arrive late with a low time (offline posts) | P8 | D3 (per-device receipt order) | adopted, sync thread |
 | L3 | Roles survived a kick or a leave, so rejoining restored them | P2 | R9 | **fixed** |
@@ -215,10 +217,24 @@ adds it here and checks every obligation against it.
 ### Rules in force
 
 - **R1 Downloads.** Section 4.
-- **R2 Acknowledgements per device.** `harmony_relay::Relay` keeps one mark per device
-  (`acked: SpaceId → DeviceId → seq`) and prunes against the roster's devices. A device's
-  own sends advance its mark; a foreign commit buffered for its stager is buffered without
-  advancing anyone's mark (`observe_unacked`).
+- **R2 Explicit acknowledgements per device (D4, D5).** Every device numbers the chat ops
+  it sends in a space, 1, 2, 3, ... (`KIND_OP` = `NumberedOp { seq, wire }`; a resend keeps
+  its number; leaving keeps the counter, so a rejoin never reuses one). A receiver records
+  the numbers it holds per originating device (`OpRanges`, `MembershipSlot::DeliveryIn`) on
+  whatever carrier decrypted the op, and says so on the signal lane
+  (`Signal::Ack(AckBeat { sent_ms, epoch, held })`, kind 8): soon after a change (2 s) and
+  every minute; its own entry is every number it used, so a peer sees a tail it lacks.
+  `harmony_relay::Relay` holds each buffered frame's tag (epoch, and `(device, seq)` for a
+  numbered op) and prunes a frame once every roster device that needs it holds it, judged
+  by the engine (`HoldJudge`): a numbered op by the acknowledgement, a commit or unnumbered
+  frame once the device's acknowledged epoch is past it, and nothing a device was seated
+  after (`DeliveryOut.joined`). A device's sends acknowledge nothing (F2b). The author
+  tracks its ops until every device that needs them holds them (3 days, 4096 at most):
+  the first other device that holds one marks it Received (`EngineEvent::MessageDelivered`),
+  and a device whose acknowledgement, made 30 s or more after the send and at or past the
+  op's epoch, still lacks it gets it again under the current epoch (at most 5 times,
+  backoff from a minute). Direct conversations send no acknowledgements: their frames are
+  reaped by the TTL. TLA+ module `Delivery`, configuration `explicit`.
 - **R4 Soft state per device.** Presence, manual status and screen share are kept per
   (space, account, device). The account is online, and sharing, if any device is. Its
   shown status comes from its online devices: Do not disturb over Active over Away, ties by
@@ -327,21 +343,14 @@ adds it here and checks every obligation against it.
 
 ### Adopted, not yet built
 
-- **D1, next step.** The sender resends ops of a closed epoch that no other device
-  acknowledged (needs the explicit acknowledgements of D5).
 - **D3 Person settings follow the person.** (Its carrier is built: R12.) Read marks, verified marks, declined
   invitations, notification levels, mutes and per-person volume ride the note-to-self
   conversation as ops: a max-register per read watermark, a last-writer-wins register per
   toggle keyed by (logical time, device), and a set with tombstones for verified marks,
   cleared on `AccountForked` and on root rotation. Theme, text size, audio devices,
   auto-watch and pane widths stay on the device.
-- **D4 History gaps.** A per-device sequence number on each op so a receiver detects gaps
-  and says so; repair from any member's log, marked "shared by X", next.
-- **D5 Delivery marks.** Three states: Saved, Handed on (a neighbour, the relay, catch-up or
-  a bundle took it), Received by another device (from explicit acknowledgements, which also
-  close F2b). Planned together with D4: a holder's buffer cannot name frames by its own
-  sequence numbers to a device that got them live, so the acknowledgement is stated in
-  D4's terms ("I hold device X's ops through n"), which every carrier can report.
+- **D4, next step.** Repair from any member's log (not only the author's resend), marked
+  "shared by X", for an op whose author is gone.
 
 ## 7. The TLA+ model
 
@@ -352,7 +361,7 @@ unsafe rule must still fail, which shows the model can tell them apart.
 
 | Module | Property | Configurations (expected outcome) | Bounds |
 |---|---|---|---|
-| `Delivery` | NoLoss (P3, safety form): an op sent is held everywhere or still buffered somewhere | acks per account (fails, F2); implicit per device (fails, F2b); explicit (holds, R2) | 2 accounts, 3 devices, 3 ops |
+| `Delivery` | NoLoss (P3, safety form): an op sent is held everywhere or still buffered somewhere | acks per account (fails, F2); implicit per device (fails, F2b); explicit (holds, R2, built) | 2 accounts, 3 devices, 3 ops |
 | `Blobs` | Available (P5, liveness under Φ_blob) | edge-triggered (fails, F1); level-triggered (holds, R1) | 3 devices, 2 files |
 | `Commits` | Agreement (P1) for one epoch | gossip (fails, F8); mixed: some members cannot reach the relay and follow gossip (fails, the F9 residual); relay folder as sequencer for every member (holds, D2, built) | 3 members, 3 commits |
 | `Clocks` | Agreement on accepting an op, and no honest op dropped, against a member who stamps any time | fixed cap (fails, L1); cap relative to the receiver's highest time seen (fails); cap per sending epoch with a commit past a pinned clock (holds, R7) | 2 honest devices, times up to 7, 2 commits |
