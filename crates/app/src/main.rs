@@ -49,6 +49,7 @@ mod quit;
 mod render;
 mod revisions;
 mod settings;
+mod settings_sync;
 mod settings_ui;
 mod status;
 mod touch;
@@ -341,6 +342,7 @@ fn App() -> Element {
         roles_modal: use_signal(|| None),
         private_prompt: use_signal(|| None),
         private_asked: use_signal(HashSet::new),
+        personal_settings: use_signal(Vec::new),
         join_prefill: use_signal(String::new),
         domains: use_signal(HashMap::new),
         domain_checked: use_signal(HashMap::new),
@@ -1420,6 +1422,12 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     .write()
                     .insert(space, "waiting for approval…".to_string());
             }
+            EngineEvent::PersonalSettings { entries, synced } => {
+                settings_sync::on_report(ui, &session.handle, entries, synced).await;
+            }
+            EngineEvent::ReadMarkChanged { space, channel } => {
+                recount_channel(ui, &session.handle, &space, channel, &session.me).await;
+            }
             EngineEvent::SpaceJoined(space) => {
                 ui.joining.write().retain(|c| c != &space);
                 ui.join_status.write().remove(&space);
@@ -1526,6 +1534,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 refresh_epoch(ui, &session.handle, &space).await;
             }
             EngineEvent::ProfileUpdated { identity, .. } => {
+                // Meeting an account can settle a verified mark another of our
+                // devices made (R17).
+                settings_sync::reapply_verified(ui, &session.handle, &identity).await;
                 // Rebuild the full display-only view (which folds in any held avatar
                 // bytes) rather than trust the event's text fields alone, so a
                 // name/colour edit never drops a previously-rendered avatar.
@@ -1944,6 +1955,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                             push_member_notice(ui, &identity, NoticeKind::KeyChanged);
                         }
                     }
+                    if rotated {
+                        settings_sync::reapply_verified(ui, &session.handle, &identity).await;
+                    }
                     if !revoked.is_empty() {
                         push_member_notice(
                             ui,
@@ -1961,6 +1975,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     push_member_notice(ui, &identity, NoticeKind::AccountForked);
                     // A fork means someone else may hold their phrase: the old
                     // comparison no longer proves who is behind the account (R11).
+                    // A fork keeps the root sequence, so the mark is written off
+                    // for the person's other devices too (R17).
+                    settings_sync::publish_verified(ui, identity.clone(), None);
                     verify::set_verified(ui, &identity, false);
                 }
             }

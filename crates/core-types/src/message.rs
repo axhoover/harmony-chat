@@ -136,7 +136,37 @@ pub struct PersonalEntry {
 pub enum PersonalKey {
     /// Whether the person's devices should be in this space.
     Space(crate::SpaceId),
+    /// What the person has read in one channel of a space (R17). Unlike other
+    /// keys, every entry counts: marks merge by union, never newest-wins.
+    ReadMark {
+        space: crate::SpaceId,
+        channel: crate::ChannelId,
+    },
+    /// Whether the person marked this account verified (R11), with
+    /// [`PersonalValue::Verified`].
+    Verified(crate::IdentityId),
+    /// How loud this account plays in the person's calls, with
+    /// [`PersonalValue::Volume`]; cleared = unchanged.
+    Volume(crate::IdentityId),
+    /// The person's notify level: the default (`None`) or a space's override,
+    /// with [`PersonalValue::Notify`]; a cleared override follows the default.
+    Notify(Option<crate::SpaceId>),
+    /// A private channel the person left or declined, so no device offers its
+    /// invitation again, with [`PersonalValue::PrivateLeft`].
+    PrivateLeft(crate::SpaceId),
 }
+
+/// How much of a space notifies the person (the app's notify level).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NotifyChoice {
+    All,
+    Mentions,
+    Nothing,
+}
+
+/// The loudest per-account call volume a [`PersonalValue::Volume`] may carry, in
+/// thousandths (2.0x).
+pub const MAX_PERSONAL_VOLUME_PERMILLE: u16 = 2_000;
 
 /// The value of a [`PersonalEntry`]; its variant matches the key's family
 /// ([`PersonalEntry::is_consistent`]). APPEND-ONLY like [`PersonalKey`].
@@ -144,6 +174,20 @@ pub enum PersonalKey {
 pub enum PersonalValue {
     /// For [`PersonalKey::Space`].
     Space(SpaceFollow),
+    /// For [`PersonalKey::ReadMark`].
+    ReadMark(crate::ReadMark),
+    /// For [`PersonalKey::Verified`]: `Some(head)` = verified while the hash of
+    /// the account log's latest event was `head` (a device whose view of the
+    /// account has another head does not show it, so a rotation, or a fork that
+    /// moves it to another branch, ends the mark everywhere); `None` = not verified.
+    Verified(Option<[u8; 32]>),
+    /// For [`PersonalKey::Volume`]: the gain in thousandths (0 = muted, 1000 =
+    /// unchanged, at most [`MAX_PERSONAL_VOLUME_PERMILLE`]).
+    Volume(u16),
+    /// For [`PersonalKey::Notify`].
+    Notify(NotifyChoice),
+    /// For [`PersonalKey::PrivateLeft`]: whether the person left or declined it.
+    PrivateLeft(bool),
 }
 
 /// Whether the person's devices should be in a space, and how a device that is not
@@ -172,10 +216,22 @@ pub const MAX_FOLLOW_NAME_CHARS: usize = 100;
 impl PersonalEntry {
     /// Whether the value (if any) belongs to the key's family.
     pub fn is_consistent(&self) -> bool {
-        match (&self.key, &self.value) {
-            (_, None) => true,
-            (PersonalKey::Space(_), Some(PersonalValue::Space(_))) => true,
-        }
+        matches!(
+            (&self.key, &self.value),
+            (_, None)
+                | (PersonalKey::Space(_), Some(PersonalValue::Space(_)))
+                | (
+                    PersonalKey::ReadMark { .. },
+                    Some(PersonalValue::ReadMark(_))
+                )
+                | (PersonalKey::Verified(_), Some(PersonalValue::Verified(_)))
+                | (PersonalKey::Volume(_), Some(PersonalValue::Volume(_)))
+                | (PersonalKey::Notify(_), Some(PersonalValue::Notify(_)))
+                | (
+                    PersonalKey::PrivateLeft(_),
+                    Some(PersonalValue::PrivateLeft(_))
+                )
+        )
     }
 }
 
@@ -591,7 +647,25 @@ impl Content {
                         }
                         Ok(())
                     }
-                    None => Ok(()),
+                    Some(PersonalValue::ReadMark(mark)) => {
+                        if mark.is_valid() {
+                            Ok(())
+                        } else {
+                            Err(ContentError::Personal)
+                        }
+                    }
+                    Some(PersonalValue::Volume(permille))
+                        if *permille > MAX_PERSONAL_VOLUME_PERMILLE =>
+                    {
+                        Err(ContentError::Personal)
+                    }
+                    Some(
+                        PersonalValue::Verified(_)
+                        | PersonalValue::Volume(_)
+                        | PersonalValue::Notify(_)
+                        | PersonalValue::PrivateLeft(_),
+                    )
+                    | None => Ok(()),
                 }
             }
             Content::Delete { .. }

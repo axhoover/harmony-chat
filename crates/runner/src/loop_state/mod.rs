@@ -63,7 +63,9 @@ pub(crate) mod membership;
 pub(crate) mod private_follow;
 mod profiles;
 pub(crate) mod reach;
+pub(crate) mod read_marks;
 pub(crate) mod screen;
+pub(crate) mod settings;
 pub(crate) mod signals;
 pub(crate) mod space_icons;
 pub(crate) mod sync;
@@ -105,6 +107,10 @@ pub(crate) struct LoopState {
     pub(crate) follow: private_follow::FollowState,
     /// The person's spaces following them to every device (sync rule R12).
     pub(crate) linked: linked_spaces::LinkedState,
+    /// What the person read, shared with their other devices (sync rule R17).
+    pub(crate) read_marks: read_marks::ReadMarkState,
+    /// The person's settings shared with their other devices (rule R17).
+    pub(crate) settings: settings::SettingsState,
     /// Asking whether a space was deleted while we were away (logic review L10).
     pub(crate) deletion: deletion_query::DeletionQueries,
     /// Invites v2 (DEFERRED.md #117): join tickets, queued context edits,
@@ -608,6 +614,40 @@ impl LoopState {
                 let now = now_ms();
                 let lines = engine
                     .channel_lines_after(&space, &channel, after, limit)
+                    .map(|mut msgs| {
+                        msgs.retain(|m| !m.is_expired(now));
+                        msgs
+                    });
+                let _ = reply.send(lines.map_err(RunnerError::Engine));
+            }
+            Command::SetPersonal { entry } => self.on_set_personal(entry),
+            Command::AccountHead { identity, reply } => {
+                let head = engine
+                    .account_of(&identity)
+                    .and_then(|a| a.log().head_hash().ok());
+                let _ = reply.send(head);
+            }
+            Command::MarkRead { space, channel } => {
+                self.on_mark_read(engine, space, channel);
+            }
+            Command::SeedReadMark {
+                space,
+                channel,
+                logical,
+            } => {
+                if let Err(e) = engine.seed_read_mark(&space, &channel, logical) {
+                    tracing::warn!(error = %e, ?space, "could not seed a read mark");
+                }
+            }
+            Command::UnreadLines {
+                space,
+                channel,
+                limit,
+                reply,
+            } => {
+                let now = now_ms();
+                let lines = engine
+                    .unread_lines(&space, &channel, limit)
                     .map(|mut msgs| {
                         msgs.retain(|m| !m.is_expired(now));
                         msgs
@@ -1158,6 +1198,9 @@ impl LoopState {
         self.pump_private_follow(engine).await;
         // The person's spaces follow them to every device of the account (R12).
         self.pump_linked_spaces(engine).await;
+        // What the person read follows them to every device too (R17).
+        self.pump_read_marks(engine).await;
+        self.pump_settings(engine).await;
         // Calls: say where to dial us, and dial call members we cannot reach yet.
         self.pump_media_reach(engine).await;
         // Offline invites (DEFERRED.md #8): ask the next contact of each pending

@@ -19,11 +19,11 @@ use crate::error::{backend, serialization};
 use crate::{
     blob_ref_key, decode_message, expiry_index_key, feed_channel, group_entry_key, id_index_key,
     is_space_meta, line_index_key, media_counter_key, membership_key, membership_space,
-    message_blob_hashes, message_key, op_link_key, space_bounds, space_from_str, space_prefix,
-    space_str, target_index_key, AccountStore, GroupStateEntries, GroupStateStore, GroupStateWrite,
-    MediaCounterStore, MembershipSlot, MembershipStore, MessageLog, OpLinkStore, ProfileStore,
-    RelayMark, RelayMarkStore, SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch,
-    EXPIRY_PREFIX_LEN,
+    message_blob_hashes, message_key, op_link_key, op_number_key, op_number_value, parse_op_number,
+    space_bounds, space_from_str, space_prefix, space_str, target_index_key, AccountStore,
+    GroupStateEntries, GroupStateStore, GroupStateWrite, MediaCounterStore, MembershipSlot,
+    MembershipStore, MessageLog, OpLinkStore, ProfileStore, RelayMark, RelayMarkStore,
+    SpacePeerStore, SpaceTopicStore, StoreError, WriteBatch, EXPIRY_PREFIX_LEN,
 };
 
 const MESSAGES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("messages");
@@ -175,6 +175,10 @@ const MEMBERSHIP: TableDefinition<&[u8], &[u8]> = TableDefinition::new("membersh
 /// Each numbered op's link (`OpLinkStore`), keyed `space ‖ device ‖ seq BE`.
 /// Created on open, so an older database simply starts with none.
 const OP_LINKS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("op_links");
+/// `space ‖ message id` → `device ‖ seq`: the number of each numbered op
+/// (rule R17). A new table, created on open, so no schema bump: an op with no
+/// entry is judged by its Lamport time, as before.
+const OP_NUMBERS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("op_numbers");
 
 /// A durable store backed by a single redb database file. Implements every
 /// persistence trait over distinct tables in that file.
@@ -241,6 +245,7 @@ impl RedbStore {
             txn.open_table(SPACE_TOPIC_KEYS).map_err(backend)?;
             txn.open_table(MEMBERSHIP).map_err(backend)?;
             txn.open_table(OP_LINKS).map_err(backend)?;
+            txn.open_table(OP_NUMBERS).map_err(backend)?;
             txn.open_table(EXPIRY_INDEX).map_err(backend)?;
             txn.open_table(MESSAGE_IDS).map_err(backend)?;
             txn.open_table(TARGETS).map_err(backend)?;
@@ -1071,20 +1076,59 @@ impl OpLinkStore for RedbStore {
         })
     }
 
+    fn save_op_number(
+        &mut self,
+        space: &SpaceId,
+        message: &MessageId,
+        device: &DeviceId,
+        seq: u64,
+    ) -> Result<(), StoreError> {
+        let key = op_number_key(&space.0, &message.0);
+        let value = op_number_value(device, seq);
+        self.write(|txn| {
+            let mut table = txn.open_table(OP_NUMBERS).map_err(backend)?;
+            table
+                .insert(key.as_slice(), value.as_slice())
+                .map_err(backend)?;
+            Ok(((), true))
+        })
+    }
+
+    fn load_op_number(
+        &self,
+        space: &SpaceId,
+        message: &MessageId,
+    ) -> Result<Option<(DeviceId, u64)>, StoreError> {
+        let key = op_number_key(&space.0, &message.0);
+        with_read_txn!(self, |txn| {
+            let table = txn.open_table(OP_NUMBERS).map_err(backend)?;
+            let value = table.get(key.as_slice()).map_err(backend)?;
+            Ok(value.and_then(|v| parse_op_number(v.value())))
+        })
+    }
+
     fn delete_op_links(&mut self, space: &SpaceId) -> Result<(), StoreError> {
         let lo = op_link_key(&space.0, &[0; 16], 0);
         let hi = op_link_key(&space.0, &[0xff; 16], u64::MAX);
+        let (nlo, nhi) = (
+            op_number_key(&space.0, &[0; 32]),
+            op_number_key(&space.0, &[0xff; 32]),
+        );
         self.write(|txn| {
-            let mut table = txn.open_table(OP_LINKS).map_err(backend)?;
-            let keys: Vec<Vec<u8>> = table
-                .range(lo.as_slice()..=hi.as_slice())
-                .map_err(backend)?
-                .map(|row| row.map(|(key, _)| key.value().to_vec()).map_err(backend))
-                .collect::<Result<_, _>>()?;
-            for key in &keys {
-                table.remove(key.as_slice()).map_err(backend)?;
+            let mut removed = false;
+            for (def, lo, hi) in [(OP_LINKS, &lo, &hi), (OP_NUMBERS, &nlo, &nhi)] {
+                let mut table = txn.open_table(def).map_err(backend)?;
+                let keys: Vec<Vec<u8>> = table
+                    .range(lo.as_slice()..=hi.as_slice())
+                    .map_err(backend)?
+                    .map(|row| row.map(|(key, _)| key.value().to_vec()).map_err(backend))
+                    .collect::<Result<_, _>>()?;
+                for key in &keys {
+                    table.remove(key.as_slice()).map_err(backend)?;
+                }
+                removed |= !keys.is_empty();
             }
-            Ok(((), !keys.is_empty()))
+            Ok(((), removed))
         })
     }
 }

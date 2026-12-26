@@ -436,6 +436,22 @@ pub enum EngineEvent {
         space: SpaceId,
         watchers: Vec<IdentityId>,
     },
+    /// What the person has read in `channel` of `space` changed on another of
+    /// their devices (rule R17): its badges should be counted again
+    /// (`RunnerHandle::unread_lines`). RUNNER-emitted.
+    ReadMarkChanged {
+        space: SpaceId,
+        channel: harmony_core_types::ChannelId,
+    },
+    /// The person's settings as their devices agree on them (rule R17): each
+    /// key's newest entry in the note to self (cleared ones included), less any
+    /// this device is still writing. `synced` = this account has another device
+    /// and a note to self to share them through, so the app should write every
+    /// setting the list lacks. Sent at start and on every change. RUNNER-emitted.
+    PersonalSettings {
+        entries: Vec<harmony_core_types::PersonalEntry>,
+        synced: bool,
+    },
     /// We founded or joined `space` (it is now active).
     SpaceJoined(SpaceId),
     /// We LEFT `space`: all local state for it (membership, history, relay

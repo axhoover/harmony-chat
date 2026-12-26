@@ -146,7 +146,7 @@ fn changes(state: &PersonalState, space: &SpaceId, follow: &SpaceFollow) -> bool
 impl LoopState {
     /// Every note to self of our account this device holds (normally one; two
     /// devices that each made one before seeing the other's are both read).
-    fn notes_to_self<S: RunnerStore>(engine: &Engine<S>) -> Vec<(SpaceId, bool)> {
+    pub(crate) fn notes_to_self<S: RunnerStore>(engine: &Engine<S>) -> Vec<(SpaceId, bool)> {
         let me = engine.identity().clone();
         let mut notes: Vec<(SpaceId, bool)> = engine
             .direct_conversations()
@@ -235,6 +235,10 @@ impl LoopState {
         self.linked.last_run_ms = now.max(1);
 
         let state = self.personal_state(engine);
+        // What the person read on their other devices (R17).
+        self.merge_read_marks(engine, &state);
+        // The person's settings, for the app to apply (R17).
+        self.report_settings(engine, &state);
         tracing::debug!(
             entries = state.entries.len(),
             "following the person's spaces"

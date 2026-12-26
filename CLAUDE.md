@@ -520,7 +520,7 @@ that still binds new work:
   not per message (accepted for ephemeral state; chat keeps MLS's). This is the one new
   cryptographic construction in the core plan: treat changes to it like the attestation protocol.
 - **Peers advertise a protocol VERSION and the UI warns on skew.**
-  `harmony_engine::PROTOCOL_VERSION: u32` (= 31) is this build's wire generation; **BUMP IT ON
+  `harmony_engine::PROTOCOL_VERSION: u32` (= 32) is this build's wire generation; **BUMP IT ON
   EVERY WIRE-FORMAT CHANGE** (a new envelope or signal kind, a new `content_kinds` entry, any change
   to an existing wire struct). It is advertised as `MemberState::protocol` on every member-state
   beat (never logged, never relay-observed). On receipt the engine
@@ -920,7 +920,7 @@ that still binds new work:
   `#general`, uncategorized, then each category (placed at its first channel's `(rank, create
   order)`), and by `(rank, create order)` inside a group. A post in a deleted or
   unknown channel is stored and replicated but never shown. Unread and mentions are PER CHANNEL
-  (`unread_in_channel` / `mentions_in_channel`; the app keeps one `Settings.last_read` watermark
+  (`unread_in_channel` / `mentions_in_channel` over the engine's unread lines; one read mark (R17)
   per (space, channel) and sums listed channels for the rail badge). Offline notices
   and unsupported placeholders render in `#general`; a call line renders in its call's channel. The app's long-paste fallback uses
   `MAX_POST_TEXT_BYTES` (the content cap less room for the channel id and other post fields).
@@ -1050,13 +1050,18 @@ that still binds new work:
   post first (`fits_in_one_post`, an over-estimate). WebKitGTK gives a pasted picture no data, so
   on Linux the paste listener asks Rust to read it from the native clipboard (arboard
   `image-data`, Linux-only feature).
-- **Per-channel UNREAD persists APP-SIDE via a last-read watermark (#74).** Unread is a pure UI
-  concern, so the durable marker is a per-channel last-read Lamport LOGICAL clock in
-  `Settings.last_read` (NOT a protocol surface — no engine/runner/store/wire change). The rail badge
-  is recomputed on startup from the marker (`harmony_model::unread_after`, a pure tested helper: a
-  `Post`, not-own, logical > marker), and the marker is advanced FORWARD-only when a
-  channel is VIEWED (opened, or a message arrives while it is selected). Live in-session increment for
-  a non-selected channel is unchanged. See DEFERRED.md #74.
+- **Per-channel UNREAD is a READ MARK that names ops by number (#74, sync rule R17, protocol 32).**
+  A Lamport watermark misses a post written offline (it lands late with a LOW time; logic review
+  L2), so the engine keeps per channel a `ReadMark { logical, devices }` (`core-types/src/read_mark.rs`):
+  per author DEVICE the ranges of op numbers read (R2's numbers), and a Lamport floor only for ops
+  with no number or from a device the mark does not name. `Engine::mark_read` (the app calls
+  `RunnerHandle::mark_read` whenever a channel is VIEWED) absorbs every op held and names every
+  roster device; badges count `Engine::unread_lines` (`RunnerHandle::unread_lines`), never a
+  Lamport comparison. Marks merge by UNION (never newest-wins) and follow the person: the runner
+  (`loop_state/read_marks.rs`) writes them into the note to self as `PersonalKey::ReadMark`
+  (10 s throttle, 30-day lifetime) and unions the person's marks back, emitting
+  `EngineEvent::ReadMarkChanged` so the app recounts. `Settings.last_read` now only SEEDS a
+  channel's mark once (`seed_read_mark`) and still drives the "new since" divider.
 - **A space shows at most ONE status, in plain words (redesign R1, `crates/app/src/status.rs`).**
   Reachability, catch-up and a newer peer fold through the pure `status::space_status` into one
   top-bar chip that is SILENT while all is normal; protocol detail (the MLS epoch) lives only in
@@ -1181,7 +1186,7 @@ that still binds new work:
 - **A person's spaces follow them to every device (sync rule R12, protocol 29).** Each device
   records what the PERSON did in the account's note to self, as `Content::Personal(PersonalEntry
   { key: PersonalKey::Space(id), value })` (content kind `PERSONAL`=13, no lifetime; `PersonalKey`
-  is an append-only family the person's other settings will join, D3): joined (≤ 3 contacts, the
+  is an append-only family; read marks and settings joined it in R17, below): joined (≤ 3 contacts, the
   topic check) when it founds a space or a join of the person's own completes, left on every
   leave (`do_leave`); a device alone in its account writes none. The engine accepts one ONLY in a note to self whose context names the author
   alone (`permitted`, on send, inbound and in the bundle), and it travels in that note's newcomer
@@ -1191,6 +1196,19 @@ that still binds new work:
   records nothing on completion; the app's link-time joins are followed too), and quietly leaves
   one an entry says left. Never record "joined" just because a device is in a space (a stale
   device would undo a leave made elsewhere), and never act on a space with a write of ours waiting.
+- **A person's SETTINGS follow them too (sync rule R17, protocol 32).** `PersonalKey::{Verified,
+  Volume, Notify, PrivateLeft}` entries in the note to self, newest per key (`fold_personal` →
+  `PersonalState::settings`). The app owns the settings (`app/src/settings_sync.rs`): a change
+  goes out with `RunnerHandle::set_personal`; the runner (`loop_state/settings.rs`) writes it
+  (newest per key, 10 s) and reports each key's winner as `EngineEvent::PersonalSettings
+  { entries, synced }`, minus keys it is still writing; the app applies them (PURE `apply`) and,
+  when `synced`, writes every local setting the report lacks (`missing`). A verified mark names
+  the account LOG HEAD (`PersonalValue::Verified(Some(head))`, `AccountLog::head_hash`, read when
+  the safety-code comparison starts and checked again when it matches,
+  `Settings.verified_heads`): a device shows it only while its own view has that head, so a
+  rotation ends it everywhere with NO write; a fork may keep the head, so the device that sees
+  one always writes `Verified(None)`. Never sync a mark without the head it was made at.
+  A newcomer bundle of a note to self carries only each personal key's NEWEST entry.
 - **Ops are numbered per DEVICE and acknowledged EXPLICITLY (sync rule R2, D4/D5, protocol 30).**
   `Engine::dispatch_send` gives every chat op our device's next number in the space
   (`KIND_OP` = `[FRAME_VERSION] ‖ AppEnvelope { 8, NumberedOp { seq, wire } }`; the id still
