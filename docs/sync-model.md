@@ -191,7 +191,7 @@ adds it here and checks every obligation against it.
 |---|---|---|---|---|
 | F1 | Files fetched only on live arrival, from one peer, once | P5 | R1 + D6 | **fixed**: one download reconciler |
 | F2 | Peer buffer acknowledged per account, so a sibling's sends let frames be pruned before the other device got them | P3 | R2 | **fixed**: per device |
-| F2b | Acknowledgements are implicit (a device's send acknowledges everything buffered), so a device that sends before its catch-up finished acknowledges ops it never got | P3 | R2, explicit | open: explicit cursors with D5 (the model shows the gap) |
+| F2b | Acknowledgements are implicit (a device's send acknowledges everything buffered), so a device that sends before its catch-up finished acknowledges ops it never got; also ops still in flight to it, or received but not yet readable (a future epoch) | P3 | R2, explicit | open: explicit cursors with D5 (the TLA+ model and the simulator show the gap) |
 | F3 | No past-epoch keys: an op decrypted after the next commit is lost, its sender sees Sent | P3, P9 | D1 | **fixed** for the previous epoch, 10 minutes; older stays lost (D4 repairs) |
 | F4 | Member state keyed per account: two devices overwrite each other | P7 | R4 | **fixed** |
 | F5 | Delivery mark set once, never revised | P9 | D5 | adopted |
@@ -200,6 +200,7 @@ adds it here and checks every obligation against it.
 | F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | research | DEFERRED #6 |
 | F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | **fixed** while every member reaches the relay; a member that cannot still follows gossip |
 | F10 | No repair of history older than the peer buffer | P3 | D4 | adopted |
+| F11 | A receiver keeps the key of a skipped message only until it has read 5 newer ones from that sender (OpenMLS `out_of_order_tolerance`, left at its default of 5), so one lost frame followed by five live ones is undecryptable when catch-up brings it | P3 | open | open: found by the simulator (docs/simulator.md, `known_gaps.rs`) |
 | L1 | One op stamped at the fixed Lamport cap pinned every receiver's engine-wide clock; their later ops were dropped by everyone, in every space | P3 | R7 | **fixed** |
 | L2 | A read mark over Lamport time misses ops that arrive late with a low time (offline posts) | P8 | D3 (per-device receipt order) | adopted, sync thread |
 | L3 | Roles survived a kick or a leave, so rejoining restored them | P2 | R9 | **fixed** |

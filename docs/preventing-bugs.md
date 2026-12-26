@@ -45,14 +45,18 @@ What was missing is now in `CLAUDE.md` ("Preventing bugs") and the PR template: 
 failing-test-first rule for every bug, and one question per group above, asked when the
 change is written rather than after a test round.
 
-## Larger options (not built; Alex decides)
+## Larger options (Alex decides; the first is started)
 
 1. **A deterministic multi-device simulator** (also the sync model's plan, §7): real engines
    and runner services over an in-memory network, driven by a seeded schedule that varies
    linked devices, carriers, restarts mid-step, offline windows, relay on or off and an
    older build, checking P1 to P9 and that every member authorizes the same ops. It covers
    groups A, B and C (over half of the bugs above), and lets many scenario tests be retired
-   in favour of a few properties. Needs a transport seam in the runner: several days.
+   in favour of a few properties. **The engine level is built** (`crates/sim`,
+   docs/simulator.md, 2026-12-25): linked devices, drops, delays, offline gaps, restarts,
+   catch-up and commits, checking P1, P3 and P4. Its first runs found a new loss (F11) and
+   reproduced F2b, F3, F10 and F8 on real engines. Next: runner services behind a transport
+   seam, the relay folder, bundles and link history as carriers, and an older build.
 2. **A nightly scripted GUI smoke run** on the Linux rig (three instances: create, invite,
    join, send, edit, delete, react, call with a test tone, quit and relaunch). Covers group F
    and the quit/goodbye part of C. About a day to script, 15 to 20 minutes a night.

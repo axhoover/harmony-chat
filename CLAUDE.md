@@ -143,6 +143,13 @@ Shell / tooling:
                   GitHub, docs/releasing.md), the verified staged download (size + SHA-256) and the per-OS in-place install. NO
                   networking (the app fetches and feeds it bytes) and NO protocol crate: it depends on
                   none of the planes. EVERY decision about what may be installed lives here.
+- `sim`         — `harmony-sim`: TEST-ONLY multi-device SIMULATOR (docs/simulator.md). Real engines
+                  (real MLS, relay buffer, `MemoryStore`) for several accounts and linked devices over an
+                  in-memory network; a seeded schedule of posts, delays, lost frames, offline gaps,
+                  restarts, catch-ups and commits, then a heal and a check of P1/P3/P4. `Sim` also drives
+                  directed situations step by step. `tests/known_gaps.rs` asserts the gaps open TODAY
+                  (the PR that closes one flips its test); `seeded.rs` holds what must pass now, and the
+                  PR that closes a gap switches its dimension on there. Nothing depends on it.
 - `xtask`       — dev task runner (`ci`) + release tooling (`release-manifest`, `release-verify`),
                   which reuses `updater`'s manifest code so what CI publishes is by construction what
                   the app accepts.
@@ -1212,6 +1219,10 @@ wrong (acknowledgements, downloads, commit winners) against their expected outco
   (`(logical, id)` for ops, `(version, H(record))` for profiles), never by arrival.
 - Bugs found by reading code against the model are reproduced with a failing test before
   they are fixed.
+- **A change to a sync rule runs the simulator** (`cargo test -p harmony-sim`, and a wider
+  sweep with `SIM_SEEDS=1..50 cargo test -p harmony-sim --test seeded -- --ignored
+  --nocapture`); a fix for a gap in `known_gaps.rs` flips that test and switches the
+  dimension on in `seeded.rs`.
 
 ## The two planes & design records
 Voice/video calls ride a media plane that is SEPARATE from and PARALLEL to the message
