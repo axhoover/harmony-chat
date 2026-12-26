@@ -366,8 +366,14 @@ impl<S: EngineStore> Engine<S> {
         if self.keystore.is_signed_out() {
             return Ok(());
         }
-        let roster: HashSet<IdentityId> = match self.spaces.get(space) {
-            Some(SpaceEntry::Active(a)) => a.group.members().into_iter().collect(),
+        // Per DEVICE: a member account's new device has not heard us yet.
+        let roster: HashSet<DeviceId> = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => a
+                .group
+                .devices()
+                .into_iter()
+                .map(|(_, d)| d.device_id)
+                .collect(),
             _ => return Ok(()),
         };
         let bytes = self.keystore.account().to_record().to_bytes()?;

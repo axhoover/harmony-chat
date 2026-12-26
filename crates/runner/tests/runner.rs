@@ -5656,3 +5656,39 @@ async fn a_member_away_past_the_retention_still_learns_the_space_was_deleted() {
         timeout(T, peer.join).await.expect("ended").expect("clean");
     }
 }
+
+/// GUI test 2026-12-26: someone who quit the app during a call stayed "in the
+/// call" in everyone's log (quitting logged no leave), so after a restart the
+/// call list showed people who were long gone.
+#[tokio::test]
+async fn quitting_during_a_call_leaves_the_call() {
+    use harmony_core_types::CallEvent;
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = space();
+
+    found_and_join(&a, &b, &mut b_events, &ch).await;
+    let room = voice_channel(&a.handle, &ch).await;
+    timeout(T, start_voice(&a.handle, &ch, room))
+        .await
+        .expect("a start")
+        .expect("a start ok");
+    wait_for(&mut b_events, "B sees A join the call", |e| {
+        matches!(e, EngineEvent::MessageReceived(m)
+            if m.content == Content::Call(CallEvent::Join(room)))
+    })
+    .await;
+
+    a.handle.shutdown().await;
+    timeout(T, a.join).await.expect("a ended").expect("a clean");
+    wait_for(&mut b_events, "B sees A leave the call as A quits", |e| {
+        matches!(e, EngineEvent::MessageReceived(m)
+            if m.content == Content::Call(CallEvent::Leave(room)))
+    })
+    .await;
+
+    b.handle.shutdown().await;
+    timeout(T, b.join).await.expect("b ended").expect("b clean");
+}

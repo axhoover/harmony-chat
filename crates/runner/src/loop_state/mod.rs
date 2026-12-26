@@ -284,6 +284,20 @@ pub(crate) async fn run_loop<S: RunnerStore>(
         state.flush_mailbox(&mut engine);
     }
 
+    // Leave our calls first, as the person would: quitting logged no leave, so
+    // every member's log kept us in the call, and after any restart the call
+    // list showed us there (GUI test 2026-12-26). Bounded like the goodbye.
+    let in_calls: Vec<SpaceId> = state.call.media_spaces.iter().cloned().collect();
+    if tokio::time::timeout(GOODBYE_TIMEOUT, async {
+        for space in in_calls {
+            state.end_call(&mut engine, space, true).await;
+        }
+    })
+    .await
+    .is_err()
+    {
+        tracing::warn!(timeout = ?GOODBYE_TIMEOUT, "leaving calls timed out on shutdown");
+    }
     // Best-effort goodbye: tell every space we are going offline BEFORE we tear
     // the transport down, so peers flip our dot immediately instead of waiting for
     // the staleness sweep.

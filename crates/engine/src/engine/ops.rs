@@ -385,6 +385,10 @@ impl<S: EngineStore> Engine<S> {
         // Local echo into our own log immediately (the UI shows it at once).
         self.store.append(message.clone())?;
         let mut step = EngineStep::default();
+        step.events.push(EngineEvent::SentFromHere {
+            space: space.clone(),
+            message: message.id.clone(),
+        });
         step.events
             .push(EngineEvent::MessageReceived(message.clone()));
         // Encrypt + broadcast now, OR defer if a commit is in flight (see

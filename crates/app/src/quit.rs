@@ -38,6 +38,7 @@ pub(crate) fn stop_runner_blocking() {
     let Some((handle, join)) = RUNNER.lock().ok().and_then(|mut slot| slot.take()) else {
         return;
     };
+    tracing::info!("stopping the runner at exit");
     let Ok(runtime) = tokio::runtime::Handle::try_current() else {
         tracing::warn!("no runtime at exit; the runner stops without a goodbye");
         return;

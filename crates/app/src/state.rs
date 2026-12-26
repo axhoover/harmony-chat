@@ -339,6 +339,10 @@ pub(crate) struct Ui {
     pub(crate) notice: Signal<Option<String>>,
     /// Send status for OUR OWN messages, keyed by id. Absent = settled/normal.
     pub(crate) send_status: Signal<HashMap<MessageId, SendStatus>>,
+    /// Ids THIS device just sent ([`EngineEvent::SentFromHere`]), consumed by the
+    /// echo's `MessageReceived`: only these get a "sending…" state. A post from
+    /// another device of our account has our author but is not ours to track.
+    pub(crate) sent_here: Signal<HashSet<MessageId>>,
     /// Live per-space connectivity (true = ≥1 connected peer). Drives the
     /// online/offline indicator. Absent = unknown/connecting.
     pub(crate) connections: Signal<HashMap<SpaceId, bool>>,
