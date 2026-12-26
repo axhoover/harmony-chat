@@ -670,7 +670,7 @@ fn personal_settings_are_checked_at_their_limits() {
     for entry in [
         PersonalEntry {
             key: PersonalKey::Verified(who.clone()),
-            value: Some(PersonalValue::Verified(Some(2))),
+            value: Some(PersonalValue::Verified(Some([2; 32]))),
         },
         PersonalEntry {
             key: PersonalKey::Notify(None),

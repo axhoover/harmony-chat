@@ -9,11 +9,14 @@
 //! [`apply`] writes into the settings, and when the account can share them the
 //! settings the list lacks are written once ([`missing`]).
 //!
-//! A verified mark names the root key it was made under ([`PersonalValue::Verified`]):
-//! a device shows it only while its own view of that account has the same root,
-//! so a rotation (how a thief with the recovery phrase takes an account over)
-//! ends the mark on every device without anyone writing. A fork does not change
-//! the root sequence, so the device that sees one writes the mark off for all.
+//! A verified mark names the account as it was when the person verified it: the
+//! hash of its log's latest event ([`PersonalValue::Verified`]), captured when
+//! the safety code was compared. A device shows it only while its own view of
+//! that account has the same head, so a rotation (how a thief with the recovery
+//! phrase takes an account over) ends the mark on every device without anyone
+//! writing. A fork can leave the head where it was (the branch that wins may be
+//! the one the mark was made on), so the device that sees one writes the mark
+//! off for all and forgets what it was told.
 
 use dioxus::prelude::*;
 use harmony_core_types::{IdentityId, NotifyChoice, PersonalEntry, PersonalKey, PersonalValue};
@@ -24,7 +27,7 @@ use crate::settings_ui::update_settings;
 use crate::state::Ui;
 
 /// The entries the runner last reported, kept so a later change to an account's
-/// root (or meeting it) can apply its verified mark again.
+/// log (or meeting it) can apply its verified mark again.
 pub(crate) fn remember(mut ui: Ui, entries: &[PersonalEntry]) {
     ui.personal_settings.set(entries.to_vec());
 }
@@ -41,33 +44,19 @@ fn publish(ui: Ui, entry: PersonalEntry) {
     });
 }
 
-/// The person marked `identity` verified (under its current root) or not.
-pub(crate) fn publish_verified(mut ui: Ui, identity: IdentityId, verified: bool) {
-    let Some(session) = ui.session.peek().clone() else {
-        return;
-    };
-    // The remembered entry is older than this choice: never apply it again.
+/// The person marked `identity` verified while its account log's head was
+/// `head` (`Some`), or not verified (`None`), and forget any older entry.
+pub(crate) fn publish_verified(mut ui: Ui, identity: IdentityId, head: Option<[u8; 32]>) {
     ui.personal_settings
         .write()
         .retain(|e| e.key != PersonalKey::Verified(identity.clone()));
-    dioxus::core::spawn_forever(async move {
-        let value = if verified {
-            match session.handle.account_root_seq(identity.clone()).await {
-                Ok(Some(seq)) => Some(seq),
-                // An account we hold no log for cannot be bound to a root.
-                _ => return,
-            }
-        } else {
-            None
-        };
-        let entry = PersonalEntry {
+    publish(
+        ui,
+        PersonalEntry {
             key: PersonalKey::Verified(identity),
-            value: Some(PersonalValue::Verified(value)),
-        };
-        if let Err(e) = session.handle.set_personal(entry).await {
-            tracing::warn!("could not share a verified mark: {e}");
-        }
-    });
+            value: Some(PersonalValue::Verified(head)),
+        },
+    );
 }
 
 /// The person set `identity`'s call volume to `gain` (1.0 = unchanged).
@@ -114,10 +103,10 @@ pub(crate) async fn on_report(
     synced: bool,
 ) {
     remember(ui, &entries);
-    let seqs = root_seqs(handle, &entries).await;
+    let heads = heads(handle, &entries).await;
     let current = ui.settings.peek().clone();
     let mut next = current.clone();
-    apply(&mut next, &entries, |id| seqs.get(id).copied().flatten());
+    apply(&mut next, &entries, |id| heads.get(id).copied().flatten());
     if next != current {
         update_settings(ui, |s| *s = next.clone());
         push_volumes(ui, &current, &next);
@@ -125,18 +114,14 @@ pub(crate) async fn on_report(
     if !synced {
         return;
     }
-    let (entries_out, verified) = missing(&next, &entries);
-    for entry in entries_out {
+    for entry in missing(&next, &entries) {
         if let Err(e) = handle.set_personal(entry).await {
             tracing::warn!("could not share a setting: {e}");
         }
     }
-    for identity in verified {
-        publish_verified(ui, identity, true);
-    }
 }
 
-/// Apply the remembered verified mark of `identity` again (its root changed, or
+/// Apply the remembered verified mark of `identity` again (its log changed, or
 /// this device just met it).
 pub(crate) async fn reapply_verified(
     ui: Ui,
@@ -153,36 +138,45 @@ pub(crate) async fn reapply_verified(
     if entries.is_empty() {
         return;
     }
-    let seq = handle
-        .account_root_seq(identity.clone())
-        .await
-        .ok()
-        .flatten();
+    let head = handle.account_head(identity.clone()).await.ok().flatten();
     let current = ui.settings.peek().clone();
     let mut next = current.clone();
-    apply(&mut next, &entries, |_| seq);
+    apply(&mut next, &entries, |_| head);
     if next != current {
         update_settings(ui, |s| *s = next.clone());
     }
 }
 
-/// The root sequence of every account a verified mark in `entries` names.
-async fn root_seqs(
+/// This device's view of the log head of every account a verified mark in
+/// `entries` names.
+async fn heads(
     handle: &harmony_runner::RunnerHandle,
     entries: &[PersonalEntry],
-) -> std::collections::BTreeMap<IdentityId, Option<u32>> {
-    let mut seqs = std::collections::BTreeMap::new();
+) -> std::collections::BTreeMap<IdentityId, Option<[u8; 32]>> {
+    let mut heads = std::collections::BTreeMap::new();
     for entry in entries {
         if let PersonalKey::Verified(identity) = &entry.key {
-            let seq = handle
-                .account_root_seq(identity.clone())
-                .await
-                .ok()
-                .flatten();
-            seqs.insert(identity.clone(), seq);
+            let head = handle.account_head(identity.clone()).await.ok().flatten();
+            heads.insert(identity.clone(), head);
         }
     }
-    seqs
+    heads
+}
+
+/// A log head as the settings file keeps it.
+pub(crate) fn head_hex(head: &[u8; 32]) -> String {
+    crate::space_admin::hex(head)
+}
+
+fn head_from_hex(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Hand the runner every volume that changed, so a call in progress follows.
@@ -239,24 +233,26 @@ fn volume_entry(identity: IdentityId, gain: f32) -> PersonalEntry {
     }
 }
 
-/// Write `entries` (each key's newest entry) into `settings`. `root_seq` is this
-/// device's view of an account's root sequence (`None`: never met). PURE.
+/// Write `entries` (each key's newest entry) into `settings`. `head` is this
+/// device's view of an account's log head (`None`: never met). PURE.
 pub(crate) fn apply(
     settings: &mut Settings,
     entries: &[PersonalEntry],
-    root_seq: impl Fn(&IdentityId) -> Option<u32>,
+    head: impl Fn(&IdentityId) -> Option<[u8; 32]>,
 ) {
     for entry in entries {
         match (&entry.key, &entry.value) {
             (PersonalKey::Verified(identity), value) => {
                 let hex = identity_hex(identity);
-                match (value, root_seq(identity)) {
+                match (value, head(identity)) {
                     // Not met yet: decided when this device meets the account.
                     (Some(PersonalValue::Verified(Some(_))), None) => {}
-                    (Some(PersonalValue::Verified(Some(k))), Some(seq)) if *k == seq => {
+                    (Some(PersonalValue::Verified(Some(made))), Some(now)) if *made == now => {
+                        settings.verified_heads.insert(hex.clone(), head_hex(made));
                         settings.verified.insert(hex);
                     }
                     _ => {
+                        settings.verified_heads.remove(&hex);
                         settings.verified.remove(&hex);
                     }
                 }
@@ -295,19 +291,23 @@ pub(crate) fn apply(
 }
 
 /// The settings in `settings` that `entries` says nothing about, to be written
-/// for the person's other devices: entries ready to send, and the accounts
-/// marked verified (their entry needs the account's root sequence). PURE.
-pub(crate) fn missing(
-    settings: &Settings,
-    entries: &[PersonalEntry],
-) -> (Vec<PersonalEntry>, Vec<IdentityId>) {
+/// for the person's other devices. A verified mark goes only with the log head
+/// it was made at. PURE.
+pub(crate) fn missing(settings: &Settings, entries: &[PersonalEntry]) -> Vec<PersonalEntry> {
     let has = |key: &PersonalKey| entries.iter().any(|e| &e.key == key);
     let mut out = Vec::new();
-    let mut verified = Vec::new();
     for hex in &settings.verified {
-        if let Some(id) = identity_from_hex(hex) {
-            if !has(&PersonalKey::Verified(id.clone())) {
-                verified.push(id);
+        let made = settings
+            .verified_heads
+            .get(hex)
+            .and_then(|h| head_from_hex(h));
+        if let (Some(id), Some(made)) = (identity_from_hex(hex), made) {
+            let key = PersonalKey::Verified(id);
+            if !has(&key) {
+                out.push(PersonalEntry {
+                    key,
+                    value: Some(PersonalValue::Verified(Some(made))),
+                });
             }
         }
     }
@@ -347,7 +347,7 @@ pub(crate) fn missing(
             }
         }
     }
-    (out, verified)
+    out
 }
 
 #[cfg(test)]
@@ -359,34 +359,57 @@ mod tests {
         IdentityId([b; 32])
     }
 
-    fn verified(id: u8, value: Option<u32>) -> PersonalEntry {
+    fn verified(id: u8, value: Option<[u8; 32]>) -> PersonalEntry {
         PersonalEntry {
             key: PersonalKey::Verified(who(id)),
             value: Some(PersonalValue::Verified(value)),
         }
     }
 
-    /// A mark made under root 1 shows on a device that knows root 1, not on one
-    /// that saw a rotation to root 2 (the account may have changed hands).
+    /// A mark made at log head A shows on a device whose view is head A, not on
+    /// one that saw the log move on (a rotation, or the other branch of a fork:
+    /// the account may have changed hands).
     #[test]
-    fn a_verified_mark_from_another_device_holds_only_under_the_same_root() {
+    fn a_verified_mark_from_another_device_holds_only_at_the_same_log_head() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
         let mut s = Settings::default();
-        apply(&mut s, &[verified(1, Some(1))], |_| Some(1));
+        apply(&mut s, &[verified(1, Some(a))], |_| Some(a));
         assert!(s.verified.contains(&identity_hex(&who(1))));
-        apply(&mut s, &[verified(1, Some(1))], |_| Some(2));
+        assert_eq!(
+            missing(&s, &[verified(1, Some(a))]).len(),
+            1,
+            "only the notify default"
+        );
+        apply(&mut s, &[verified(1, Some(a))], |_| Some(b));
         assert!(
             !s.verified.contains(&identity_hex(&who(1))),
-            "rotated since"
+            "moved on since"
         );
+        assert!(s.verified_heads.is_empty());
         // An account this device has not met yet: left as it is, for later.
         let mut fresh = Settings::default();
-        apply(&mut fresh, &[verified(1, Some(1))], |_| None);
+        apply(&mut fresh, &[verified(1, Some(a))], |_| None);
         assert!(fresh.verified.is_empty());
-        // Unmarked on another device: unmarked here.
+        // Unmarked on another device (a fork seen there): unmarked here, even
+        // where the log head still matches.
+        let mut s = Settings::default();
+        apply(&mut s, &[verified(1, Some(a))], |_| Some(a));
+        apply(&mut s, &[verified(1, None)], |_| Some(a));
+        assert!(s.verified.is_empty());
+    }
+
+    /// A mark kept without the head it was made at is never shared: another
+    /// device could only bind it to whatever head it sees now.
+    #[test]
+    fn a_verified_mark_without_its_head_is_not_shared() {
         let mut s = Settings::default();
         s.verified.insert(identity_hex(&who(1)));
-        apply(&mut s, &[verified(1, None)], |_| Some(1));
-        assert!(s.verified.is_empty());
+        assert!(missing(&s, &[])
+            .iter()
+            .all(|e| !matches!(e.key, PersonalKey::Verified(_))));
+        s.verified_heads
+            .insert(identity_hex(&who(1)), head_hex(&[7; 32]));
+        assert!(missing(&s, &[]).contains(&verified(1, Some([7; 32]))));
     }
 
     #[test]
@@ -400,16 +423,19 @@ mod tests {
             .insert(space.to_hex(), NotifyLevel::Nothing);
         here.private_left.insert(SpaceId([8; 32]).to_hex());
         here.verified.insert(identity_hex(&who(4)));
-        let (entries, to_verify) = missing(&here, &[]);
-        assert_eq!(to_verify, vec![who(4)]);
+        here.verified_heads
+            .insert(identity_hex(&who(4)), head_hex(&[4; 32]));
+        let entries = missing(&here, &[]);
         let mut there = Settings::default();
-        apply(&mut there, &entries, |_| Some(0));
+        apply(&mut there, &entries, |_| Some([4; 32]));
+        assert_eq!(there.verified, here.verified);
+        assert_eq!(there.verified_heads, here.verified_heads);
         assert_eq!(there.volumes, here.volumes);
         assert_eq!(there.notify_level, NotifyLevel::Mentions);
         assert_eq!(there.space_notify, here.space_notify);
         assert_eq!(there.private_left, here.private_left);
         // Nothing is missing once every entry is known.
-        let (again, _) = missing(&here, &entries);
+        let again = missing(&here, &entries);
         assert!(again.is_empty(), "{again:?}");
         // A cleared override and a volume back to unity are removed.
         let cleared = [
@@ -419,7 +445,7 @@ mod tests {
             },
             volume_entry(who(3), 1.0),
         ];
-        apply(&mut there, &cleared, |_| Some(0));
+        apply(&mut there, &cleared, |_| Some([4; 32]));
         assert!(there.space_notify.is_empty());
         assert!(!there.volumes.contains_key(&identity_hex(&who(3))));
     }

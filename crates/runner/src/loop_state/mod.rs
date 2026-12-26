@@ -621,9 +621,11 @@ impl LoopState {
                 let _ = reply.send(lines.map_err(RunnerError::Engine));
             }
             Command::SetPersonal { entry } => self.on_set_personal(entry),
-            Command::AccountRootSeq { identity, reply } => {
-                let seq = engine.account_of(&identity).map(|a| a.log().seq());
-                let _ = reply.send(seq);
+            Command::AccountHead { identity, reply } => {
+                let head = engine
+                    .account_of(&identity)
+                    .and_then(|a| a.log().head_hash().ok());
+                let _ = reply.send(head);
             }
             Command::MarkRead { space, channel } => {
                 self.on_mark_read(engine, space, channel);

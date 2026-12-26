@@ -403,10 +403,13 @@ adds it here and checks every obligation against it.
   10 s per channel, with a 30-day lifetime (a device's later mark holds everything its
   earlier ones did), and every linked-spaces run merges the union of the person's marks
   and tells the app which channels to count again. The person's SETTINGS ride the same
-  note to self, newest per key: `Verified(account)` (`Some(k)` = verified under the
-  account's k-th root: a device whose view of the account has another root does not show
-  it, so a rotation ends the mark everywhere with no write; a fork keeps the sequence, so
-  the device that sees one writes the mark off), `Volume(account)` (thousandths, ≤ 2000),
+  note to self, newest per key: `Verified(account)` (`Some(head)` = verified while the hash of
+  the account log's latest event was `head`, read when the comparison STARTED and checked
+  again when it matched: a device whose view of the account has another head does not show
+  it, so a rotation ends the mark everywhere with no write; a fork may leave the head where
+  it was, so the device that sees one always writes the mark off and forgets the entry it
+  was told; a mark kept without its head is never shared; security review of this change,
+  2026-12-26), `Volume(account)` (thousandths, ≤ 2000),
   `Notify(None | space)` and `PrivateLeft(space)`. The runner (`loop_state/settings.rs`)
   writes the app's changes (newest per key, every 10 s) and reports each key's winner to
   the app, minus keys it is still writing; once the account has another device and a note

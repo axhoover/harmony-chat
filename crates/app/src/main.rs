@@ -1977,9 +1977,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     // comparison no longer proves who is behind the account (R11).
                     // A fork keeps the root sequence, so the mark is written off
                     // for the person's other devices too (R17).
-                    if verify::is_verified_now(ui, &identity) {
-                        settings_sync::publish_verified(ui, identity.clone(), false);
-                    }
+                    settings_sync::publish_verified(ui, identity.clone(), None);
                     verify::set_verified(ui, &identity, false);
                 }
             }

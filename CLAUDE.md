@@ -1203,9 +1203,11 @@ that still binds new work:
   (newest per key, 10 s) and reports each key's winner as `EngineEvent::PersonalSettings
   { entries, synced }`, minus keys it is still writing; the app applies them (PURE `apply`) and,
   when `synced`, writes every local setting the report lacks (`missing`). A verified mark names
-  the account's ROOT SEQUENCE (`PersonalValue::Verified(Some(k))`): a device shows it only while
-  its own view has root k, so a rotation ends it everywhere with NO write; a fork keeps the
-  sequence, so the device that sees one writes the mark off. Never sync a mark without its root.
+  the account LOG HEAD (`PersonalValue::Verified(Some(head))`, `AccountLog::head_hash`, read when
+  the safety-code comparison starts and checked again when it matches,
+  `Settings.verified_heads`): a device shows it only while its own view has that head, so a
+  rotation ends it everywhere with NO write; a fork may keep the head, so the device that sees
+  one always writes `Verified(None)`. Never sync a mark without the head it was made at.
   A newcomer bundle of a note to self carries only each personal key's NEWEST entry.
 - **Ops are numbered per DEVICE and acknowledged EXPLICITLY (sync rule R2, D4/D5, protocol 30).**
   `Engine::dispatch_send` gives every chat op our device's next number in the space

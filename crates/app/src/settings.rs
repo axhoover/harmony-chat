@@ -580,6 +580,10 @@ pub struct Settings {
     /// as identity hex. LOCAL: never on the wire. Cleared for an account whose
     /// history forks.
     pub verified: BTreeSet<String>,
+    /// For each verified account (identity hex), the hash (hex) of its account
+    /// log's latest event when the person verified it, so the mark shared with
+    /// their other devices names the account as it was then (R17).
+    pub verified_heads: BTreeMap<String, String>,
     /// Accounts this person blocked, as identity hex (`direct.rs`): their message
     /// requests and conversations are dropped unseen, their posts in spaces fold
     /// away, and they are silent in calls. LOCAL: never on the wire; the runner gets
@@ -751,6 +755,7 @@ impl Default for Settings {
             noise_suppression: NoiseLevel::Moderate,
             auto_gain: true,
             verified: BTreeSet::new(),
+            verified_heads: BTreeMap::new(),
             blocked: BTreeSet::new(),
             dm_closed_spaces: BTreeSet::new(),
             text_scale: 1.0,
@@ -943,6 +948,7 @@ mod tests {
             noise_suppression: NoiseLevel::VeryHigh,
             auto_gain: false,
             verified: BTreeSet::from(["ab".repeat(32)]),
+            verified_heads: BTreeMap::from([("ab".repeat(32), "01".repeat(32))]),
             blocked: BTreeSet::from(["cd".repeat(32)]),
             dm_closed_spaces: BTreeSet::from(["ef".repeat(32)]),
             text_scale: 1.25,

@@ -40,12 +40,45 @@ pub(crate) fn set_verified(mut ui: Ui, identity: &IdentityId, verified: bool) {
     let changed = if verified {
         next.verified.insert(key)
     } else {
-        next.verified.remove(&key)
+        let had_head = next.verified_heads.remove(&key).is_some();
+        next.verified.remove(&key) || had_head
     };
     if changed {
         ui.settings.set(next);
         persist_settings(ui);
     }
+}
+
+/// The person compared safety codes and they matched: mark `identity` verified
+/// here, and for the person's other devices at the account log head `seen` read
+/// when the comparison started (R17). If the log moved on since (a rotation
+/// arrived mid-comparison), nothing is marked: the codes were read for an
+/// account that may have changed hands.
+pub(crate) fn confirm_verified(ui: Ui, identity: IdentityId, seen: Option<[u8; 32]>) {
+    let Some(session) = ui.session.peek().clone() else {
+        return;
+    };
+    dioxus::core::spawn_forever(async move {
+        let now = session
+            .handle
+            .account_head(identity.clone())
+            .await
+            .ok()
+            .flatten();
+        let Some(head) = seen.filter(|h| Some(*h) == now) else {
+            tracing::warn!("the account changed during the comparison; not marked verified");
+            return;
+        };
+        let mut ui = ui;
+        let mut next = ui.settings.peek().clone();
+        let key = identity_hex(&identity);
+        next.verified_heads
+            .insert(key.clone(), crate::settings_sync::head_hex(&head));
+        next.verified.insert(key);
+        ui.settings.set(next);
+        persist_settings(ui);
+        crate::settings_sync::publish_verified(ui, identity, Some(head));
+    });
 }
 
 /// Characters that look like a check mark. They are removed from other people's
@@ -137,6 +170,8 @@ pub(crate) fn code_rows(me: &IdentityId, other: &IdentityId) -> Vec<String> {
 pub(crate) fn VerifySection(identity: IdentityId, name: String) -> Element {
     let ui = use_context::<Ui>();
     let mut comparing = use_signal(|| false);
+    // The account log head read when the comparison started (R17).
+    let seen_head = use_signal(|| None::<[u8; 32]>);
     let Some(me) = ui.session.read().as_ref().map(|s| s.me.clone()) else {
         return rsx! {};
     };
@@ -150,6 +185,7 @@ pub(crate) fn VerifySection(identity: IdentityId, name: String) -> Element {
     let verified = is_verified(ui, &identity);
     let mark = identity.clone();
     let unmark = identity.clone();
+    let mark_head = identity.clone();
 
     if verified {
         return rsx! {
@@ -163,7 +199,7 @@ pub(crate) fn VerifySection(identity: IdentityId, name: String) -> Element {
                     class: "btn-ghost verify-action",
                     onclick: move |_| {
                         set_verified(ui, &unmark, false);
-                        crate::settings_sync::publish_verified(ui, unmark.clone(), false);
+                        crate::settings_sync::publish_verified(ui, unmark.clone(), None);
                     },
                     "Remove"
                 }
@@ -179,7 +215,19 @@ pub(crate) fn VerifySection(identity: IdentityId, name: String) -> Element {
                 }
                 button {
                     class: "btn-ghost verify-action",
-                    onclick: move |_| comparing.set(true),
+                    onclick: move |_| {
+                        // Read the account as it is now, so the mark names it (R17).
+                        let seen = seen_head;
+                        let target = mark_head.clone();
+                        if let Some(session) = ui.session.peek().clone() {
+                            dioxus::core::spawn_forever(async move {
+                                let head = session.handle.account_head(target).await.ok().flatten();
+                                let mut seen = seen;
+                                seen.set(head);
+                            });
+                        }
+                        comparing.set(true);
+                    },
                     "Verify…"
                 }
             }
@@ -201,8 +249,7 @@ pub(crate) fn VerifySection(identity: IdentityId, name: String) -> Element {
                 button {
                     class: "btn-accent",
                     onclick: move |_| {
-                        set_verified(ui, &mark, true);
-                        crate::settings_sync::publish_verified(ui, mark.clone(), true);
+                        confirm_verified(ui, mark.clone(), *seen_head.peek());
                         comparing.set(false);
                     },
                     "They match"

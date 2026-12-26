@@ -1144,10 +1144,10 @@ pub(crate) enum Command {
     SetPersonal {
         entry: harmony_core_types::PersonalEntry,
     },
-    /// How many times an account's root key has been rotated, as we know it.
-    AccountRootSeq {
+    /// The hash of an account log's latest event, as we know it.
+    AccountHead {
         identity: IdentityId,
-        reply: oneshot::Sender<Option<u32>>,
+        reply: oneshot::Sender<Option<[u8; 32]>>,
     },
     Epoch {
         space: SpaceId,
@@ -2087,10 +2087,14 @@ impl RunnerHandle {
             .map_err(|_| RunnerError::Send)
     }
 
-    /// The sequence number of `identity`'s current root key as this device
-    /// knows it (0 before any rotation), or `None` for an account we never met.
-    pub async fn account_root_seq(&self, identity: IdentityId) -> Result<Option<u32>, RunnerError> {
-        self.request(|reply| Command::AccountRootSeq { identity, reply })
+    /// The hash of the latest event of `identity`'s account log as this device
+    /// knows it (it changes on every root rotation), or `None` for an account
+    /// we never met.
+    pub async fn account_head(
+        &self,
+        identity: IdentityId,
+    ) -> Result<Option<[u8; 32]>, RunnerError> {
+        self.request(|reply| Command::AccountHead { identity, reply })
             .await
     }
 

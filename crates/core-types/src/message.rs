@@ -176,11 +176,11 @@ pub enum PersonalValue {
     Space(SpaceFollow),
     /// For [`PersonalKey::ReadMark`].
     ReadMark(crate::ReadMark),
-    /// For [`PersonalKey::Verified`]: `Some(k)` = verified while the account's
-    /// root was its `k`-th (a device whose view of the account has another root
-    /// does not show it verified, so a rotation ends the mark everywhere);
-    /// `None` = not verified.
-    Verified(Option<u32>),
+    /// For [`PersonalKey::Verified`]: `Some(head)` = verified while the hash of
+    /// the account log's latest event was `head` (a device whose view of the
+    /// account has another head does not show it, so a rotation, or a fork that
+    /// moves it to another branch, ends the mark everywhere); `None` = not verified.
+    Verified(Option<[u8; 32]>),
     /// For [`PersonalKey::Volume`]: the gain in thousandths (0 = muted, 1000 =
     /// unchanged, at most [`MAX_PERSONAL_VOLUME_PERMILLE`]).
     Volume(u16),
