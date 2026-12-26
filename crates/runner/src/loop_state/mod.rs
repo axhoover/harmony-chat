@@ -289,6 +289,7 @@ pub(crate) async fn run_loop<S: RunnerStore>(
     // every member's log kept us in the call, and after any restart the call
     // list showed us there (GUI test 2026-12-26). Bounded like the goodbye.
     let in_calls: Vec<SpaceId> = state.call.media_spaces.iter().cloned().collect();
+    let left_calls = !in_calls.is_empty();
     if tokio::time::timeout(GOODBYE_TIMEOUT, async {
         for space in in_calls {
             state.end_call(&mut engine, space, true).await;
@@ -309,6 +310,13 @@ pub(crate) async fn run_loop<S: RunnerStore>(
         .is_err()
     {
         tracing::warn!(timeout = ?GOODBYE_TIMEOUT, "goodbye broadcast timed out on shutdown");
+    }
+    // A logged call leave is only queued for gossip: tearing the transport down at
+    // once dropped it on a busy machine (CI, Windows), so the members kept us in the
+    // call until we came back. Hold the overlay up for the same grace a space leave
+    // gets; the goodbye above rides it too.
+    if left_calls {
+        tokio::time::sleep(crate::LEAVE_FLUSH_GRACE).await;
     }
     // CLEAN SHUTDOWN nonce-safety: persist the EXACT current send counter per active
     // space so a graceful restart resumes with ZERO wasted counters (only a CRASH
