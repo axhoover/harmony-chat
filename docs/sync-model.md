@@ -41,7 +41,7 @@ device.
 | B_d | Blob store: a set of BLAKE3 hashes | Availability: fetched on demand by hash |
 | P_d | Record cache: profiles, account records | Register per account with a total order |
 | Σ_d | Soft state: presence, status, typing, screen share, watchers | Ephemeral, newest beat per device wins, refreshed by heartbeat |
-| U_d | App settings: read marks, verified marks, volumes, notification levels | Device file; person settings to be synced (D3) |
+| U_d | App settings: read marks, verified marks, volumes, notification levels | Read marks: per channel, the ops read named by author device and number (R17); person settings: note to self, newest per key (R17); the rest stays in the device file |
 
 ### Ops and views
 
@@ -87,7 +87,7 @@ A carrier is any path by which state moves between devices.
 - **P7 Soft-state convergence.** Within one heartbeat, every device shows, for account a,
   the same function of the newest beat of each device in D(a).
 - **P8 Person-level coherence.** The settings that describe the person converge across
-  D(a) (which ones: D3).
+  D(a) (which ones: R17).
 - **P9 Honest marks.** A delivery mark is a monotone function of evidence the device has
   observed, and it eventually reflects that evidence whichever carrier produced it.
 
@@ -101,7 +101,7 @@ missed in every configuration where the data comes by another.
 
 | Datum | Who may write | Carriers | Merge rule | Status |
 |---|---|---|---|---|
-| Commits and space context | committer, checked by every member (`authorize_commit`, `authorize_context_change`) | gossip, peer buffer (durable), relay folder, Welcome | one chain; while the relay works its folder alone decides: min-hash within its window (D2); otherwise two-way race by BLAKE3 min-hash (`relay::winner`) | a split without a relay (3 or more racing commits, a lost or late lower hash, F8) heals by rolling back to a fork point (R18) when found within 4 epochs and 3 days; members that cannot reach a working relay still follow gossip, and R18 never overturns a commit the folder picked (F9 residual) |
+| Commits and space context | committer, checked by every member (`authorize_commit`, `authorize_context_change`) | gossip, peer buffer (durable), relay folder, Welcome | one chain; while the relay works its folder alone decides: min-hash within its window (D2); otherwise two-way race by BLAKE3 min-hash (`relay::winner`) | a split without a relay (3 or more racing commits, a lost or late lower hash, F8) heals by rolling back to a fork point (R18) when found within 4 epochs and 3 days and the side rolled back only refreshed keys; members that cannot reach a working relay still follow gossip, and R18 never overturns a commit the folder picked (F9 residual) |
 | Chat ops: posts, polls, votes, pins | author account, gated by roles at e(o) | gossip, peer buffer, relay folder, bundle, link history, DM route, repair | grow-only set; fold by key(o) | numbered and linked per device (D4): a receiver sees a gap and asks for catch-up, the author resends an op a device's acknowledgement lacks, under the current epoch, and any member that holds an op in an inner gap serves it from its log, checked against the next op's link (R16); still lost when the missed op is the author's newest and the author has given up, or when no holder is reachable (F10 residual) |
 | Edits, deletes, moderation | target's author, or a higher-ranked moderator | as chat ops | newest edit by key wins; delete permanent, in either order | sound (permutation-tested) |
 | Reactions | reactor | as chat ops | newest op per (target, emoji, reactor) | sound |
@@ -123,7 +123,8 @@ missed in every configuration where the data comes by another.
 | The person's spaces (joined or left) | the person, from any of their devices | note-to-self ops (`Content::Personal`): its DM routes, relay, bundle | per space, the greatest key(o) wins (R12) | **fixed** (L11) |
 | Where to dial a device for a call (media reach) | each device in a call | signal lane | per device, newest `sent_ms`; forgotten after 35 s (R13) | **fixed** (L12) |
 | A space's deletion, after every member forgot the space | the owner, signed | the deleting commit's context, then tombstones via deletion queries | final; applied only from the owner the asker knows (R14) | **fixed** (L10) |
-| Read marks, verified marks, declined invitations, volumes, notification levels | the person | none (device file) | none | per device only (F7, D3); the carrier is R12's |
+| Read marks | the person, from any of their devices | note-to-self ops (`PersonalKey::ReadMark`, 30-day lifetime) | union per channel: the op numbers read per author device, plus a Lamport floor for ops with no number (R17) | **fixed** (F7, L2) |
+| Verified marks, declined private channels, volumes, notification levels | the person | note-to-self ops (`PersonalKey::{Verified, PrivateLeft, Volume, Notify}`) | per key, the greatest key(o) wins; a verified mark holds only under the root it names (R17) | **fixed** (F7) |
 | Delivery marks | local | acknowledgements | Saved (not handed on yet), Handed on (a neighbour or the relay took it), Received (another device acknowledged it); Received overrides a "not sent" (D5) | **fixed** (F5) |
 
 ## 4. Which carrier triggers which follow-up
@@ -139,6 +140,8 @@ The same op can arrive by seven carriers. A follow-up that is driven from the lo
 | Fetch avatar bytes | `auto_fetch_avatars` on gossip and catch-up steps | gossip, catch-up only |
 | Reply with our own beat | `reply_to_new_presence` on gossip; heartbeat | gossip, heartbeat |
 | Join or leave a space the person joined or left on another device | `loop_state/linked_spaces.rs`: the fold of the note to self, at start, every 15 s, and at once when a personal entry lands | any carrier of the note to self |
+| Count a channel's badges again after another device read it (R17) | `loop_state/read_marks.rs`: each linked-spaces run unions the person's marks into the engine's and emits `ReadMarkChanged` for a mark that grew | any carrier of the note to self |
+| Apply the person's settings (R17) | `loop_state/settings.rs`: each linked-spaces run reports each key's winner (`PersonalSettings`) when the list changed; the app re-applies a verified mark when it meets the account or sees its root rotate | any carrier of the note to self |
 | Dial a call member | `loop_state/reach.rs`: on a roster change, on every reach beat, and every 10 s for a call member we have no media connection to | signal lane, learned peers, gossip neighbours |
 | Ask for ops a device numbered and we lack (D4) | `Engine::note_op_received` (a gap in a device's numbers, on any carrier that decrypts the op) and `on_ack_beat` (the device's own acknowledgement shows a tail), at most every 10 s per space | any carrier |
 | Ask a member for ops in an inner gap (R16) | `Engine::repair_tick`, from every tick: an inner gap in a device's numbers above its floor, whose next op we hold with a link, asked of one member whose acknowledgement holds it (rotating), at most every 30 s per space and 16 ops per ask | any carrier (the gap and the link are recorded on every carrier that decrypts an op) |
@@ -205,13 +208,13 @@ adds it here and checks every obligation against it.
 | F4 | Member state keyed per account: two devices overwrite each other | P7 | R4 | **fixed** |
 | F5 | Delivery mark set once, never revised | P9 | D5 | **fixed**: an acknowledgement marks it Received |
 | F6 | Profile versions tie across devices and stay divergent | P6 | R6 | **fixed** |
-| F7 | Person-level settings stay on one device | P8 | D3 | adopted |
-| F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | R18 | **fixed** within 4 epochs and 3 days (fork points); a split found later stays split, see R18 for the residuals |
+| F7 | Person-level settings stay on one device | P8 | D3, R17 | **fixed** |
+| F8 | Three or more concurrent commits, or a late lower hash, fork | P1 | R18 | **fixed** when the side that loses only refreshed keys, found within 4 epochs and 3 days (fork points); a split found later, or one whose losing side changed members, roles or settings, stays split (R18) |
 | F9 | Gossip and the relay folder pick commit winners differently | P1 | D2 | **fixed** while every member reaches the relay; a member that cannot still follows gossip |
 | F10 | No repair of history older than the peer buffer | P3 | D4, R16 | **fixed** for inner gaps: any member serves from its log, checked by links; a lost NEWEST op of a device that is gone for good, and history from before a device joined, stay out of reach |
 | F11 | OpenMLS keeps a sender's message key for only 4 newer messages from that sender (`out_of_order_tolerance` 5), so a frame lost on gossip and read later by catch-up or the relay folder, after 5 live ones, can never be decrypted. Found by the simulator (docs/simulator.md) | P3 | R2, R16 | kept at 5 on purpose: the author's resend under the current generation (R2) and repair from any member's copy (R16) deliver the op anyway. Measured for a window of 64 (PQ suite, two members): a message write grows from ~2.35 KB to ~2.65 KB with no loss, up to ~9.3 KB (vs ~2.8 KB) with every other frame lost and ~15.7 KB (vs ~3.2 KB) right after 64 lost in a row, per lossy sender, and the skipped keys would sit on disk until used (forward secrecy, RFC 9420 §9.2) |
 | L1 | One op stamped at the fixed Lamport cap pinned every receiver's engine-wide clock; their later ops were dropped by everyone, in every space | P3 | R7 | **fixed** |
-| L2 | A read mark over Lamport time misses ops that arrive late with a low time (offline posts) | P8 | D3 (per-device receipt order) | adopted, sync thread |
+| L2 | A read mark over Lamport time misses ops that arrive late with a low time (offline posts) | P8 | D3, R17 (ops named by device and number) | **fixed** |
 | L3 | Roles survived a kick or a leave, so rejoining restored them | P2 | R9 | **fixed** |
 | L4 | An older build dropped context fields it did not know when it edited the context | P1 | R11 | **fixed** |
 | L5 | Call ops name an account: one device leaving took the person out of a call another device was in | P4 | R8 | **fixed** |
@@ -382,47 +385,86 @@ adds it here and checks every obligation against it.
   module does not model it: its safety rests on the hash chain, checked by unit tests
   (`engine::repair`), and the end-to-end case is `tests/delivery.rs`.
 
+- **R17 Read marks and settings follow the person (D3, protocol 32).** A channel's read
+  mark is a `ReadMark { logical, devices }`: per author device, the ranges of op numbers
+  read (R2's per-device numbers, the same on every device), and a Lamport floor for ops
+  that carry no number (a newcomer bundle's, a direct conversation's) or come from a
+  device the mark does not name. An op is read if its author device is named and its
+  number is in the ranges, else if its Lamport time is at most the floor; so a post written
+  offline, which lands late with a LOW Lamport time, is unread when it lands (logic review
+  L2, `tests/logic_findings.rs`). Seeing a channel absorbs every op this device holds there
+  and names every roster device (empty ranges for one we hold nothing of), with the floor
+  at the space clock (`Engine::mark_read`). Marks merge by UNION
+  (`ReadMark::merge`), a CRDT, so no device's reading is lost whatever the order; a mark
+  keeps at most 64 devices (the least-read go, falling back to the floor) and 8 ranges per
+  device (the lowest gaps are filled: an op may read as read, never the reverse). The
+  engine keeps the marks (`MembershipSlot::ReadMarks`), lists a channel's unread lines
+  (`Engine::unread_lines`, which the app's badges count) and finds each op's number by id
+  (table `op_numbers`, written with its link). The runner (`loop_state/read_marks.rs`)
+  writes a changed mark into the note to self as `PersonalKey::ReadMark` at most every
+  10 s per channel, with a 30-day lifetime (a device's later mark holds everything its
+  earlier ones did), and every linked-spaces run merges the union of the person's marks
+  and tells the app which channels to count again. The person's SETTINGS ride the same
+  note to self, newest per key: `Verified(account)` (`Some(head)` = verified while the hash of
+  the account log's latest event was `head`, read when the comparison STARTED and checked
+  again when it matched: a device whose view of the account has another head does not show
+  it, so a rotation ends the mark everywhere with no write; a fork may leave the head where
+  it was, so the device that sees one always writes the mark off and forgets the entry it
+  was told; a mark kept without its head is never shared; security review of this change,
+  2026-12-26), `Volume(account)` (thousandths, ≤ 2000),
+  `Notify(None | space)` and `PrivateLeft(space)`. The runner (`loop_state/settings.rs`)
+  writes the app's changes (newest per key, every 10 s) and reports each key's winner to
+  the app, minus keys it is still writing; once the account has another device and a note
+  to self, the app writes every setting the report lacks. A device alone in its account
+  writes nothing. Residuals: a direct conversation's mark stays on the device (its ops are
+  not numbered); a setting changed while the device could not share it is overwritten by
+  an older entry from another device. A device that joins the note to self later gets
+  each key's NEWEST entry in its bundle (`bundle.rs`), so old read marks never crowd the
+  person's spaces out of the budget; an older concurrent read mark left out only reads as
+  unread. Theme,
+  text size, audio devices, auto-watch and pane widths stay on the device.
+
 - **R18 Heal a split by rolling back to a fork point (F8, DEFERRED #6; Alex 2026-12-26).**
   Every device keeps, durably, a FORK POINT for each of its last 4 epochs (table
   `fork_points`, `space ‖ epoch`; a new table, so no schema bump): the group's state as the
-  epoch began, taken from the previous-epoch copy D1 keeps, the commit it left the epoch by,
-  that commit's author, the accounts it removed, our own intent if it was ours, and whether
-  the relay folder sequenced the space then. Fork points older than the peer buffer's TTL
-  (3 days) are dropped on the tick, and all of a space's with the space. A commit for an
-  epoch we already left (`CommitConflict`, from gossip or catch-up) that is not the one we
-  left it by is checked at that epoch's fork point exactly like a live commit
-  (`SpaceGroup::fork_from`: it must authenticate there, so a commit of another branch or a
-  forgery is refused, and `authorize_commit` runs). It WINS the epoch if it removes the
-  author of ours (and ours does not remove its author), else if its hash is smaller: the
-  settle window's tie-break, so every device holding both picks the same. A winner is
-  refused when its author is not seated in our current epoch or is banned in our current
-  context (a member removed since must not undo its removal with an old commit), and when
-  the folder picked the commit we took (members still following the folder would not
-  switch). Otherwise the device SWITCHES: it continues from the fork point plus the
-  winner, forgets the later fork points, hands back the intents of its abandoned commits
-  (`CommitRejected`) and of a pending one, re-buffers the winner for catch-up, clears
-  "behind", and re-dates the ops it sent after the fork with a fresh resend budget, so the
-  winning side's acknowledgements make it resend them (R2). The later commits of the
-  winning side then arrive by catch-up and apply normally. Our own side's devices learn the
-  switch the same way, by the winner. "Behind" from a frame of the other side is cleared
-  once every other roster device has acknowledged at our epoch since that frame
-  (`clear_unconfirmed_behind`). Cost: up to 4 epochs' group secrets stay on disk for up to
-  3 days (forward secrecy for those epochs is that long, not one epoch). Residuals: a split
-  found more than 4 epochs or 3 days later stays split (warning); a device added, or a
-  departure recorded, only on the losing side must be redone; a kick on the losing side is
-  rolled back with it (its intent goes back to the kicker as `CommitRejected`); the folder rule wins over
-  R18, so a member that missed the folder can stay split (F9 residual). The TLA+ `Commits`
-  module checks that switching converges (`MCCommits_heal`); `tests/fork.rs` and the
-  simulator's directed and seeded runs check the engine.
+  epoch began, taken from the previous-epoch copy D1 keeps, the commit it left the epoch by
+  and its author, whether that commit changed the group's leaves or the space context, our
+  own intent if it was ours, and whether the relay folder sequenced the space then. Fork
+  points older than the peer buffer's TTL (3 days) are dropped on the tick, and all of a
+  space's when we leave it or it is deleted. A commit for an epoch we already left
+  (`CommitConflict`, from gossip or catch-up) that is not the one we left it by WINS the
+  epoch if its hash is smaller (the settle window's tie-break, so every device holding
+  both picks the same). It is then checked at that epoch's fork point exactly like a live
+  commit (`SpaceGroup::fork_from`: it must authenticate there, so a commit of another
+  branch or a forgery is refused, and `authorize_commit` runs). **A rollback only ever
+  undoes key refreshes** (security review of this change, 2026-12-26): it is refused
+  unless every commit it would abandon, from the fork epoch on, changed neither the
+  leaves nor the context, since any seated member holds an old epoch's keys and could
+  grind a low-hash commit to undo a kick, ban, demotion, revocation, add or deletion made
+  since. It is also refused when the winning commit's DEVICE no longer has a leaf here or
+  is not valid (revoked), when its account is banned now, and when the folder picked the
+  commit we took (members still following the folder would not switch). A failed revive
+  is not retried for the same space for 2 s. Otherwise the device SWITCHES: it continues
+  from the fork point plus the winner, forgets the later fork points, hands back the
+  intents of its abandoned commits (`CommitRejected`) and of a pending one, re-buffers the
+  winner for catch-up, clears "behind", and re-dates the ops it sent after the fork with a
+  fresh resend budget, so the winning side's acknowledgements make it resend them (R2).
+  If the winner removes us, the device leaves as for any removal. The later commits of the
+  winning side then arrive by catch-up and apply normally. "Behind" from a frame of the
+  other side is cleared once every other roster device has acknowledged at our epoch since
+  that frame (`clear_unconfirmed_behind`). Cost: up to 4 epochs' group secrets stay on
+  disk for up to 3 days of the app running (forward secrecy for those epochs is that
+  long, not one epoch; a device that is off keeps them until it next runs, though it will
+  not use them). Residuals: a split whose abandoned side holds a change of members, roles
+  or settings stays split, as does one found more than 4 epochs or 3 days later
+  (warning); the folder rule wins over R18, so a member that missed the folder can stay
+  split (F9 residual); a call in progress during a switch has no media keys until the
+  space's epoch number passes the one it had reached on the side it left, or the app
+  restarts (the SFrame key provider refuses to redefine an epoch number, its nonce guard;
+  no nonce is reused). The TLA+ `Commits` module checks that switching converges
+  (`MCCommits_heal`); `tests/fork.rs` and the simulator's directed and seeded runs check
+  the engine.
 
-### Adopted, not yet built
-
-- **D3 Person settings follow the person.** (Its carrier is built: R12.) Read marks, verified marks, declined
-  invitations, notification levels, mutes and per-person volume ride the note-to-self
-  conversation as ops: a max-register per read watermark, a last-writer-wins register per
-  toggle keyed by (logical time, device), and a set with tombstones for verified marks,
-  cleared on `AccountForked` and on root rotation. Theme, text size, audio devices,
-  auto-watch and pane widths stay on the device.
 
 ## 7. The TLA+ model
 

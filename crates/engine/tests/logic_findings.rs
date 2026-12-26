@@ -264,11 +264,10 @@ fn an_op_past_the_cap_is_dropped_by_every_member_alike() {
 
 /// L2. A message composed while its author was offline carries the author's
 /// (low) Lamport time. It arrives after the receiver read the channel, so its
-/// logical time is BELOW the receiver's read watermark (`Settings.last_read`), and
-/// `harmony_model::unread_after` (`logical > marker`) never counts it: no badge,
-/// no mention, and it is placed far up the feed.
+/// logical time is BELOW the receiver's old read watermark, and a Lamport rule
+/// never counted it. Read marks name ops by their author device's number (rule
+/// R17), so it is unread when it lands.
 #[test]
-#[ignore = "L2: reproduces on main"]
 fn a_post_from_a_returning_member_is_after_the_read_watermark() {
     let a = space_a();
     let mut alice = new_account("alice");
@@ -292,34 +291,26 @@ fn a_post_from_a_returning_member_is_after_the_read_watermark() {
         let carol_id = carol.id.clone();
         deliver(&step, &mut alice, &carol_id, 21_000 + i);
     }
-    let watermark = alice
+    let general = harmony_core_types::ChannelId::GENERAL;
+    alice.engine.mark_read(&a, &general).unwrap();
+    assert!(alice
         .engine
-        .history(&a)
+        .unread_lines(&a, &general, 100)
         .unwrap()
-        .iter()
-        .map(|m| m.time.logical)
-        .max()
-        .unwrap();
+        .is_empty());
+    let watermark = alice.engine.read_mark(&a, &general).unwrap().logical;
     // Bob comes back; his queued frame is delivered.
     let bob_id = bob.id.clone();
     deliver(&offline, &mut alice, &bob_id, 40_000);
-    let late = alice
-        .engine
-        .history(&a)
-        .unwrap()
-        .into_iter()
-        .find(|m| {
-            m.content
-                .post()
-                .is_some_and(|p| p.text == "written offline")
-        })
-        .expect("Alice holds Bob's post");
-    let ops = alice.engine.history(&a).unwrap();
-    assert_eq!(
-        harmony_model::unread_after(&ops, watermark, &alice.id),
-        1,
-        "Bob's post (logical {}) is new to Alice (watermark {watermark}) but not unread",
-        late.time.logical
+    let unread = alice.engine.unread_lines(&a, &general, 100).unwrap();
+    let texts: Vec<&str> = unread
+        .iter()
+        .filter_map(|m| m.content.post().map(|p| p.text.as_str()))
+        .collect();
+    assert_eq!(texts, vec!["written offline"]);
+    assert!(
+        unread[0].time.logical <= watermark,
+        "the late post's Lamport time is below what Alice read"
     );
 }
 

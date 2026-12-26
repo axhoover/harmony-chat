@@ -63,11 +63,14 @@ rather than renumbered. Shipped-feature design rationale lives in
        same epoch number are told apart by the MLS epoch authenticator (the simulator's P1 check), and a
        device that receives a commit for an epoch it already left checks it at a durable FORK POINT (the
        group state as that epoch began, kept for the last 4 epochs and at most 3 days, table
-       `fork_points`) and, if it wins that epoch (a removal of the other's author first, else min hash),
+       `fork_points`) and, if it wins that epoch (the smaller hash),
        rolls back and replays it; the winning side's later commits follow by catch-up. This heals (a)
-       and (b) when the split is found within that window. Residuals: an older split stays split; the
-       relay folder's pick is never overturned (F9 residual); a winner whose author we have since
-       removed or banned is refused; up to 4 epochs' secrets stay on disk for up to 3 days.
+       and (b) when the split is found within that window AND the side rolled back only refreshed keys:
+       a rollback never undoes a change of members, roles or settings (security review: any seated
+       member could grind an old-epoch commit). Residuals: such a split, or an older one, stays split;
+       the relay folder's pick is never overturned (F9 residual); a call during a switch has no media
+       keys until the epoch number passes the old side's; up to 4 epochs' secrets stay on disk for up
+       to 3 days of running.
 7. **DONE (A3, blob-ify)** — Gossip's ~4 KiB frame cap. A chat message whose framed bytes would
    exceed the cap can't be broadcast live, so an over-cap message now rides the SAME proven
    iroh-blobs rail as a file (Discord-style): the app sends a long paste as a `message.txt`

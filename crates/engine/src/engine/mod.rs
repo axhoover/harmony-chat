@@ -215,7 +215,10 @@ pub const fn logical_cap(epoch: u64) -> u64 {
 /// op travels as a `KIND_LINKED_OP` frame that also carries the chain value of
 /// its device's previous op, and the `REPAIR_ASK` / `REPAIR_OP` signals let a
 /// member serve an op another missed, checked against the next op's link.
-pub const PROTOCOL_VERSION: u32 = 31;
+/// 32: a person's settings follow them to every device (docs/sync-model.md
+/// D3, rule R17): new `PersonalKey` / `PersonalValue` families in the note to
+/// self, starting with read marks that name ops by their author device's number.
+pub const PROTOCOL_VERSION: u32 = 32;
 
 /// Bounded trust on a peer's ADVERTISED protocol version (mirrors
 /// [`EPOCH_BEHIND_LOOKAHEAD`]). A beat's `protocol` is self-asserted by the (authenticated)
@@ -774,10 +777,15 @@ pub struct Engine<S> {
     delivery: HashMap<SpaceId, delivery::SpaceDelivery>,
     /// Repair from any member's copy (rule R16), per space; memory only.
     repair: HashMap<SpaceId, repair::SpaceRepair>,
+<<<<<<< HEAD
     /// When fork points were last pruned by age (rule R18).
     fork_pruned_ms: Option<u64>,
     /// When a revive at a fork point last failed, per space (R18, rate limit).
     fork_tried: HashMap<SpaceId, u64>,
+=======
+    /// Per space, each channel's read mark (rule R17), loaded on first use.
+    read_marks: HashMap<SpaceId, BTreeMap<ChannelId, harmony_core_types::ReadMark>>,
+>>>>>>> origin/main
     config: EngineConfig,
 }
 
@@ -954,8 +962,12 @@ impl<S: EngineStore> Engine<S> {
             direct_rt: direct::DirectRuntime::default(),
             delivery: HashMap::new(),
             repair: HashMap::new(),
+<<<<<<< HEAD
             fork_pruned_ms: None,
             fork_tried: HashMap::new(),
+=======
+            read_marks: HashMap::new(),
+>>>>>>> origin/main
             config,
         };
         // Learn every revived roster's accounts (rotations and devices certified
@@ -1550,6 +1562,7 @@ mod inbound;
 mod lifecycle;
 mod ops;
 mod profile;
+mod read_marks;
 mod repair;
 mod roles;
 mod signals;

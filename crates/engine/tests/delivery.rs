@@ -603,3 +603,59 @@ fn an_op_dropped_past_the_cap_does_not_vouch_for_a_served_op() {
         .logical;
     assert!(logical < 1 << 40, "clock pinned at {logical}");
 }
+
+/// Rule R17: a read mark names ops by their author device's number, which is
+/// the same on every device, so a mark made on one device clears the same ops
+/// on another that merges it (here Carol's engine stands in for Alice's second
+/// device), and an op neither has seen stays unread on both.
+#[test]
+fn a_read_mark_from_another_device_clears_the_same_ops() {
+    let (mut alice, mut bob, mut carol) = trio();
+    let b = bob.id.clone();
+    let general = harmony_core_types::ChannelId::GENERAL;
+    for text in ["one", "two", "three"] {
+        let step = bob
+            .engine
+            .send_op(&space(), post(text), None, 3_000)
+            .unwrap();
+        deliver(&step, &mut alice, &b, 3_000);
+        deliver(&step, &mut carol, &b, 3_000);
+    }
+    assert_eq!(
+        carol
+            .engine
+            .unread_lines(&space(), &general, 50)
+            .unwrap()
+            .len(),
+        3
+    );
+    let mark = alice.engine.mark_read(&space(), &general).unwrap().unwrap();
+    assert!(
+        alice
+            .engine
+            .mark_read(&space(), &general)
+            .unwrap()
+            .is_none(),
+        "nothing new"
+    );
+    assert!(carol
+        .engine
+        .merge_read_mark(&space(), &general, &mark)
+        .unwrap());
+    assert!(carol
+        .engine
+        .unread_lines(&space(), &general, 50)
+        .unwrap()
+        .is_empty());
+    let step = bob
+        .engine
+        .send_op(&space(), post("four"), None, 4_000)
+        .unwrap();
+    deliver(&step, &mut alice, &b, 4_000);
+    deliver(&step, &mut carol, &b, 4_000);
+    for dev in [&mut alice, &mut carol] {
+        let unread = dev.engine.unread_lines(&space(), &general, 50).unwrap();
+        assert_eq!(unread.len(), 1);
+        assert_eq!(unread[0].content.post().unwrap().text, "four");
+    }
+}

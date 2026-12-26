@@ -245,6 +245,7 @@ pub(crate) fn op_link_key(space: &[u8; 32], device: &[u8; 16], seq: u64) -> Vec<
     key
 }
 
+<<<<<<< HEAD
 /// The epoch of a [`fork_point_key`].
 pub(crate) fn fork_point_epoch(key: &[u8]) -> Option<u64> {
     key.get(32..40)
@@ -260,6 +261,31 @@ pub(crate) fn fork_point_key(space: &[u8; 32], epoch: u64) -> Vec<u8> {
     key
 }
 
+=======
+pub(crate) fn op_number_key(space: &[u8; 32], message: &[u8; 32]) -> Vec<u8> {
+    let mut key = Vec::with_capacity(64);
+    key.extend_from_slice(space);
+    key.extend_from_slice(message);
+    key
+}
+
+pub(crate) fn op_number_value(device: &harmony_core_types::DeviceId, seq: u64) -> [u8; 24] {
+    let mut value = [0u8; 24];
+    value[..16].copy_from_slice(&device.0);
+    value[16..].copy_from_slice(&seq.to_be_bytes());
+    value
+}
+
+pub(crate) fn parse_op_number(value: &[u8]) -> Option<(harmony_core_types::DeviceId, u64)> {
+    let device: [u8; 16] = value.get(..16)?.try_into().ok()?;
+    let seq: [u8; 8] = value.get(16..24)?.try_into().ok()?;
+    Some((
+        harmony_core_types::DeviceId(device),
+        u64::from_be_bytes(seq),
+    ))
+}
+
+>>>>>>> origin/main
 pub(crate) fn membership_key(slot: MembershipSlot, space: &[u8]) -> Vec<u8> {
     let mut key = Vec::with_capacity(1 + space.len());
     key.push(slot.tag());

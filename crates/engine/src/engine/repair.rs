@@ -96,6 +96,8 @@ impl<S: EngineStore> Engine<S> {
     ) -> Result<(), EngineError> {
         let bytes = postcard_body(link)?;
         self.store.save_op_link(space, device, seq, &bytes)?;
+        // Its number, by id (rule R17: a read mark names ops by number).
+        self.store.save_op_number(space, &link.id, device, seq)?;
         Ok(())
     }
 

@@ -489,6 +489,7 @@ pub(crate) const DEFAULT_LEVEL_VALUE: &str = "default";
 pub(crate) fn set_space_level(ui: Ui, space: &str, value: &str) {
     let space = space.to_string();
     let level = (value != DEFAULT_LEVEL_VALUE).then(|| NotifyLevel::from_select(value));
+    crate::settings_sync::publish_notify(ui, Some(&space), level);
     update_settings(ui, |s| match level {
         Some(level) => {
             s.space_notify.insert(space, level);
@@ -545,7 +546,9 @@ pub(crate) fn NotificationsSection() -> Element {
                 select {
                     id: ctl("notify-level"),
                     onchange: move |e| {
-                        update_settings(ui, |s| s.notify_level = NotifyLevel::from_select(&e.value()));
+                        let level = NotifyLevel::from_select(&e.value());
+                        update_settings(ui, |s| s.notify_level = level);
+                        crate::settings_sync::publish_notify(ui, None, Some(level));
                     },
                     for (level , value , label) in NotifyLevel::OPTIONS.iter().copied() {
                         option { value: "{value}", selected: s.notify_level == level, "{label}" }

@@ -624,6 +624,92 @@ fn personal_entries_live_only_in_the_note_to_self() {
         "the phone reads Alice's entry"
     );
     assert_eq!(folded.joined_spaces()[0].0, space);
+
+    // R17: what the laptop read reaches the phone the same way.
+    let t = t + 8 * 2 * 60 * 60 * 1000;
+    let general = harmony_core_types::ChannelId::GENERAL;
+    let posted = b
+        .engine
+        .send_op(
+            &space,
+            Content::Post(harmony_core_types::Post::text("read me")),
+            None,
+            t,
+        )
+        .unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 1, posted, t);
+    let unread = |dev: &mut Node| dev.engine.unread_lines(&space, &general, 50).unwrap().len();
+    assert_eq!((unread(&mut a), unread(&mut phone)), (1, 1));
+    let mark = a.engine.mark_read(&space, &general).unwrap().unwrap();
+    assert_eq!(unread(&mut a), 0);
+    let entry = Content::Personal(harmony_core_types::PersonalEntry {
+        key: harmony_core_types::PersonalKey::ReadMark {
+            space: space.clone(),
+            channel: general,
+        },
+        value: Some(harmony_core_types::PersonalValue::ReadMark(mark)),
+    });
+    let sent = a
+        .engine
+        .send_op(&notes, entry, Some(30 * 24 * 60 * 60 * 1000), t)
+        .unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 0, sent, t);
+    tick_all(&mut [&mut a, &mut b, &mut phone], t + 5_000);
+    let folded = harmony_model::fold_personal(&phone.engine.history(&notes).unwrap(), &a.id);
+    let synced = &folded.read_marks[&(space.clone(), general)];
+    assert!(phone
+        .engine
+        .merge_read_mark(&space, &general, synced)
+        .unwrap());
+    assert_eq!(
+        unread(&mut phone),
+        0,
+        "read on the laptop, read on the phone"
+    );
+
+    // A device that joins the note to self later gets each key's newest entry
+    // only, so old read marks never crowd the person's spaces out of the bundle.
+    for k in 1..4u64 {
+        let again = Content::Personal(harmony_core_types::PersonalEntry {
+            key: harmony_core_types::PersonalKey::ReadMark {
+                space: space.clone(),
+                channel: general,
+            },
+            value: Some(harmony_core_types::PersonalValue::ReadMark(
+                harmony_core_types::ReadMark {
+                    logical: k,
+                    devices: Default::default(),
+                },
+            )),
+        });
+        let sent = a
+            .engine
+            .send_op(&notes, again, Some(30 * 24 * 60 * 60 * 1000), t + k)
+            .unwrap();
+        pump(&mut [&mut a, &mut b, &mut phone], 0, sent, t + k);
+    }
+    let bundled = a
+        .engine
+        .state_bundle_contents_for_test(&notes, t + 10)
+        .unwrap();
+    let personal: Vec<_> = bundled
+        .iter()
+        .filter_map(|c| match c {
+            Content::Personal(entry) => Some(entry.key.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        personal,
+        vec![
+            harmony_core_types::PersonalKey::Space(space.clone()),
+            harmony_core_types::PersonalKey::ReadMark {
+                space: space.clone(),
+                channel: general,
+            },
+        ],
+        "one entry per key"
+    );
 }
 
 #[test]

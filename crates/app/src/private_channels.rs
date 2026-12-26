@@ -227,6 +227,7 @@ pub(crate) fn accept_invitation(mut ui: Ui, invitation: &Invitation) {
 pub(crate) fn remember_left(mut ui: Ui, space: &SpaceId) {
     ui.settings.write().private_left.insert(space.to_hex());
     persist_settings(ui);
+    crate::settings_sync::publish_private_left(ui, space);
 }
 
 /// The links of `parent` in fold order (oldest first).
