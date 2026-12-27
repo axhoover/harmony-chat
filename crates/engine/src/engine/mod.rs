@@ -781,6 +781,12 @@ pub struct Engine<S> {
     fork_pruned_ms: Option<u64>,
     /// When a revive at a fork point last failed, per space (R18, rate limit).
     fork_tried: HashMap<SpaceId, u64>,
+    /// Old-epoch commits to process again on the tick: ones that arrived while
+    /// a failed revive was recent (R18, [`fork::FORK_WAITING_MAX`] per space).
+    fork_deferred: HashMap<SpaceId, Vec<Vec<u8>>>,
+    /// Old-epoch commits that applied at no fork point we hold, tried again
+    /// after we switch sides ([`fork::FORK_WAITING_MAX`] per space).
+    fork_unplaced: HashMap<SpaceId, Vec<Vec<u8>>>,
     /// Per space, each channel's read mark (rule R17), loaded on first use.
     read_marks: HashMap<SpaceId, BTreeMap<ChannelId, harmony_core_types::ReadMark>>,
     config: EngineConfig,
@@ -961,6 +967,8 @@ impl<S: EngineStore> Engine<S> {
             repair: HashMap::new(),
             fork_pruned_ms: None,
             fork_tried: HashMap::new(),
+            fork_deferred: HashMap::new(),
+            fork_unplaced: HashMap::new(),
             read_marks: HashMap::new(),
             config,
         };

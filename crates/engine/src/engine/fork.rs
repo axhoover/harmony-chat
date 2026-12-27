@@ -97,6 +97,14 @@ pub(super) fn fork_winner(ours: &CommitId, theirs: &CommitId) -> bool {
 /// the topic can send a frame that looks like an old commit.
 pub(super) const FORK_RETRY_MS: u64 = 2_000;
 
+/// How many old-epoch commits are kept per space to be tried again: ones that
+/// arrived during that wait (tried on a later tick), and ones that applied
+/// nowhere we could revive (tried again after we switch sides: the winning
+/// side's later commits can arrive before its commit for the split epoch).
+/// Catch-up hands a commit over once, so a commit dropped here could leave the
+/// device split, or an epoch behind, for good.
+pub(super) const FORK_WAITING_MAX: usize = 16;
+
 impl<S: EngineStore> Engine<S> {
     /// Keep a fork point for the epoch the commit `commit` (by `author`) just
     /// took us out of, from the copy of that epoch the group keeps (D1). Called
@@ -234,7 +242,11 @@ impl<S: EngineStore> Engine<S> {
             .get(space)
             .is_some_and(|at| now_ms.saturating_sub(*at) < FORK_RETRY_MS)
         {
-            ignore(step, " (a revive failed moments ago)");
+            keep_waiting(&mut self.fork_deferred, space, commit);
+            ignore(
+                step,
+                " (a revive failed moments ago; trying it again shortly)",
+            );
             return Ok(());
         }
         // Judge it in the epoch it was made for, with every check a live commit
@@ -248,6 +260,7 @@ impl<S: EngineStore> Engine<S> {
             Ok(applied) => applied,
             Err(_) => {
                 self.fork_tried.insert(space.clone(), now_ms);
+                keep_waiting(&mut self.fork_unplaced, space, commit);
                 ignore(step, " (it does not apply at its epoch)");
                 return Ok(());
             }
@@ -269,6 +282,43 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         }
         self.switch_to_fork(space, epoch, at_ms, commit, author, candidate, now_ms, step)
+    }
+
+    /// From the tick: once no failed revive is recent ([`FORK_RETRY_MS`]),
+    /// process again every commit kept for a space, oldest epoch first (then
+    /// smallest hash), as if it had just arrived: one for the epoch we are in
+    /// is applied like a live commit, an older one is judged here again.
+    pub(super) fn retry_deferred_forks(
+        &mut self,
+        now_ms: u64,
+        step: &mut EngineStep,
+    ) -> Result<(), EngineError> {
+        let ready: Vec<SpaceId> = self
+            .fork_deferred
+            .keys()
+            .filter(|space| {
+                self.fork_tried
+                    .get(*space)
+                    .is_none_or(|at| now_ms.saturating_sub(*at) >= FORK_RETRY_MS)
+            })
+            .cloned()
+            .collect();
+        for space in ready {
+            let Some(mut commits) = self.fork_deferred.remove(&space) else {
+                continue;
+            };
+            commits.sort_by_cached_key(|c| {
+                let epoch = harmony_crypto::frame_meta(c).map_or(u64::MAX, |m| m.epoch);
+                (epoch, CommitId::of(c))
+            });
+            for commit in commits {
+                if self.epoch(&space).is_none() {
+                    break;
+                }
+                self.process_live(&space, commit, FrameSource::Live, now_ms, step)?;
+            }
+        }
+        Ok(())
     }
 
     /// Whether every epoch from `epoch` up to `current` has a fork point and
@@ -332,6 +382,7 @@ impl<S: EngineStore> Engine<S> {
             }
         }
         let left = self.epoch(space).unwrap_or(0);
+        let settling;
         {
             let Some(SpaceEntry::Active(active)) = self.spaces.get_mut(space) else {
                 return Err(EngineError::NotJoined(space.clone()));
@@ -339,7 +390,9 @@ impl<S: EngineStore> Engine<S> {
             if let Some(pending) = active.pending.take() {
                 intents.push(pending.intent);
             }
-            active.foreign_settle = None;
+            // Commits waiting for the settle window at the epoch we leave may
+            // be this side's next ones: process them again on the next tick.
+            settling = active.foreign_settle.take();
             active.past_epoch_since = None;
             active.group = candidate;
         }
@@ -359,6 +412,15 @@ impl<S: EngineStore> Engine<S> {
                 .save_fork_point(space, epoch, &point.encode(at_ms)?)?;
         }
         self.fork_tried.remove(space);
+        // Commits that applied nowhere before may belong to this side: try
+        // them again on the next tick.
+        let unplaced = self.fork_unplaced.remove(space).unwrap_or_default();
+        for commit in unplaced
+            .into_iter()
+            .chain(settling.into_iter().flat_map(|s| s.commits))
+        {
+            keep_waiting(&mut self.fork_deferred, space, commit);
+        }
         // Epochs seen on the side we left mean nothing here.
         self.witnessed_epoch.remove(space);
         self.witnessed_at.remove(space);
@@ -402,6 +464,24 @@ impl<S: EngineStore> Engine<S> {
         self.store.delete_fork_points(space)?;
         Ok(())
     }
+}
+
+/// Keep `commit` in `space`'s list in `lists` (once; at most
+/// [`FORK_WAITING_MAX`], the oldest dropped first).
+pub(super) fn keep_waiting(
+    lists: &mut HashMap<SpaceId, Vec<Vec<u8>>>,
+    space: &SpaceId,
+    commit: Vec<u8>,
+) {
+    let list = lists.entry(space.clone()).or_default();
+    let id = CommitId::of(&commit);
+    if list.iter().any(|c| CommitId::of(c) == id) {
+        return;
+    }
+    if list.len() >= FORK_WAITING_MAX {
+        list.remove(0);
+    }
+    list.push(commit);
 }
 
 #[cfg(test)]

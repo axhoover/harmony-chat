@@ -444,7 +444,12 @@ adds it here and checks every obligation against it.
   since. It is also refused when the winning commit's DEVICE no longer has a leaf here or
   is not valid (revoked), when its account is banned now, and when the folder picked the
   commit we took (members still following the folder would not switch). A failed revive
-  is not retried for the same space for 2 s. Otherwise the device SWITCHES: it continues
+  is not retried for the same space for 2 s; old-epoch commits that arrive meanwhile are
+  KEPT and processed again on the tick, and so are commits that applied at no fork point we
+  hold or failed the settle window (the winning side's LATER commits can arrive before its
+  commit for the split epoch): they are replayed after a switch, oldest epoch first (at
+  most 16 of each per space, in memory). Catch-up hands a commit over once, so dropping one
+  left the device split or an epoch behind for good (simulator, 2026-12-26). Otherwise the device SWITCHES: it continues
   from the fork point plus the winner, forgets the later fork points, hands back the
   intents of its abandoned commits (`CommitRejected`) and of a pending one, re-buffers the
   winner for catch-up, clears "behind", and re-dates the ops it sent after the fork with a
