@@ -245,7 +245,8 @@ adds it here and checks every obligation against it.
   by the engine (`HoldJudge`): a numbered op by the acknowledgement, a commit or unnumbered
   frame once the device's acknowledged epoch is past it, and nothing a device was seated
   after (`DeliveryOut.joined`). A device's sends acknowledge nothing (F2b). The author
-  tracks its ops until every device that needs them holds them (3 days, 4096 at most):
+  tracks its ops (one stored row each) until every device that needs them holds them
+  (3 days, 4096 at most):
   the first other device that holds one marks it Received (`EngineEvent::MessageDelivered`),
   and a device whose acknowledgement, made 30 s or more after the send and at or past the
   op's epoch, still lacks it gets it again under the current epoch (at most 5 times,
@@ -257,7 +258,10 @@ adds it here and checks every obligation against it.
   the lowest device id (`account_status_view`). Events still flip per account.
 - **D1 Past-epoch keys (built).** When a commit is merged, `crypto::SpaceGroup` keeps a copy
   of the group as it was (memory only, never persisted: kept in OpenMLS's own store it
-  would add every leaf of that epoch, about 38 KB each, to every message's write). An
+  would add every leaf of that epoch, about 38 KB each, to every message's write). Only the
+  storage entries and that epoch's space context are copied at the merge; the group is
+  revived from them the first time a message of that epoch arrives (reviving it on every
+  merge was about 40% of the cost of applying a commit). An
   application message of that epoch opens with the copy and is bound to its sender's leaf
   IN THAT EPOCH; the engine judges the op by THAT epoch's role table
   (`Engine::permitted_at`), so a member that decrypts it before a roles commit and one that
@@ -435,7 +439,9 @@ adds it here and checks every obligation against it.
 - **R18 Heal a split by rolling back to a fork point (F8, DEFERRED #6; Alex 2026-12-26).**
   Every device keeps, durably, a FORK POINT for each of its last 4 epochs (table
   `fork_points`, `space ‖ epoch`; a new table, so no schema bump): the group's state as the
-  epoch began, taken from the previous-epoch copy D1 keeps, the commit it left the epoch by
+  epoch began, taken from the previous-epoch copy D1 keeps (only when the commit that left it
+  was a key refresh: a point left by any other commit is never revived, so it keeps none,
+  which spares a membership change writing the whole state again), the commit it left the epoch by
   and its author, whether that commit changed the group's leaves or the space context, our
   own intent if it was ours, and whether the relay folder sequenced the space then. Fork
   points older than the peer buffer's TTL (3 days) are dropped on the tick, and all of a
@@ -452,7 +458,12 @@ adds it here and checks every obligation against it.
   since. It is also refused when the winning commit's DEVICE no longer has a leaf here or
   is not valid (revoked), when its account is banned now, and when the folder picked the
   commit we took (members still following the folder would not switch). A failed revive
-  is not retried for the same space for 2 s. Otherwise the device SWITCHES: it continues
+  is not retried for the same space for 2 s; old-epoch commits that arrive meanwhile are
+  KEPT and processed again on the tick, and so are commits that applied at no fork point we
+  hold or failed the settle window (the winning side's LATER commits can arrive before its
+  commit for the split epoch): they are replayed after a switch, oldest epoch first (at
+  most 16 of each per space, in memory). Catch-up hands a commit over once, so dropping one
+  left the device split or an epoch behind for good (simulator, 2026-12-26). Otherwise the device SWITCHES: it continues
   from the fork point plus the winner, forgets the later fork points, hands back the
   intents of its abandoned commits (`CommitRejected`) and of a pending one, re-buffers the
   winner for catch-up, clears "behind", and re-dates the ops it sent after the fork with a

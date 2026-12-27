@@ -59,7 +59,8 @@ Message plane:
                   staged in it (`save_state(space, GroupStateWrite, pending_commit)`, one txn), so a
                   restart RESUMES an in-flight commit instead of discarding it (DEFERRED.md #6c).
                   `fork_points` (`space ‖ epoch` → the group state as that epoch began, the last 4
-                  epochs, ≤ 3 days) lets the engine roll back to heal a split (sync rule R18).
+                  epochs, ≤ 3 days) lets the engine roll back to heal a split (sync rule R18); a
+                  point left by a change of leaves or context is never revived, so it keeps no state.
                   `blob_refs` (`space ‖ hash` → count) answers `MessageLog::blob_hashes` for the
                   blob GC keep-set without decoding the history.
 - `relay`       — commit-conflict RESOLVER + store-and-forward (every online peer =
@@ -1215,7 +1216,11 @@ that still binds new work:
   `Engine::dispatch_send` gives every chat op our device's next number in the space
   (`KIND_OP` = `[FRAME_VERSION] ‖ AppEnvelope { 8, NumberedOp { seq, wire } }`; the id still
   hashes the `WireMessage` alone); a resend keeps the number, and leaving keeps the counter
-  (`MembershipSlot::DeliveryOut`) so a rejoin never reuses one. Every carrier that decrypts an
+  (`MembershipSlot::DeliveryCounter`, also in `DeliveryOut`) so a rejoin never reuses one. Each
+  tracked op is its OWN `SentOpStore` row, so a send writes that row and the counter, never every
+  op still tracked (it was one record, ~340 KB per send at 4,096 tracked); the review of
+  what we sent judges only the ops an acknowledgement or the clock could change
+  (`delivery::review_plan`, checked against a full review by a randomized test). Every carrier that decrypts an
   op records `(device, seq)` in `MembershipSlot::DeliveryIn` BEFORE any check that drops it; a
   number past the next expected one (or past a device's own advertised head) asks for
   catch-up (`EngineEvent::GapDetected`). Each device sends `Signal::Ack(AckBeat { sent_ms,
@@ -1524,7 +1529,8 @@ a different thing from the `harmony-relay` crate above.
 A competing commit for epoch E that arrives AFTER this peer finalized E (it is
 already at E+1) is NOT simply dropped any more (`LiveAction::StaleCommit` →
 `Engine::consider_fork`, `engine/fork.rs`). Every device keeps a durable FORK POINT
-(group state as the epoch began + the commit it left by) for its last
+(group state as the epoch began + the commit it left by; the state only when that commit was
+a key refresh, the only kind a rollback may undo) for its last
 `FORK_KEEP_EPOCHS` (4) epochs, ≤ `FORK_KEEP_MS` (3 days), in the store's
 `fork_points` table. The late commit is checked at E's fork point like a live one
 (`SpaceGroup::fork_from`, guard included); if it wins E (`fork_winner`: the smaller
@@ -1535,5 +1541,8 @@ resend delivers them. A rollback ONLY EVER UNDOES KEY REFRESHES (security review
 context (`ForkPoint::changed`), since any seated member can grind an old-epoch commit;
 NEVER let it win when its committing DEVICE has no leaf now or is revoked, its account
 is banned, or the relay folder picked the commit we took (`ForkPoint::by_folder`, D2
-stays authoritative). Residual boundary: a split found later than 4 epochs / 3 days, or whose losing side changed members, roles or settings, stays split. The fork
+stays authoritative). Never DROP an old-epoch commit that could not be judged or placed
+yet (a revive within `FORK_RETRY_MS`, no applicable fork point, a failed settle window):
+keep it (`fork_deferred` / `fork_unplaced`, ≤ 16 per space) and replay it after the wait or
+a switch, oldest epoch first, since catch-up hands a commit over only once. Residual boundary: a split found later than 4 epochs / 3 days, or whose losing side changed members, roles or settings, stays split. The fork
 points keep those epochs' secrets on disk (forward-secrecy cost, accepted by Alex).

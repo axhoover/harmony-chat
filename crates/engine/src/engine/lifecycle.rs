@@ -315,6 +315,8 @@ impl<S: EngineStore> Engine<S> {
         self.witnessed_epoch.remove(space);
         self.witnessed_at.remove(space);
         self.fork_tried.remove(space);
+        self.fork_deferred.remove(space);
+        self.fork_unplaced.remove(space);
         self.sync_emitted.remove(space);
         self.announced.remove(space);
         self.presence.remove(space);

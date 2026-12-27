@@ -308,14 +308,19 @@ impl<S: EngineStore> Engine<S> {
             Some(e) => e,
             None => return Ok(()),
         };
-        // Epoch advanced past the contested one while we buffered: STALE — discard.
+        // Epoch advanced past the contested one while we buffered: STALE. Keep
+        // the commits in case we later switch to their side of a split (R18).
         if buffer.epoch != current {
+            for commit in buffer.commits {
+                super::fork::keep_waiting(&mut self.fork_unplaced, space, commit);
+            }
             return Ok(());
         }
 
         // Trial-apply in ascending hash order; the first that authenticates wins.
         let mut remaining = buffer.commits;
         let mut applied: Option<(IdentityId, Vec<u8>)> = None;
+        let mut failed = Vec::new();
         while !remaining.is_empty() {
             let idx = match winner(&remaining) {
                 Some(i) => i,
@@ -332,9 +337,15 @@ impl<S: EngineStore> Engine<S> {
                     break;
                 }
                 // Forged / unauthenticatable / stale / a non-membership result: drop
-                // this candidate and try the next-lowest hash.
-                Ok(_) | Err(_) => continue,
+                // this candidate and try the next-lowest hash. One that does not
+                // apply here may be the next commit of the other side of a split:
+                // kept in case we switch to that side (R18).
+                Ok(_) => continue,
+                Err(_) => failed.push(candidate),
             }
+        }
+        for commit in failed {
+            super::fork::keep_waiting(&mut self.fork_unplaced, space, commit);
         }
 
         match applied {
