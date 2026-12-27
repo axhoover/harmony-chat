@@ -113,12 +113,26 @@ rfd = "=0.17.2"
 # The native clipboard (see `copy_to_clipboard`).
 arboard = { version = "3.6.1", default-features = false }
 # "Stay signed in" (identity v2, DEFERRED #98): the OS secret store (macOS
-# Keychain, Windows Credential Manager, Linux Secret Service over pure-Rust zbus).
-keyring = "4.2.0"
-# OS notifications for new messages (Settings → Notifications): D-Bus over the zbus 5
-# keyring already uses on Linux/BSD, NSUserNotification on macOS, WinRT toasts on Windows.
-# 4.18.0, not 4.19: 4.19 moves to zbus 6, which would put a second zbus in the tree.
-notify-rust = { version = "=4.18.0", default-features = false, features = ["z"] }
+# Keychain, read only to clear old entries; Windows Credential Manager; Linux Secret
+# Service over pure-Rust zbus). The `keyring-core` API with each OS's store named
+# directly (`account::os_keyring`), not the `keyring` facade: keyring 4.x pins the zbus 5
+# Secret Service store (RUSTSEC-2026-0724), and only an alpha of keyring 5 takes zbus 6.
+keyring-core = "1.1.0"
+# OS notifications for new messages (Settings → Notifications): D-Bus over the same zbus 6
+# the Secret Service store uses on Linux/BSD, NSUserNotification on macOS, WinRT toasts on
+# Windows. 4.19 or later: 4.18 is on zbus 5 (RUSTSEC-2026-0724).
+notify-rust = { version = "4.19.1", default-features = false, features = ["z"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-native-keyring-store = "1.1.0"
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))'.dependencies]
+# The zbus 6 Secret Service store (2.x). Its items keep the 1.x label and search
+# attributes, so a secret saved by an earlier build is still found.
+zbus-secret-service-keyring-store = { version = "2.0.0", features = ["crypto-rust"] }
 
 [target.'cfg(target_os = "ios")'.dependencies]
 # The Objective-C runtime, to hide the keyboard's form bar (`ios_keyboard.rs`). The same

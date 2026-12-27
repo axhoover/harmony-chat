@@ -139,30 +139,30 @@ impl SecretStore for OsSecretStore {
     }
 }
 
-/// The OS secret store through the `keyring` crate (macOS Keychain, Windows Credential
+/// The OS secret store through `keyring-core` (macOS Keychain, Windows Credential
 /// Manager, the Linux Secret Service). On macOS only old entries are read and removed.
 #[cfg(not(target_os = "ios"))]
 struct KeyringStore;
 
 #[cfg(not(target_os = "ios"))]
-fn keychain_err(e: keyring::Error) -> IdentityError {
+fn keychain_err(e: keyring_core::Error) -> IdentityError {
     IdentityError::Keychain(e.to_string())
 }
 
 #[cfg(not(target_os = "ios"))]
 impl SecretStore for KeyringStore {
     fn put(&self, entry: &str, secret: &[u8; 32]) -> Result<(), IdentityError> {
-        keyring::Entry::new(KEYCHAIN_SERVICE, entry)
+        os_keyring::entry(KEYCHAIN_SERVICE, entry)
             .map_err(keychain_err)?
             .set_secret(secret)
             .map_err(keychain_err)
     }
 
     fn get(&self, entry: &str) -> Result<Option<Zeroizing<[u8; 32]>>, IdentityError> {
-        let entry = match keyring::Entry::new(KEYCHAIN_SERVICE, entry) {
+        let entry = match os_keyring::entry(KEYCHAIN_SERVICE, entry) {
             Ok(entry) => entry,
             // No secret store on this system: behave as "not signed in".
-            Err(keyring::Error::NoDefaultStore) => return Ok(None),
+            Err(keyring_core::Error::NoDefaultStore) => return Ok(None),
             Err(e) => return Err(keychain_err(e)),
         };
         match entry.get_secret() {
@@ -173,21 +173,75 @@ impl SecretStore for KeyringStore {
                 })?;
                 Ok(Some(Zeroizing::new(secret)))
             }
-            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
             Err(e) => Err(keychain_err(e)),
         }
     }
 
     fn delete(&self, entry: &str) -> Result<(), IdentityError> {
-        let entry = match keyring::Entry::new(KEYCHAIN_SERVICE, entry) {
+        let entry = match os_keyring::entry(KEYCHAIN_SERVICE, entry) {
             Ok(entry) => entry,
-            Err(keyring::Error::NoDefaultStore) => return Ok(()),
+            Err(keyring_core::Error::NoDefaultStore) => return Ok(()),
             Err(e) => return Err(keychain_err(e)),
         };
         match entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
             Err(e) => Err(keychain_err(e)),
         }
+    }
+}
+
+/// Each OS's secret store behind `keyring-core`, chosen once per process (what the
+/// `keyring` 4.x facade did, with the Linux store on zbus 6).
+#[cfg(not(target_os = "ios"))]
+mod os_keyring {
+    use std::sync::LazyLock;
+
+    use keyring_core::{Entry, Error, Result};
+
+    /// Whether this OS's store could be opened, set as the default the first time.
+    static STORE: LazyLock<Result<()>> = LazyLock::new(set_default_store);
+
+    fn set_default_store() -> Result<()> {
+        #[cfg(target_os = "macos")]
+        let store = apple_native_keyring_store::keychain::Store::new()?;
+        #[cfg(target_os = "windows")]
+        let store = windows_native_keyring_store::Store::new()?;
+        #[cfg(all(
+            unix,
+            not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+        ))]
+        let store = zbus_secret_service_keyring_store::Store::new()?;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            )
+        ))]
+        {
+            keyring_core::set_default_store(store);
+            Ok(())
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "windows",
+            all(
+                unix,
+                not(any(target_os = "macos", target_os = "ios", target_os = "android"))
+            )
+        )))]
+        Err(Error::NoDefaultStore)
+    }
+
+    /// The entry `user` of `service` in the OS store, or `NoDefaultStore` when this
+    /// system has none (no Secret Service running, say).
+    pub(super) fn entry(service: &str, user: &str) -> Result<Entry> {
+        if STORE.is_err() {
+            return Err(Error::NoDefaultStore);
+        }
+        Entry::new(service, user)
     }
 }
 
