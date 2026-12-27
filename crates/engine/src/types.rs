@@ -303,6 +303,12 @@ pub enum EngineEvent {
     /// A decrypted, author-verified message was appended to the log (a peer's
     /// message OR our own local echo).
     MessageReceived(Message),
+    /// THIS device just sent `message`: pushed right BEFORE the
+    /// [`Self::MessageReceived`] of its local echo. A message another device of
+    /// our account sent has our author too but no such event, so a host shows a
+    /// "sending…" state only for what this device sends (it alone gets
+    /// [`Self::MessageSent`] / [`Self::MessageSendFailed`] for it).
+    SentFromHere { space: SpaceId, message: MessageId },
     /// An admitting member's state bundle was applied after we joined `space`:
     /// `count` ops we did not hold, vouched for by `from` (their original authors
     /// did not sign them; see [`Engine::apply_state_bundle`]).

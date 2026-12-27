@@ -326,8 +326,14 @@ impl<S: EngineStore> Engine<S> {
             Some(record) => record,
             None => return Ok(()), // nothing to announce yet
         };
-        let roster: HashSet<IdentityId> = match self.spaces.get(space) {
-            Some(SpaceEntry::Active(a)) => a.group.members().into_iter().collect(),
+        // Per DEVICE: a member account's new device has not heard us yet.
+        let roster: HashSet<DeviceId> = match self.spaces.get(space) {
+            Some(SpaceEntry::Active(a)) => a
+                .group
+                .devices()
+                .into_iter()
+                .map(|(_, d)| d.device_id)
+                .collect(),
             _ => return Ok(()), // not an active member: nothing to announce on
         };
         if let Some(mark) = self.announced.get(space) {

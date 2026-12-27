@@ -1054,6 +1054,10 @@ impl<S: EngineStore> Engine<S> {
         }
         self.save_record(conversation)?;
         let mut step = EngineStep::default();
+        step.events.push(EngineEvent::SentFromHere {
+            space: conversation.clone(),
+            message: message.id.clone(),
+        });
         step.events
             .push(EngineEvent::MessageReceived(message.clone()));
         self.send_request(conversation, Some(message.id), now_ms, &mut step)?;

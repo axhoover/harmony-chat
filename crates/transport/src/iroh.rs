@@ -490,6 +490,44 @@ impl IrohTransport {
         out
     }
 
+    /// Ask `space`'s gossip overlay to connect to `peers` that are not already
+    /// direct neighbours (ourselves excluded), and return how many were asked.
+    ///
+    /// iroh-gossip only goes looking for peers when a topic has NO neighbour left,
+    /// so after a network partition heals, two halves that each kept a neighbour
+    /// stay apart for good (found with four instances, 2026-12-26). The runner calls
+    /// this for remembered members it does not hear (`loop_state/overlay_redial.rs`).
+    /// Self-asserted addresses, as everywhere: gossip frames are MLS ciphertext.
+    pub async fn rejoin_space_peers(
+        &self,
+        space: &SpaceId,
+        peers: &[PeerAddr],
+    ) -> Result<usize, TransportError> {
+        let (sender, neighbors) = match lock(&self.spaces).get(space) {
+            Some(state) => (state.sender.clone(), lock(&state.neighbors).clone()),
+            None => return Err(TransportError::NotJoined(space.clone())),
+        };
+        let me = self.endpoint.id();
+        let mut ids = Vec::new();
+        for peer in peers {
+            let addr = peer.to_endpoint_addr()?;
+            if addr.id == me || neighbors.contains(&addr.id) || ids.contains(&addr.id) {
+                continue;
+            }
+            ids.push(addr.id);
+            self.lookup.add_endpoint_info(addr);
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let asked = ids.len();
+        sender
+            .join_peers(ids)
+            .await
+            .map_err(|e| TransportError::Gossip(Box::new(e)))?;
+        Ok(asked)
+    }
+
     /// Leave `space`'s overlay: stop draining its gossip stream and drop our
     /// ability to broadcast to it. Aborting the draining task drops the receiver
     /// half and removing the [`SpaceState`] drops the sender half, so the gossip

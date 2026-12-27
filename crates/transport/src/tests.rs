@@ -163,6 +163,61 @@ async fn two_endpoint_round_trip() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Two halves of one space that each have a neighbour (what a healed network
+/// partition leaves) stay apart: gossip only looks for peers with none left.
+/// Asking the overlay to rejoin a remembered member of the other half joins them,
+/// so a frame from the far side arrives again.
+#[tokio::test]
+async fn halves_of_a_space_stay_apart_until_asked_to_rejoin(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let a = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let b = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let c = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let d = IrohTransport::spawn(NetMode::Local, None, signer(1)).await?;
+    let general = space("general");
+    for (me, other) in [(&a, &b), (&b, &a), (&c, &d), (&d, &c)] {
+        me.join_space(&general, &key(1), &[other.local_peer_addr()])
+            .await?;
+    }
+    for t in [&a, &b, &c, &d] {
+        timeout(TEST_TIMEOUT, t.wait_joined(&general)).await??;
+    }
+    let mut a_inbox = a.subscribe();
+
+    // Split: d's broadcast never reaches a.
+    d.broadcast(&general, b"from the far side".to_vec()).await?;
+    let split = timeout(Duration::from_millis(1500), a_inbox.recv()).await;
+    assert!(split.is_err(), "the halves were not apart to begin with");
+
+    // A neighbour already connected and ourselves are never asked again.
+    let asked = a
+        .rejoin_space_peers(
+            &general,
+            &[
+                a.local_peer_addr(),
+                b.local_peer_addr(),
+                c.local_peer_addr(),
+            ],
+        )
+        .await?;
+    assert_eq!(asked, 1, "only the member of the other half is asked");
+
+    let healed = b"after the rejoin".to_vec();
+    let deadline = tokio::time::Instant::now() + TEST_TIMEOUT;
+    loop {
+        d.broadcast(&general, healed.clone()).await?;
+        match timeout(Duration::from_millis(500), a_inbox.recv()).await {
+            Ok(Some(frame)) if frame.bytes == healed => break,
+            Ok(Some(_)) | Err(_) => {}
+            Ok(None) => return Err("inbound channel closed".into()),
+        }
+        if tokio::time::Instant::now() > deadline {
+            return Err("the halves never joined after the rejoin".into());
+        }
+    }
+    Ok(())
+}
+
 /// A broadcast of exactly [`MAX_GOSSIP_PAYLOAD_BYTES`] crosses the real
 /// iroh-gossip overlay intact: the engine sizes catch-up batches to this bound
 /// (DEFERRED.md #103), so it must never exceed what gossip actually delivers.

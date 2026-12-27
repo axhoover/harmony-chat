@@ -60,6 +60,7 @@ mod files;
 pub(crate) mod invites;
 pub(crate) mod linked_spaces;
 pub(crate) mod membership;
+pub(crate) mod overlay_redial;
 pub(crate) mod private_follow;
 mod profiles;
 pub(crate) mod reach;
@@ -284,6 +285,21 @@ pub(crate) async fn run_loop<S: RunnerStore>(
         state.flush_mailbox(&mut engine);
     }
 
+    // Leave our calls first, as the person would: quitting logged no leave, so
+    // every member's log kept us in the call, and after any restart the call
+    // list showed us there (GUI test 2026-12-26). Bounded like the goodbye.
+    let in_calls: Vec<SpaceId> = state.call.media_spaces.iter().cloned().collect();
+    let left_calls = !in_calls.is_empty();
+    if tokio::time::timeout(GOODBYE_TIMEOUT, async {
+        for space in in_calls {
+            state.end_call(&mut engine, space, true).await;
+        }
+    })
+    .await
+    .is_err()
+    {
+        tracing::warn!(timeout = ?GOODBYE_TIMEOUT, "leaving calls timed out on shutdown");
+    }
     // Best-effort goodbye: tell every space we are going offline BEFORE we tear
     // the transport down, so peers flip our dot immediately instead of waiting for
     // the staleness sweep.
@@ -294,6 +310,13 @@ pub(crate) async fn run_loop<S: RunnerStore>(
         .is_err()
     {
         tracing::warn!(timeout = ?GOODBYE_TIMEOUT, "goodbye broadcast timed out on shutdown");
+    }
+    // A logged call leave is only queued for gossip: tearing the transport down at
+    // once dropped it on a busy machine (CI, Windows), so the members kept us in the
+    // call until we came back. Hold the overlay up for the same grace a space leave
+    // gets; the goodbye above rides it too.
+    if left_calls {
+        tokio::time::sleep(crate::LEAVE_FLUSH_GRACE).await;
     }
     // CLEAN SHUTDOWN nonce-safety: persist the EXACT current send counter per active
     // space so a graceful restart resumes with ZERO wasted counters (only a CRASH
@@ -1203,6 +1226,8 @@ impl LoopState {
         self.pump_settings(engine).await;
         // Calls: say where to dial us, and dial call members we cannot reach yet.
         self.pump_media_reach(engine).await;
+        // Overlay halves a network break left apart: rejoin them (backoff, jitter).
+        self.pump_overlay_redial(engine).await;
         // Offline invites (DEFERRED.md #8): ask the next contact of each pending
         // join that is due, and redeliver each due undelivered Welcome.
         self.pump_joins(engine).await;

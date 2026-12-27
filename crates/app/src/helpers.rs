@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use dioxus::prelude::*;
 
 use harmony_core_types::{
-    CallEvent, ChannelId, Content, IdentityId, Message, MessageId, PresenceState, SpaceId,
+    ChannelId, Content, IdentityId, Message, MessageId, PresenceState, SpaceId,
 };
 use harmony_media_cpal::DeviceSelection;
 use harmony_runner::RunnerHandle;
@@ -546,6 +546,7 @@ pub(crate) fn set_space_history(mut ui: Ui, space: &SpaceId, history: Vec<Messag
     let model = harmony_model::SpaceModel::build(&history);
     ui.models.write().insert(space.clone(), model);
     ui.messages.write().insert(space.clone(), history);
+    refresh_call_participants(ui, space, None);
 }
 
 /// Add one message to `space` (a duplicate id is ignored) and fold it into the
@@ -581,38 +582,74 @@ pub(crate) fn drop_space_messages(mut ui: Ui, space: &SpaceId) {
     ui.messages.write().remove(space);
 }
 
-/// Fold a propagated [`CallEvent`] into the per-space call participants: a join
-/// puts the author in the room (channel) the event names, a leave of the room they
-/// are in removes them; an empty map drops the key (no active call). This is how
-/// every peer learns who is in which call from the message rail.
-///
-/// Returns whether anything changed: a member already in a room says so again when
-/// a newcomer joins the space (the runner's re-announce), which is not news.
-pub(crate) fn fold_call_event(
+/// Who is in which call of a space, as shown: the space model's rooms (folded from
+/// the logged call ops in `(logical, id)` order, so every device and every restart
+/// agrees) without members known to be offline (one who crashed out of a call
+/// logged no leave), plus THIS device's own call. Our account counts in a room the log puts
+/// it in only when this device is not in a call itself: another device of ours may
+/// hold that call (a newer join there took it over). Pure.
+pub(crate) fn live_call_rooms(
+    rooms: &BTreeMap<IdentityId, ChannelId>,
+    me: &IdentityId,
+    my_room: Option<ChannelId>,
+    online: impl Fn(&IdentityId) -> bool,
+) -> BTreeMap<IdentityId, ChannelId> {
+    let mut live: BTreeMap<IdentityId, ChannelId> = rooms
+        .iter()
+        .filter(|(who, _)| *who != me && online(who))
+        .map(|(who, room)| (who.clone(), *room))
+        .collect();
+    match my_room {
+        Some(room) => {
+            live.insert(me.clone(), room);
+        }
+        None => {
+            if let Some(room) = rooms.get(me) {
+                live.insert(me.clone(), *room);
+            }
+        }
+    }
+    live
+}
+
+/// Recompute `space`'s call participants ([`live_call_rooms`]) from its model, the
+/// presence we know and our own call. Returns `author`'s room before and after, so
+/// a caller can say who came and went. Before this, the app folded call ops in
+/// ARRIVAL order and dropped people on presence, so two devices (or one device
+/// after a restart) showed different people in a call (GUI test 2026-12-26).
+pub(crate) fn refresh_call_participants(
     mut ui: Ui,
     space: &SpaceId,
-    author: &IdentityId,
-    kind: CallEvent,
-) -> bool {
+    author: Option<&IdentityId>,
+) -> (Option<ChannelId>, Option<ChannelId>) {
+    let Some(me) = ui.session.peek().as_ref().map(|s| s.me.clone()) else {
+        return (None, None);
+    };
+    let rooms = ui
+        .models
+        .peek()
+        .get(space)
+        .map(|model| model.calls.rooms.clone())
+        .unwrap_or_default();
+    let my_room = ui.call_rooms.peek().get(space).copied();
+    let live = {
+        let presence = ui.presence.peek();
+        let known = presence.get(space);
+        live_call_rooms(&rooms, &me, my_room, |who| {
+            // Unknown (just started, no beat yet) counts: only someone we KNOW
+            // is offline is left out.
+            known.and_then(|m| m.get(who)).copied().unwrap_or(true)
+        })
+    };
     let mut map = ui.call_participants.write();
-    let room = kind.channel();
-    if kind.is_join() {
-        map.entry(space.clone())
-            .or_default()
-            .insert(author.clone(), room)
-            != Some(room)
-    } else if let Some(rooms) = map.get_mut(space) {
-        let left = rooms.get(author) == Some(&room);
-        if left {
-            rooms.remove(author);
-        }
-        if rooms.is_empty() {
-            map.remove(space);
-        }
-        left
+    let before = author.and_then(|a| map.get(space).and_then(|r| r.get(a)).copied());
+    let after = author.and_then(|a| live.get(a).copied());
+    if live.is_empty() {
+        map.remove(space);
     } else {
-        false
+        map.insert(space.clone(), live);
     }
+    (before, after)
 }
 
 /// Who is in the call of `channel` in `space`, sorted (subscribes the caller).
@@ -878,6 +915,7 @@ pub(crate) async fn start_call(mut ui: Ui, space: &SpaceId, channel: ChannelId) 
         Ok(()) => {
             ui.calls.write().insert(space.clone());
             ui.call_rooms.write().insert(space.clone(), channel);
+            refresh_call_participants(ui, space, None);
             // Start watching the shares already running there (if auto-watch is on).
             crate::watching::refresh(ui, space);
             // A fresh call begins unmuted (keep the flag and the UI mirror in step).
@@ -941,6 +979,7 @@ pub(crate) async fn end_call(ui: Ui, space: &SpaceId) {
 pub(crate) fn clear_call_ui(mut ui: Ui, space: &SpaceId) {
     ui.calls.write().remove(space);
     ui.call_rooms.write().remove(space);
+    refresh_call_participants(ui, space, None);
     ui.speaking.write().remove(space);
     // Per-participant pings are call-scoped; drop them so no stale ping lingers. Keyed
     // by identity, so clear the whole map (a call is single-instance in practice).
@@ -1532,5 +1571,44 @@ mod tests {
         assert_eq!(step_space(&list, &list[0], true), None);
         assert_eq!(step_space(&list, &list[2], false), None);
         assert_eq!(step_space(&list, &SpaceId::from_label("x"), true), None);
+    }
+
+    /// GUI test 2026-12-26: who is in a call came from call ops in arrival order and
+    /// presence evictions, so devices disagreed and a restart showed nobody. It now
+    /// comes from the log's fold, less people who are offline, plus our own call.
+    #[test]
+    fn the_call_list_shows_the_log_less_offline_people_plus_our_own_call() {
+        let me = IdentityId(ME);
+        let bob = IdentityId(OTHER);
+        let carol = IdentityId([2; 32]);
+        let room = ChannelId([7; 32]);
+        let lobby = ChannelId([8; 32]);
+        let rooms: BTreeMap<IdentityId, ChannelId> = [(bob.clone(), room), (carol.clone(), room)]
+            .into_iter()
+            .collect();
+
+        // Carol crashed out of the call (no leave logged) and is offline: not shown.
+        let live = live_call_rooms(&rooms, &me, None, |who| who == &bob);
+        assert_eq!(live.keys().collect::<Vec<_>>(), vec![&bob]);
+
+        // We are in the call on this device: we show, whatever the log says yet.
+        let live = live_call_rooms(&rooms, &me, Some(room), |who| who == &bob);
+        assert_eq!(
+            live.get(&me),
+            Some(&room),
+            "our own call showed 0 people here"
+        );
+
+        // Another device of ours holds a call (the log says so, this device is in
+        // none): we show in that room.
+        let mut with_me = rooms.clone();
+        with_me.insert(me.clone(), lobby);
+        let live = live_call_rooms(&with_me, &me, None, |_| false);
+        assert_eq!(live.get(&me), Some(&lobby));
+        assert_eq!(live.len(), 1, "offline people are left out");
+
+        // This device's call wins over an older entry of ours in the log.
+        let live = live_call_rooms(&with_me, &me, Some(room), |_| true);
+        assert_eq!(live.get(&me), Some(&room));
     }
 }

@@ -445,6 +445,7 @@ impl LoopState {
             .retain(|(c, _epoch), _| c != &space);
         // Forget every per-space routing entry (catch-up peers, invite routing).
         self.sync.catch_up_peers.remove(&space);
+        self.sync.overlay_redial.forget(&space);
         self.sync.catch_up_asks.forget_space(&space);
         self.deletion.forget_space(&space);
         self.membership.topic_keys.remove(&space);
