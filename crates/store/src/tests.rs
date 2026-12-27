@@ -1901,3 +1901,47 @@ fn fork_points_are_kept_per_space_in_epoch_order_and_survive_reopen() {
         *store = RedbStore::open(&path).expect("reopen");
     });
 }
+
+/// Sent-op records (D4) survive a reopen, load in sequence order per space
+/// (seq 256 after 2, so the key order is numeric), and delete one at a time or
+/// per space, never touching another space's. Both stores agree.
+#[test]
+fn sent_ops_survive_reopen_and_are_kept_per_space() {
+    fn check(store: &mut dyn SentOpStore, a: &SpaceId, b: &SpaceId) {
+        assert_eq!(
+            store.load_sent_ops(a).expect("load"),
+            vec![(2, b"a-2".to_vec()), (256, b"a-256".to_vec())]
+        );
+        store.delete_sent_op(a, 2).expect("delete one");
+        store.delete_sent_op(a, 2).expect("delete again");
+        assert_eq!(
+            store.load_sent_ops(a).expect("load"),
+            vec![(256, b"a-256".to_vec())]
+        );
+        store.delete_sent_ops(a).expect("delete all");
+        assert!(store.load_sent_ops(a).expect("load").is_empty());
+        assert_eq!(
+            store.load_sent_ops(b).expect("load"),
+            vec![(1, b"b-1".to_vec())]
+        );
+    }
+    fn fill(store: &mut dyn SentOpStore, a: &SpaceId, b: &SpaceId) {
+        store.save_sent_op(a, 256, b"old").expect("save");
+        store.save_sent_op(a, 256, b"a-256").expect("overwrite");
+        store.save_sent_op(a, 2, b"a-2").expect("save");
+        store.save_sent_op(b, 1, b"b-1").expect("save");
+    }
+    let (a, b) = (SpaceId([1; 32]), SpaceId([2; 32]));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("store.redb");
+    {
+        let mut store = RedbStore::open(&path).expect("open");
+        fill(&mut store, &a, &b);
+    }
+    let mut store = RedbStore::open(&path).expect("reopen");
+    check(&mut store, &a, &b);
+
+    let mut memory = MemoryStore::new();
+    fill(&mut memory, &a, &b);
+    check(&mut memory, &a, &b);
+}

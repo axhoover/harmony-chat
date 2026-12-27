@@ -358,6 +358,69 @@ fn the_op_counter_survives_leaving_and_rejoining() {
     );
 }
 
+/// Restart `dev`'s engine on the same keystore and store.
+fn restart(dev: &mut Dev) {
+    let scratch = tempfile::tempdir().unwrap();
+    let placeholder = {
+        let keystore = Keystore::create(scratch.path().join("keystore.json"), "x", "pw").unwrap();
+        Engine::new(keystore, MemoryStore::new(), config(), relay_instance()).unwrap()
+    };
+    let engine = std::mem::replace(&mut dev.engine, placeholder);
+    let (keystore, store) = engine.into_parts();
+    dev.engine = Engine::new(keystore, store, config(), relay_instance()).unwrap();
+}
+
+/// What Alice tracks of her sent ops survives a restart, op by op: an op that
+/// never reached Bob is still resent when his acknowledgement lacks it, one he
+/// acknowledged before the restart stays settled, and the counter goes on from
+/// where it was.
+#[test]
+fn sent_ops_are_still_tracked_and_resent_after_a_restart() {
+    let (mut alice, mut bob) = pair();
+    let _lost = alice
+        .engine
+        .send_op(&space(), post("lost"), None, 2_000)
+        .unwrap();
+    let kept = alice
+        .engine
+        .send_op(&space(), post("kept"), None, 2_100)
+        .unwrap();
+    deliver(&kept, &mut bob, &alice.id.clone(), 2_100);
+    let early = bob.engine.tick(3_000).unwrap();
+    let read = deliver(&early, &mut alice, &bob.id.clone(), 3_000);
+    assert_eq!(delivered(&read), 1, "the second post counts as received");
+
+    restart(&mut alice);
+    assert_eq!(alice.engine.last_op_seq(&space()), 2);
+    // Bob, the only other device, holds the second: no longer tracked.
+    assert_eq!(alice.engine.undelivered_ops(&space()), 1);
+
+    // A minute later Bob's heartbeat still lacks the first: Alice resends it,
+    // with its number, and does not mark the second received again.
+    let later = bob.engine.tick(64_000).unwrap();
+    let read = deliver(&later, &mut alice, &bob.id.clone(), 64_000);
+    assert_eq!(delivered(&read), 0, "{:?}", read.events);
+    assert!(!read.outbound().is_empty(), "Alice resends the missing op");
+    deliver(&read, &mut bob, &alice.id.clone(), 64_000);
+    assert!(has_post(&bob, "lost"));
+    let ack = bob.engine.tick(70_000).unwrap();
+    let read = deliver(&ack, &mut alice, &bob.id.clone(), 70_000);
+    assert_eq!(delivered(&read), 1);
+    assert_eq!(alice.engine.undelivered_ops(&space()), 0);
+
+    restart(&mut alice);
+    assert_eq!(
+        alice.engine.undelivered_ops(&space()),
+        0,
+        "settled ops stay gone"
+    );
+    alice
+        .engine
+        .send_op(&space(), post("next"), None, 71_000)
+        .unwrap();
+    assert_eq!(alice.engine.last_op_seq(&space()), 3);
+}
+
 /// Alice founds the space and adds Bob, then Carol; all three at one epoch.
 fn trio() -> (Dev, Dev, Dev) {
     trio_with(|_, _| {})

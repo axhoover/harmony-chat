@@ -33,7 +33,7 @@ use harmony_relay::{
 use harmony_store::{
     AccountStore, ForkPointStore, GroupStateStore, GroupStateWrite, MediaCounterStore,
     MembershipSlot, MembershipStore, MessageLog, OpLinkStore, ProfileStore, RelayMarkStore,
-    SpacePeerStore, SpaceTopicStore, WriteBatch,
+    SentOpStore, SpacePeerStore, SpaceTopicStore, WriteBatch,
 };
 use serde::{Deserialize, Serialize};
 
@@ -56,6 +56,7 @@ pub trait EngineStore:
     + SpaceTopicStore
     + MembershipStore
     + OpLinkStore
+    + SentOpStore
     + ForkPointStore
     + WriteBatch
 {
@@ -70,6 +71,7 @@ impl<S> EngineStore for S where
         + SpacePeerStore
         + SpaceTopicStore
         + MembershipStore
+        + SentOpStore
         + OpLinkStore
         + ForkPointStore
         + WriteBatch

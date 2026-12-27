@@ -137,11 +137,7 @@ impl SpaceGroup {
     /// [`Self::forget_past_epochs`]).
     pub fn previous_state_entries(&self) -> Option<(u64, StateEntries)> {
         let previous = self.previous_epoch()?;
-        let values = previous.provider.storage().values.read().ok()?;
-        let mut entries: StateEntries =
-            values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        Some((previous.epoch, entries))
+        Some((previous.epoch, previous.state_entries()?))
     }
 
     /// Go back to a FORK POINT and apply `commit` there (docs/sync-model.md

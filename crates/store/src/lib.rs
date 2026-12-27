@@ -260,6 +260,19 @@ pub(crate) fn fork_point_key(space: &[u8; 32], epoch: u64) -> Vec<u8> {
     key
 }
 
+pub(crate) fn sent_op_key(space: &[u8; 32], seq: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(32 + 8);
+    key.extend_from_slice(space);
+    key.extend_from_slice(&seq.to_be_bytes());
+    key
+}
+
+/// The sequence number of a [`sent_op_key`].
+pub(crate) fn sent_op_seq(key: &[u8]) -> Option<u64> {
+    let tail: [u8; 8] = key.get(32..40)?.try_into().ok()?;
+    Some(u64::from_be_bytes(tail))
+}
+
 pub(crate) fn op_number_key(space: &[u8; 32], message: &[u8; 32]) -> Vec<u8> {
     let mut key = Vec::with_capacity(64);
     key.extend_from_slice(space);

@@ -32,6 +32,7 @@ struct Node {
     commits: Arc<AtomicU64>,
     state_writes: Arc<AtomicU64>,
     state_bytes: Arc<AtomicU64>,
+    record_bytes: Arc<AtomicU64>,
     fail_batch: Arc<AtomicBool>,
     dir: tempfile::TempDir,
 }
@@ -52,6 +53,7 @@ fn node(name: &str) -> Node {
     let commits = store.durable_commit_counter();
     let state_writes = store.group_state_write_counter();
     let state_bytes = store.group_state_bytes_counter();
+    let record_bytes = store.record_bytes_counter();
     let fail_batch = store.batch_failure_injector();
     let engine = Engine::new(keystore, store, config(), relay_instance()).expect("engine");
     Node {
@@ -59,6 +61,7 @@ fn node(name: &str) -> Node {
         commits,
         state_writes,
         state_bytes,
+        record_bytes,
         fail_batch,
         dir,
     }
@@ -115,6 +118,42 @@ fn chat_send_and_receive_each_cost_one_durable_commit() {
         assert_eq!(delta(&b.commits, before), 1, "receive {i}");
     }
     assert_eq!(b.engine.history(&ch).expect("history").len(), 3);
+}
+
+/// While a member is away, every op we send stays tracked for resending (D4).
+/// One send must still write only its own record and our counter, never every
+/// op tracked so far: the record bytes of the 400th unacknowledged send are as
+/// small as the first's. (They grew with the backlog when the tracked ops were
+/// one record, rewritten on every send: about 340 KB per send at 4,000.)
+#[test]
+fn a_send_writes_the_same_few_record_bytes_however_many_ops_wait_for_acknowledgement() {
+    let ch = SpaceId::from_label("general");
+    let mut a = node("alice");
+    let mut b = node("bob");
+    a.engine.create_space(&ch, "test").expect("create");
+    let kp = key_exchange(&b.engine.publish_key_package(&ch).expect("kp"), false);
+    a.engine.add_member(&ch, &kp, 1_000).expect("add");
+    let welcome = key_exchange(&a.engine.tick(6_000).expect("tick"), true);
+    b.engine
+        .join_from_welcome(&ch, &welcome, 6_000)
+        .expect("join");
+
+    // Bob is away: nothing reaches him, so nothing is acknowledged.
+    let mut per_send = Vec::new();
+    for i in 0..400u64 {
+        let before = a.record_bytes.load(Ordering::Relaxed);
+        a.engine
+            .send_op(&ch, Content::Post(Post::text("hi")), None, 10_000 + i)
+            .expect("send");
+        per_send.push(delta(&a.record_bytes, before));
+    }
+    assert_eq!(a.engine.undelivered_ops(&ch), 400);
+    let (first, last) = (per_send[0], per_send[399]);
+    assert!(last <= 256, "a send wrote {last} record bytes");
+    assert!(
+        last <= first + 8,
+        "record bytes per send grew with the backlog: {first} -> {last}"
+    );
 }
 
 /// A DIRECT catch-up batch replays every frame it carries (each a log append +
@@ -441,4 +480,47 @@ fn a_batch_that_fails_to_commit_forces_a_full_state_rewrite() {
         .expect("send after restart");
     deliver(&mut b, &sent, 14_000);
     assert_eq!(b.engine.history(&ch).expect("history").len(), 4);
+}
+
+/// A fork point (rule R18) is revived only to undo key refreshes, so the one an
+/// add, a removal or a context change leaves keeps no group state: it only says
+/// what left the epoch. Only a key refresh's point holds the state (which grows
+/// with the member count and carries that epoch's secrets). Before, every
+/// membership change wrote the whole state again, about 13 KB per member.
+#[test]
+fn only_a_key_refresh_keeps_its_epochs_state_in_a_fork_point() {
+    let ch = SpaceId::from_label("general");
+    let mut a = node("alice");
+    let mut others: Vec<Node> = (0..6).map(|i| node(&format!("m{i}"))).collect();
+    let mut now = found_and_add(&mut a, &ch, &mut others[..5]);
+
+    // One more member: an add.
+    let before = a.record_bytes.load(Ordering::Relaxed);
+    let kp = key_exchange(
+        &others[5].engine.publish_key_package(&ch).expect("kp"),
+        false,
+    );
+    a.engine.add_member(&ch, &kp, now).expect("add");
+    now += 5_000;
+    a.engine.tick(now).expect("tick");
+    let add = delta(&a.record_bytes, before);
+
+    // A key refresh.
+    let before = a.record_bytes.load(Ordering::Relaxed);
+    a.engine.self_update(&ch, now).expect("self update");
+    now += 5_000;
+    a.engine.tick(now).expect("tick");
+    let refresh = delta(&a.record_bytes, before);
+
+    let (_, state) = stored_state_bytes(a, &ch);
+    assert!(
+        refresh as usize >= state / 2,
+        "the key refresh's fork point holds the state: {refresh} of {state} bytes"
+    );
+    // The add still writes its other records (the Welcome mailbox and the
+    // like), but not the group state.
+    assert!(
+        (add as usize) < state / 10,
+        "the add's fork point holds the state: the add wrote {add} record bytes, the state is {state}"
+    );
 }

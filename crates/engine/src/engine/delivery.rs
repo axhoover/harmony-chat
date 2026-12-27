@@ -17,7 +17,8 @@
 //!   device that needs it acknowledges holding it ([`HoldJudge`]), never because
 //!   a device sent something (F2b). A device needs an op sent in an epoch at or
 //!   after the one it was seated in (`joined`).
-//! - **Delivery and repair.** For each op we sent (`MembershipSlot::DeliveryOut`)
+//! - **Delivery and repair.** For each op we sent (one `SentOpStore` row each,
+//!   so a send writes that row and our counter, never every op still tracked)
 //!   the acks say who holds it: the first other device to hold it makes it
 //!   "received" ([`EngineEvent::MessageDelivered`], which also overrides an
 //!   earlier "not sent" mark, F5); once every device that needs it holds it we
@@ -84,7 +85,11 @@ pub(super) struct SentOp {
     pub(super) received: bool,
 }
 
-/// The durable record of what we SEND in a space.
+/// The durable record of what we SEND in a space. On disk it is split three
+/// ways so that one send writes little: `last_seq` also in its own slot
+/// (`MembershipSlot::DeliveryCounter`), each op of `sent` in its own
+/// `SentOpStore` row, and the rest (`MembershipSlot::DeliveryOut`, written with
+/// `sent` empty) only when the roster changes.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct DeliveryOut {
     /// The last sequence number we used (0: none yet).
@@ -136,6 +141,12 @@ pub(super) struct SpaceDelivery {
     pub(super) peers: HashMap<DeviceId, PeerAck>,
     /// The sequence number of each tracked op, by id (rebuilt from `out.sent`).
     by_id: HashMap<MessageId, u64>,
+    /// The next review must look at every op (loaded, or the roster changed),
+    /// not only those an acknowledgement or the clock could have changed.
+    full_review: bool,
+    /// When the clock-driven review last ran (resend times and expiry up to
+    /// here are accounted for).
+    reviewed_ms: Option<u64>,
     acks_changed: bool,
     last_ack_ms: Option<u64>,
     last_gap_ask_ms: Option<u64>,
@@ -212,12 +223,7 @@ impl<S: EngineStore> Engine<S> {
     /// not an active member).
     pub(super) fn roster_devices(&self, space: &SpaceId) -> Vec<DeviceId> {
         match self.spaces.get(space) {
-            Some(SpaceEntry::Active(a)) => a
-                .group
-                .devices()
-                .iter()
-                .map(|(_, d)| harmony_account::device_id(&d.device_key))
-                .collect(),
+            Some(SpaceEntry::Active(a)) => a.group.device_ids(),
             _ => Vec::new(),
         }
     }
@@ -229,13 +235,35 @@ impl<S: EngineStore> Engine<S> {
         space: &SpaceId,
     ) -> Result<&mut SpaceDelivery, EngineError> {
         if !self.delivery.contains_key(space) {
-            let out = match self
+            let mut out: DeliveryOut = match self
                 .store
                 .load_membership(MembershipSlot::DeliveryOut, space)?
             {
                 Some(bytes) => decode_body(&bytes)?,
                 None => DeliveryOut::default(),
             };
+            if let Some(bytes) = self
+                .store
+                .load_membership(MembershipSlot::DeliveryCounter, space)?
+            {
+                let counter: u64 = decode_body(&bytes)?;
+                out.last_seq = out.last_seq.max(counter);
+            }
+            // The rows are the record; a `sent` inside the header is only
+            // there in a database written before the rows existed.
+            let header_sent = std::mem::take(&mut out.sent);
+            for (seq, bytes) in self.store.load_sent_ops(space)? {
+                out.sent.insert(seq, decode_body(&bytes)?);
+            }
+            for (seq, op) in header_sent {
+                if let std::collections::btree_map::Entry::Vacant(slot) = out.sent.entry(seq) {
+                    self.store.save_sent_op(space, seq, &postcard_body(&op)?)?;
+                    slot.insert(op);
+                }
+            }
+            out.last_seq = out
+                .last_seq
+                .max(out.sent.last_key_value().map_or(0, |(seq, _)| *seq));
             let inn = match self
                 .store
                 .load_membership(MembershipSlot::DeliveryIn, space)?
@@ -246,6 +274,7 @@ impl<S: EngineStore> Engine<S> {
             let mut loaded = SpaceDelivery {
                 out,
                 inn,
+                full_review: true,
                 ..SpaceDelivery::default()
             };
             loaded.index();
@@ -257,11 +286,42 @@ impl<S: EngineStore> Engine<S> {
             .ok_or_else(|| EngineError::NotJoined(space.clone()))
     }
 
+    /// Persist the roster part of [`DeliveryOut`] (its `sent` ops are rows of
+    /// their own, see [`Self::save_sent_op`]).
     fn save_delivery_out(&mut self, space: &SpaceId) -> Result<(), EngineError> {
         if let Some(d) = self.delivery.get(space) {
-            let bytes = postcard_body(&d.out)?;
+            let bytes = postcard_body(&DeliveryOutHeader {
+                last_seq: d.out.last_seq,
+                sent: &BTreeMap::new(),
+                joined: &d.out.joined,
+                roster_seen: d.out.roster_seen,
+            })?;
             self.store
                 .save_membership(MembershipSlot::DeliveryOut, space, &bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Persist our last op sequence number in `space`.
+    fn save_delivery_counter(&mut self, space: &SpaceId, last_seq: u64) -> Result<(), EngineError> {
+        let bytes = postcard_body(&last_seq)?;
+        self.store
+            .save_membership(MembershipSlot::DeliveryCounter, space, &bytes)?;
+        Ok(())
+    }
+
+    /// Persist the record of our op `seq` as it is now, or forget it when it
+    /// is no longer tracked.
+    fn save_sent_op(&mut self, space: &SpaceId, seq: u64) -> Result<(), EngineError> {
+        let op = self
+            .delivery
+            .get(space)
+            .and_then(|d| d.out.sent.get(&seq))
+            .map(postcard_body)
+            .transpose()?;
+        match op {
+            Some(bytes) => self.store.save_sent_op(space, seq, &bytes)?,
+            None => self.store.delete_sent_op(space, seq)?,
         }
         Ok(())
     }
@@ -307,6 +367,8 @@ impl<S: EngineStore> Engine<S> {
             changed |= d.out.joined.len() != before;
         }
         d.peers.retain(|device, _| roster.contains(device));
+        // Who needs an op, and who is left to hold it, may have changed.
+        d.full_review = true;
         if changed {
             self.save_delivery_out(space)?;
         }
@@ -324,6 +386,8 @@ impl<S: EngineStore> Engine<S> {
         now_ms: u64,
     ) -> Result<u64, EngineError> {
         let d = self.delivery_mut(space)?;
+        let mut evicted = Vec::new();
+        let mut counter = None;
         let seq = match d.by_id.get(id).copied() {
             Some(seq) => {
                 if let Some(op) = d.out.sent.get_mut(&seq) {
@@ -347,15 +411,23 @@ impl<S: EngineStore> Engine<S> {
                 );
                 d.by_id.insert(id.clone(), seq);
                 while d.out.sent.len() > MAX_SENT_TRACKED {
-                    if let Some((_, old)) = d.out.sent.pop_first() {
+                    if let Some((old_seq, old)) = d.out.sent.pop_first() {
                         d.by_id.remove(&old.id);
+                        evicted.push(old_seq);
                     }
                 }
+                counter = Some(seq);
                 seq
             }
         };
         d.acks_changed = true;
-        self.save_delivery_out(space)?;
+        if let Some(last_seq) = counter {
+            self.save_delivery_counter(space, last_seq)?;
+        }
+        self.save_sent_op(space, seq)?;
+        for old in evicted {
+            self.save_sent_op(space, old)?;
+        }
         Ok(seq)
     }
 
@@ -428,6 +500,7 @@ impl<S: EngineStore> Engine<S> {
             return Ok(());
         }
         let current = self.epoch(space).unwrap_or(0);
+        let me = self.device_id();
         let d = self.delivery_mut(space)?;
         if d.peers
             .get(&device)
@@ -435,6 +508,13 @@ impl<S: EngineStore> Engine<S> {
         {
             return Ok(());
         }
+        // What this device held of OUR ops before this acknowledgement: only
+        // ops whose standing with it changed need a fresh look.
+        let held_before = d
+            .peers
+            .get(&device)
+            .and_then(|p| p.held.get(&me).cloned())
+            .unwrap_or_default();
         // The peer's own entry is every op it sent: a number past what we hold
         // from it (or past its floor) is a tail we never got.
         let their_high = beat
@@ -470,111 +550,85 @@ impl<S: EngineStore> Engine<S> {
         if tail {
             self.ask_for_gap(space, now_ms, step)?;
         }
-        self.review_sent(space, now_ms, step)
+        self.review_sent(
+            space,
+            now_ms,
+            Review::Ack {
+                device,
+                held_before,
+            },
+            step,
+        )
     }
 
-    /// For every op we sent in `space`: fire "received" when another device
-    /// first holds it, stop tracking it once every device that needs it holds
-    /// it, and resend it when a device's acknowledgement made
-    /// well after the send still lacks it. Ops past [`SENT_KEEP_MS`] are dropped.
+    /// For the ops we sent in `space`: fire "received" when another device
+    /// first holds one, stop tracking it once every device that needs it holds
+    /// it, and resend it when a device's acknowledgement made well after the
+    /// send still lacks it. Ops past [`SENT_KEEP_MS`] are dropped.
+    ///
+    /// `review` says what changed since the last review, so only the ops whose
+    /// verdict that could change are judged ([`review_plan`]); a full review
+    /// (after a load or a roster change) judges every op.
     pub(super) fn review_sent(
         &mut self,
         space: &SpaceId,
         now_ms: u64,
+        review: Review,
         step: &mut EngineStep,
     ) -> Result<(), EngineError> {
         let me = self.device_id();
         let roster = self.roster_devices(space);
         let others: Vec<DeviceId> = roster.into_iter().filter(|d| *d != me).collect();
         let d = self.delivery_mut(space)?;
-        let mut received = Vec::new();
-        let mut done = Vec::new();
-        let mut resend = Vec::new();
-        let mut expired = Vec::new();
-        for (seq, op) in &d.out.sent {
-            let op_ref = OpRef {
-                device: me,
-                seq: *seq,
-            };
-            let needs: Vec<&DeviceId> = others
-                .iter()
-                .filter(|x| op.epoch >= d.out.joined.get(*x).copied().unwrap_or(0))
-                .collect();
-            // Any other device's acknowledgement counts for "received", needed or
-            // not (an older member's device that holds it has it).
-            if !op.received
-                && others
-                    .iter()
-                    .any(|x| d.peers.get(x).is_some_and(|p| p.holds(&op_ref)))
-            {
-                received.push(*seq);
-            }
-            let holders = needs
-                .iter()
-                .filter(|x| d.peers.get(**x).is_some_and(|p| p.holds(&op_ref)))
-                .count();
-            // Nobody else seated yet: keep it until someone could hold it.
-            if !needs.is_empty() && holders == needs.len() {
-                done.push(*seq);
-                continue;
-            }
-            // A device that acknowledged well after the send and has reached the
-            // op's epoch, yet lacks it, needs it again.
-            let lacking = needs.iter().any(|x| {
-                d.peers.get(*x).is_some_and(|p| {
-                    !p.holds(&op_ref)
-                        && p.epoch >= op.epoch
-                        && p.sent_ms >= op.sent_ms.saturating_add(RESEND_AFTER_MS)
-                })
-            });
-            if lacking && op.resends < MAX_RESENDS && now_ms >= op.next_resend_ms {
-                resend.push(*seq);
-            }
-            if now_ms.saturating_sub(op.sent_ms) > SENT_KEEP_MS {
-                expired.push(*seq);
-            }
+        let review = if d.full_review { Review::All } else { review };
+        let plan = review_plan(d, me, &others, now_ms, &review);
+        d.full_review = false;
+        if matches!(review, Review::All | Review::Clock) {
+            d.reviewed_ms = Some(now_ms);
         }
-        let mut changed = false;
-        for seq in &received {
+        let mut touched = BTreeSet::new();
+        for seq in &plan.received {
             if let Some(op) = d.out.sent.get_mut(seq) {
                 op.received = true;
-                changed = true;
+                touched.insert(*seq);
                 step.events.push(EngineEvent::MessageDelivered {
                     space: space.clone(),
                     message: op.id.clone(),
                 });
             }
         }
-        for seq in done.iter().chain(expired.iter()) {
+        for seq in plan.done.iter().chain(plan.expired.iter()) {
             if let Some(op) = d.out.sent.remove(seq) {
                 d.by_id.remove(&op.id);
-                changed = true;
+                touched.insert(*seq);
             }
         }
         let mut again = Vec::new();
-        for seq in &resend {
+        for seq in &plan.resend {
             if let Some(op) = d.out.sent.get_mut(seq) {
                 op.resends += 1;
                 op.next_resend_ms =
                     now_ms.saturating_add(RESEND_BACKOFF_MS << u32::from(op.resends.min(8)));
-                changed = true;
+                touched.insert(*seq);
                 again.push(op.id.clone());
             }
         }
-        if changed {
-            self.save_delivery_out(space)?;
+        for seq in touched {
+            self.save_sent_op(space, seq)?;
         }
         for id in again {
             match self.store.get(space, &id)? {
                 Some(message) => self.dispatch_send(space, message, now_ms, step)?,
                 // Deleted or expired since: nothing left to deliver.
                 None => {
-                    if let Some(d) = self.delivery.get_mut(space) {
-                        if let Some(seq) = d.by_id.remove(&id) {
-                            d.out.sent.remove(&seq);
-                        }
+                    let gone = self.delivery.get_mut(space).and_then(|d| {
+                        let seq = d.by_id.remove(&id)?;
+                        d.out.sent.remove(&seq);
+                        Some(seq)
+                    });
+                    if let Some(seq) = gone {
+                        self.save_sent_op(space, seq)?;
                     }
-                    self.save_delivery_out(space)?;
                 }
             }
         }
@@ -642,18 +696,22 @@ impl<S: EngineStore> Engine<S> {
         now_epoch: u64,
     ) -> Result<(), EngineError> {
         let d = self.delivery_mut(space)?;
-        let mut changed = false;
-        for op in d.out.sent.values_mut() {
+        let mut changed = Vec::new();
+        for (seq, op) in d.out.sent.iter_mut() {
             if op.epoch > fork_epoch {
                 // Resends made over there reached nobody here: a fresh budget.
                 op.epoch = now_epoch;
                 op.resends = 0;
                 op.next_resend_ms = 0;
-                changed = true;
+                changed.push(*seq);
             }
         }
-        if changed {
-            self.save_delivery_out(space)?;
+        if !changed.is_empty() {
+            // Epochs moved back and resend times reset: judge every op afresh.
+            d.full_review = true;
+        }
+        for seq in changed {
+            self.save_sent_op(space, seq)?;
         }
         Ok(())
     }
@@ -728,7 +786,7 @@ impl<S: EngineStore> Engine<S> {
                 let signal = self.send_signal(&space, &Signal::Ack(beat))?;
                 step.append(signal);
             }
-            self.review_sent(&space, now_ms, step)?;
+            self.review_sent(&space, now_ms, Review::Clock, step)?;
             self.repair_tick(&space, now_ms, step)?;
             self.clear_unconfirmed_behind(&space, now_ms, step)?;
         }
@@ -776,6 +834,7 @@ impl<S: EngineStore> Engine<S> {
         self.delivery.remove(space);
         self.store
             .delete_membership(MembershipSlot::DeliveryIn, space)?;
+        self.store.delete_sent_ops(space)?;
         let kept = DeliveryOut {
             last_seq,
             ..DeliveryOut::default()
@@ -783,6 +842,7 @@ impl<S: EngineStore> Engine<S> {
         let bytes = postcard_body(&kept)?;
         self.store
             .save_membership(MembershipSlot::DeliveryOut, space, &bytes)?;
+        self.save_delivery_counter(space, last_seq)?;
         Ok(())
     }
 
@@ -804,5 +864,329 @@ impl<S: EngineStore> Engine<S> {
     /// needs them (tests and diagnostics).
     pub fn undelivered_ops(&mut self, space: &SpaceId) -> usize {
         self.delivery_mut(space).map_or(0, |d| d.out.sent.len())
+    }
+}
+
+/// [`DeliveryOut`] as written to its slot: the same layout, borrowed, with
+/// `sent` always empty (those are rows of their own).
+#[derive(Serialize)]
+struct DeliveryOutHeader<'a> {
+    last_seq: u64,
+    sent: &'a BTreeMap<u64, SentOp>,
+    joined: &'a BTreeMap<DeviceId, u64>,
+    roster_seen: bool,
+}
+
+/// What changed since the last review of a space's sent ops, so the review
+/// judges only the ops whose verdict that could change.
+#[derive(Debug)]
+pub(super) enum Review {
+    /// Everything may have changed: judge every op.
+    All,
+    /// Only time moved: an op's resend time or its keep limit may have passed.
+    Clock,
+    /// `device` sent a new acknowledgement; before it, `device` held
+    /// `held_before` of our ops.
+    Ack {
+        device: DeviceId,
+        held_before: OpRanges,
+    },
+}
+
+/// The verdicts of one review, by sequence number.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ReviewPlan {
+    pub(super) received: Vec<u64>,
+    pub(super) done: Vec<u64>,
+    pub(super) resend: Vec<u64>,
+    pub(super) expired: Vec<u64>,
+}
+
+/// One other roster device as a review sees it: the epoch it was seated in and
+/// its newest acknowledgement with what that says it holds of OUR ops.
+struct PeerView<'a> {
+    device: DeviceId,
+    joined: u64,
+    ack: Option<(&'a PeerAck, Option<&'a OpRanges>)>,
+}
+
+impl PeerView<'_> {
+    /// It acknowledged holding our op `seq`.
+    fn holds(&self, seq: u64) -> bool {
+        self.ack
+            .and_then(|(_, mine)| mine)
+            .is_some_and(|r| r.contains(seq))
+    }
+
+    /// It was seated by the op's epoch, so it can read the op and needs it.
+    fn needs(&self, op: &SentOp) -> bool {
+        op.epoch >= self.joined
+    }
+
+    /// It acknowledged well after the send, has reached the op's epoch, and
+    /// still lacks it: it needs it again.
+    fn lacks(&self, seq: u64, op: &SentOp) -> bool {
+        self.ack.is_some_and(|(p, mine)| {
+            !mine.is_some_and(|r| r.contains(seq))
+                && p.epoch >= op.epoch
+                && p.sent_ms >= op.sent_ms.saturating_add(RESEND_AFTER_MS)
+        })
+    }
+}
+
+/// Judge the sent ops of `d` that `review` could have changed (pure).
+///
+/// The verdict of an op depends on the roster (`others`, `joined`), the peers'
+/// acknowledgements, the op's own fields and the clock. After a review every op
+/// it judged stands at "nothing to do" (acting on a verdict changes the op), so
+/// an op's verdict can only change when one of those inputs did:
+/// - the roster: the caller asks for [`Review::All`];
+/// - one device's acknowledgement: the ops it newly holds (or no longer does),
+///   those it still lacks yet now counts as lacking, and any not yet marked
+///   received that it holds;
+/// - the clock: ops sent since the last clock review (not judged yet), ops
+///   whose resend time passed since then, and ops past their keep limit.
+///
+/// Each op picked is judged against every device, exactly as a full review
+/// would, so a partial review never decides differently from a full one
+/// (`review_plan_matches_a_full_review`).
+pub(super) fn review_plan(
+    d: &SpaceDelivery,
+    me: DeviceId,
+    others: &[DeviceId],
+    now_ms: u64,
+    review: &Review,
+) -> ReviewPlan {
+    let views: Vec<PeerView<'_>> = others
+        .iter()
+        .map(|x| PeerView {
+            device: *x,
+            joined: d.out.joined.get(x).copied().unwrap_or(0),
+            ack: d.peers.get(x).map(|p| (p, p.held.get(&me))),
+        })
+        .collect();
+    let picked = |seq: u64, op: &SentOp| -> bool {
+        match review {
+            Review::All => true,
+            Review::Clock => match d.reviewed_ms {
+                // Never reviewed by the clock, or the clock went back: what
+                // "passed since" means is unknown, so look at every op.
+                None => true,
+                Some(since) if now_ms < since => true,
+                // Sent since (never judged yet), resend time passed since, or
+                // past the keep limit.
+                Some(since) => {
+                    op.sent_ms >= since
+                        || now_ms.saturating_sub(op.sent_ms) > SENT_KEEP_MS
+                        || (op.next_resend_ms > since && op.next_resend_ms <= now_ms)
+                }
+            },
+            Review::Ack {
+                device,
+                held_before,
+            } => {
+                let Some(view) = views.iter().find(|v| v.device == *device) else {
+                    return false;
+                };
+                let now_holds = view.holds(seq);
+                // Lacking only matters while a resend could happen now: a
+                // later resend time is picked up by the clock review.
+                let may_resend = op.resends < MAX_RESENDS && now_ms >= op.next_resend_ms;
+                now_holds != held_before.contains(seq)
+                    || (now_holds && !op.received)
+                    || (may_resend && view.needs(op) && view.lacks(seq, op))
+            }
+        }
+    };
+    let mut plan = ReviewPlan::default();
+    for (seq, op) in &d.out.sent {
+        let seq = *seq;
+        if !picked(seq, op) {
+            continue;
+        }
+        // Any other device's acknowledgement counts for "received", needed or
+        // not (an older member's device that holds it has it).
+        if !op.received && views.iter().any(|v| v.holds(seq)) {
+            plan.received.push(seq);
+        }
+        // Nobody else seated yet: keep it until someone could hold it.
+        let mut needing = views.iter().filter(|v| v.needs(op)).peekable();
+        if needing.peek().is_some() && needing.all(|v| v.holds(seq)) {
+            plan.done.push(seq);
+            continue;
+        }
+        let lacking = views
+            .iter()
+            .filter(|v| v.needs(op))
+            .any(|v| v.lacks(seq, op));
+        if lacking && op.resends < MAX_RESENDS && now_ms >= op.next_resend_ms {
+            plan.resend.push(seq);
+        }
+        if now_ms.saturating_sub(op.sent_ms) > SENT_KEEP_MS {
+            plan.expired.push(seq);
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A small deterministic generator (xorshift64*), so the test needs no
+    /// dependency and every run sees the same cases.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n.max(1)
+        }
+    }
+
+    fn device(i: u8) -> DeviceId {
+        DeviceId([i; 16])
+    }
+
+    /// Apply a plan the way [`Engine::review_sent`] does (a resend re-encrypts
+    /// the op at the current epoch).
+    fn apply(d: &mut SpaceDelivery, plan: &ReviewPlan, now_ms: u64, epoch: u64) {
+        for seq in &plan.received {
+            if let Some(op) = d.out.sent.get_mut(seq) {
+                op.received = true;
+            }
+        }
+        for seq in plan.done.iter().chain(plan.expired.iter()) {
+            d.out.sent.remove(seq);
+        }
+        for seq in &plan.resend {
+            if let Some(op) = d.out.sent.get_mut(seq) {
+                op.resends += 1;
+                op.next_resend_ms =
+                    now_ms.saturating_add(RESEND_BACKOFF_MS << u32::from(op.resends.min(8)));
+                op.epoch = epoch;
+            }
+        }
+    }
+
+    /// The review that only judges what an acknowledgement or the clock could
+    /// have changed decides exactly what a full review would, through random
+    /// sends, acknowledgements (gaining, losing and lagging), epoch changes,
+    /// clock steps (forward, long and backward) and roster changes.
+    #[test]
+    fn review_plan_matches_a_full_review() {
+        let me = device(0);
+        for seed in 1..=40u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+            let mut d = SpaceDelivery::default();
+            let mut others: Vec<DeviceId> = (1..=4).map(device).collect();
+            for x in &others {
+                d.out.joined.insert(*x, rng.below(3));
+            }
+            let mut now = 1_000_000u64;
+            let mut epoch = 3u64;
+            let mut peer_clock = 1_000_000u64;
+            // Settle: the first review is a full one.
+            let plan = review_plan(&d, me, &others, now, &Review::All);
+            apply(&mut d, &plan, now, epoch);
+            d.reviewed_ms = Some(now);
+            let mut reviews = 0usize;
+            let mut acted = 0usize;
+            for _ in 0..600 {
+                let review = match rng.below(10) {
+                    // Send an op.
+                    0..=2 => {
+                        d.out.last_seq += 1;
+                        d.out.sent.insert(
+                            d.out.last_seq,
+                            SentOp {
+                                id: MessageId([d.out.last_seq as u8; 32]),
+                                epoch,
+                                sent_ms: now,
+                                resends: 0,
+                                next_resend_ms: now.saturating_add(RESEND_AFTER_MS),
+                                received: false,
+                            },
+                        );
+                        continue;
+                    }
+                    // A device acknowledges: it holds a random prefix, maybe
+                    // with a hole, and may lag or move on in epochs. Its clock
+                    // may run ahead of ours.
+                    3..=5 => {
+                        let x = others[rng.below(others.len() as u64) as usize];
+                        let held_before = d
+                            .peers
+                            .get(&x)
+                            .and_then(|p| p.held.get(&me).cloned())
+                            .unwrap_or_default();
+                        let mut mine = OpRanges::new();
+                        // Only ops we sent: a device cannot hold a number we
+                        // have not used (the counter outlives leaving).
+                        let high = rng.below(d.out.last_seq + 1);
+                        let hole = rng.below(high + 1);
+                        for seq in 1..=high {
+                            if seq != hole || rng.below(2) == 0 {
+                                mine.insert(seq);
+                            }
+                        }
+                        peer_clock = peer_clock.max(now) + rng.below(90_000);
+                        let mut held = HashMap::new();
+                        held.insert(me, mine);
+                        d.peers.insert(
+                            x,
+                            PeerAck {
+                                sent_ms: peer_clock,
+                                received_ms: now,
+                                epoch: epoch.saturating_sub(rng.below(2)),
+                                held,
+                            },
+                        );
+                        Review::Ack {
+                            device: x,
+                            held_before,
+                        }
+                    }
+                    // Time passes (sometimes long, rarely backwards).
+                    6..=8 => {
+                        now = match rng.below(20) {
+                            0 => now.saturating_sub(rng.below(60_000)),
+                            1 => now + SENT_KEEP_MS / 3,
+                            _ => now + rng.below(120_000),
+                        };
+                        Review::Clock
+                    }
+                    // A commit: a new epoch, sometimes with a new device.
+                    _ => {
+                        epoch += 1;
+                        if rng.below(2) == 0 && others.len() < 6 {
+                            let x = device(others.len() as u8 + 1);
+                            others.push(x);
+                            d.out.joined.insert(x, epoch);
+                        }
+                        Review::All
+                    }
+                };
+                let full = review_plan(&d, me, &others, now, &Review::All);
+                let partial = review_plan(&d, me, &others, now, &review);
+                assert_eq!(partial, full, "seed {seed}, review {review:?}");
+                reviews += 1;
+                acted += usize::from(full != ReviewPlan::default());
+                apply(&mut d, &full, now, epoch);
+                if matches!(review, Review::All | Review::Clock) {
+                    d.reviewed_ms = Some(now);
+                }
+            }
+            assert!(
+                acted > reviews / 20,
+                "seed {seed}: too few verdicts to mean much"
+            );
+        }
     }
 }
