@@ -446,7 +446,7 @@ impl<S: EngineStore> Engine<S> {
     /// The latest epoch in which a device of the current roster was seated
     /// (`None` while any of them is untracked): an op sent in it or later was
     /// readable by every current member, so serving it shows nobody anything new.
-    fn all_seated_since(&mut self, space: &SpaceId) -> Result<Option<u64>, EngineError> {
+    pub(super) fn all_seated_since(&mut self, space: &SpaceId) -> Result<Option<u64>, EngineError> {
         let roster = self.roster_devices(space);
         self.delivery_mut(space)?;
         self.note_roster(space)?;
