@@ -396,7 +396,14 @@ impl LoopState {
             .collect();
         for space in spaces {
             let roster = self.depot_roster(engine, &space);
-            let hashes = engine.space_blob_hashes(&space);
+            let mut hashes = engine.space_blob_hashes(&space);
+            // Members' profile pictures travel through the buffer too (R19): a
+            // picture is wanted because a member's record names it.
+            for hash in engine.member_avatar_hashes(&space) {
+                if !hashes.contains(&hash) {
+                    hashes.push(hash);
+                }
+            }
             let Some(link) = self.depot.links.get_mut(&space) else {
                 continue;
             };

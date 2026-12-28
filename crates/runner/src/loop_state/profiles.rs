@@ -14,6 +14,7 @@ impl LoopState {
         status: String,
         avatar: AvatarChange,
     ) -> Result<(), RunnerError> {
+        let new_picture = matches!(avatar, AvatarChange::Set(_));
         let avatar = match avatar {
             // Re-attach the current ref so a text-only edit never drops the picture.
             AvatarChange::Keep => engine.own_profile().and_then(|profile| profile.avatar),
@@ -32,8 +33,27 @@ impl LoopState {
                 Some(AvatarRef { hash, size, mime })
             }
         };
+        // Nothing changed: sign nothing. A new version would win over an edit made
+        // on another of our devices that this one has not seen yet (every launch
+        // pushes the app's settings), so only a real change may bump it.
+        if engine.own_profile().is_some_and(|current| {
+            current.display_name == display_name
+                && current.color == color
+                && current.status == status
+                && current.avatar == avatar
+        }) {
+            return Ok(());
+        }
         let step = engine.set_profile(&display_name, &color, &status, avatar, now_ms())?;
         self.drain(step).await;
+        // Members who are offline now get the picture from each relay's file
+        // buffer (R19).
+        if let Some(avatar) = avatar.as_ref().filter(|_| new_picture) {
+            let file = super::avatars::avatar_file(avatar);
+            for space in engine.active_spaces() {
+                self.depot_media_upload(&space, &file);
+            }
+        }
         Ok(())
     }
 
@@ -124,39 +144,6 @@ impl LoopState {
             .filter(|space| engine.is_member(space, identity))
             .collect();
         first_learned_peer(&member_spaces, &self.sync.catch_up_peers)
-    }
-
-    /// For every peer `ProfileUpdated` in `step` (a record accepted off the wire),
-    /// fetch its avatar bytes from a resolvable provider IF we hold the ref but not
-    /// the image. The in-space announce rail caches the ref WITHOUT fetching bytes
-    /// (see [`Engine::fetch_avatar_if_missing`]), so this is what makes a peer's
-    /// avatar appear without an explicit click. Dispatches only the resulting
-    /// blob-fetch effects — no events, no recursion (the result rejoins via the
-    /// internal space and emits `AvatarUpdated`). Fetches at most once per unheld
-    /// avatar (`available_avatars` gates re-announces).
-    pub(crate) fn auto_fetch_avatars<S: RunnerStore>(
-        &mut self,
-        engine: &mut Engine<S>,
-        step: &EngineStep,
-    ) {
-        let identities: Vec<IdentityId> = step
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                EngineEvent::ProfileUpdated { identity, .. } => Some(identity.clone()),
-                _ => None,
-            })
-            .collect();
-        for identity in identities {
-            if let Some(peer) = self.resolve_provider(engine, &identity) {
-                let step = engine.fetch_avatar_if_missing(&identity, encode_peer(&peer));
-                for effect in step.effects {
-                    if let Effect::Profile(effect) = effect {
-                        self.dispatch_profile_effect(effect);
-                    }
-                }
-            }
-        }
     }
 
     /// The on-disk path our own normalized avatar bytes for `hash` are persisted at,
