@@ -92,29 +92,29 @@ Program.
    `--release` matters: the post-quantum crypto is slow in a debug build. The app's log
    prints in this terminal; keep it open while you test.
 
-   **iOS 27 SDK (Xcode 27): the app does not launch yet.** UIKit now refuses to start an app
-   built with the iOS 27 SDK that does not use the scene life cycle, and the windowing
-   library under Dioxus (tao 0.34) has none: the app stops at once with `SIGTRAP` in
-   `_UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption`. Until tao adopts scenes,
-   build with `dx build --platform ios --device --release`, then mark the binary as built
-   with the iOS 26 SDK, re-sign it with the same identity and entitlements, and install it
-   (the check applies only to apps built with the new SDK):
+   **Use `dx build`, then `scripts/ios/finish-app.sh`.** `dx serve` alone gives an app with
+   no icon that does not launch on iOS 27:
+   - dx 0.7 puts no app icon in an iOS app, so the Home Screen shows a blank one;
+   - UIKit refuses to start an app built with the iOS 27 SDK that does not use the scene
+     life cycle, and the windowing library under Dioxus (tao 0.34) has none: the app stops
+     at once with `SIGTRAP` in `_UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption`.
+
+   The script adds the Harmony icon (an asset catalog compiled from
+   `crates/app/assets/icon-ios-1024.png`), marks the binary as built with the iOS 26 SDK
+   (the check applies only to apps built with the new SDK), signs it again with the same
+   identity and entitlements, and installs it:
 
    ```sh
-   APP=../../target/dx/harmony/release/ios/Harmony.app
-   codesign -d --entitlements - --xml "$APP" > /tmp/harmony-ent.plist
-   ID=$(codesign -dvv "$APP" 2>&1 | sed -n 's/^Authority=//p' | head -1)
-   vtool -set-build-version ios 17.0 26.0 -replace -output "$APP/harmony.new" "$APP/harmony"
-   mv "$APP/harmony.new" "$APP/harmony"
-   codesign --force --sign "$ID" --entitlements /tmp/harmony-ent.plist --generate-entitlement-der "$APP"
+   dx build --platform ios --device --release
+   cd ../..
    xcrun devicectl list devices                       # the phone's identifier
-   xcrun devicectl device install app --device <identifier> "$APP"
+   scripts/ios/finish-app.sh <identifier>
    xcrun devicectl device process launch --device <identifier> --console chat.harmony.app
    ```
 
-   The last command shows the app's log. This is a stopgap for the trial; App Store
-   uploads will need the iOS 27 SDK from April 2027, so scene support in tao (or a
-   scene delegate of our own) is the real fix.
+   The last command shows the app's log; the phone must be unlocked. The SDK relabel is a
+   stopgap for the trial: App Store uploads will need the iOS 27 SDK from April 2027, so
+   scene support in tao (or a scene delegate of our own) is the real fix.
 
 ## The trial checklist
 

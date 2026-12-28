@@ -8,6 +8,8 @@ Outputs (into the directory given as argv[1]):
   icon-<n>.png      full-tile PNGs (Linux hicolor sizes + the window icon)
   icon.ico          Windows exe/installer icon (16..256, each size drawn at that size)
   icon.icns         macOS bundle icon (16..1024, inset, each size drawn at that size)
+  icon-ios.svg      iPhone master: the square, full-bleed tile (iOS rounds the corners itself)
+  icon-ios-1024.png iPhone icon, opaque, no alpha (scripts/ios/finish-app.sh puts it in the app)
 Sizes up to 32 px use a "small" drawing (bigger dots, heavier links) so they stay legible.
 Rasterised with Chromium through Playwright, so it needs Python 3 with Pillow, and Node with the
 `playwright` package and its Chromium. Run from the repository root:
@@ -19,8 +21,9 @@ from PIL import Image
 
 DOTS = ["#fbbf24", "#fb923c", "#34d399", "#38bdf8", "#a78bfa", "#fb7185"]  # clockwise from top
 
-def tile(detail: str) -> str:
-    """The icon tile in a 100x100 box. detail: 'full' or 'small'."""
+def tile(detail: str, square: bool = False) -> str:
+    """The icon tile in a 100x100 box. detail: 'full' or 'small'. square: no rounded corners
+    and no rim, for iOS, which masks the corners itself and wants an opaque square."""
     small = detail == "small"
     ring, dot_r = (26, 9.5) if small else (27, 7.5)
     link_w, link_op = (3.2, ".42") if small else (1.8, ".34")
@@ -29,16 +32,20 @@ def tile(detail: str) -> str:
     links = "".join(f'<line x1="{a[0]:.2f}" y1="{a[1]:.2f}" x2="{b[0]:.2f}" y2="{b[1]:.2f}"/>'
                     for i, a in enumerate(pts) for b in pts[i + 1:])
     dots = "".join(f'<circle cx="{x:.2f}" cy="{y:.2f}" r="{dot_r}" fill="{c}"/>' for (x, y), c in zip(pts, DOTS))
-    edge = "" if small else ('<rect x=".4" y=".4" width="99.2" height="99.2" rx="22" fill="none" '
+    edge = "" if small or square else ('<rect x=".4" y=".4" width="99.2" height="99.2" rx="22" fill="none" '
                              'stroke="#ffffff" stroke-opacity=".14" stroke-width=".8"/>')
     return ('<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
             '<stop offset="0" stop-color="#232326"/><stop offset="1" stop-color="#0a0a0b"/></linearGradient>'
-            '<rect width="100" height="100" rx="22.4" fill="url(#bg)"/>' + edge +
+            f'<rect width="100" height="100" rx="{0 if square else 22.4}" fill="url(#bg)"/>' + edge +
             f'<g stroke="#ffffff" stroke-opacity="{link_op}" stroke-width="{link_w}">{links}</g>{dots}')
 
 def svg_full(detail="full", px=1024) -> str:
     return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="{px}" height="{px}">'
             f'<defs/>{tile(detail)}</svg>')
+
+def svg_ios(px=1024) -> str:
+    return (f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="{px}" height="{px}">'
+            f'<defs/>{tile("full", square=True)}</svg>')
 
 def svg_macos(detail="full", px=1024) -> str:
     # Apple's macOS icon grid: a 824x824 tile centred in a 1024 canvas, with a soft drop shadow.
@@ -103,6 +110,7 @@ def main(out):
     detail = lambda px: "small" if px <= 32 else "full"
     open(os.path.join(out, "icon.svg"), "w").write(svg_full() + "\n")
     open(os.path.join(out, "icon-macos.svg"), "w").write(svg_macos() + "\n")
+    open(os.path.join(out, "icon-ios.svg"), "w").write(svg_ios() + "\n")
     png_sizes = [32, 48, 64, 128, 256, 512, 1024]
     ico_sizes = [16, 24, 32, 48, 64, 128, 256]
     mac_sizes = sorted({px for _, px in ICNS_TYPES})
@@ -110,10 +118,12 @@ def main(out):
         full_px = sorted(set(png_sizes + ico_sizes))
         full = dict(zip(full_px, render([(svg_full(detail(px)), px) for px in full_px], tmp)))
         mac = dict(zip(mac_sizes, render([(svg_macos(detail(px)), px) for px in mac_sizes], tmp)))
+        ios = render([(svg_ios(), 1024)], tmp)[0]
     for px in png_sizes:
         full[px].save(os.path.join(out, f"icon-{px}.png"), "PNG", optimize=True)
     open(os.path.join(out, "icon.ico"), "wb").write(ico_bytes([full[px] for px in ico_sizes]))
     open(os.path.join(out, "icon.icns"), "wb").write(icns_bytes(mac))
+    ios.convert("RGB").save(os.path.join(out, "icon-ios-1024.png"), "PNG", optimize=True)
     print("wrote", sorted(os.listdir(out)))
 
 if __name__ == "__main__":
