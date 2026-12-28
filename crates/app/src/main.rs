@@ -29,6 +29,7 @@ mod connstr;
 mod custom_emoji;
 mod direct;
 mod discover;
+mod drop_hold;
 mod endpoint_key;
 mod feed;
 mod icons;
@@ -5362,7 +5363,15 @@ fn Feed() -> Element {
                     return;
                 }
                 e.prevent_default();
-                if !e.files().is_empty() && !*drop_hover.peek() {
+                let files = e.files();
+                if files.is_empty() {
+                    return;
+                }
+                // A file that its source deletes when the drag ends (a macOS
+                // screenshot thumbnail) is held now, while it still exists.
+                let paths: Vec<_> = files.iter().map(|f| f.path()).collect();
+                drop_hold::hold(&paths);
+                if !*drop_hover.peek() {
                     drop_hover.set(true);
                 }
             },
