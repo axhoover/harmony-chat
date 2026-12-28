@@ -231,23 +231,68 @@ pub(crate) fn take_in_drop(ui: Ui, key: (SpaceId, ChannelId), files: Vec<dioxus:
             format!("One message can carry up to {MAX_POST_ATTACHMENTS} files."),
         );
     }
+    // Claim the copies held during the drag now, before a next drag lets them go.
+    let held: Vec<_> = files
+        .iter()
+        .map(|file| crate::drop_hold::take(&file.path()))
+        .collect();
     // Detached from any component, so a channel switch mid-read cannot cancel it.
     dioxus::core::spawn_forever(async move {
-        for file in files.into_iter().take(fit) {
-            let name = file.name();
-            if file.size() > MAX_FILE_BYTES {
-                show_notice(ui, too_large_notice(&name, file.size()));
+        for (i, (file, copy)) in files.into_iter().zip(held).enumerate() {
+            if i >= fit {
+                if let Some(copy) = copy {
+                    crate::drop_hold::release(&copy);
+                }
                 continue;
             }
-            match file.read_bytes().await {
-                Ok(bytes) => take_in(ui, key.clone(), name, bytes.to_vec()).await,
-                Err(e) => {
+            let name = file.name();
+            let read = match &copy {
+                // The copy held while the file was dragged over the chat: its source
+                // may have deleted the original as the drag ended.
+                Some(copy) => read_held(copy.clone()).await,
+                None if file.size() > MAX_FILE_BYTES => Err(ReadError::TooLarge(file.size())),
+                None => file
+                    .read_bytes()
+                    .await
+                    .map(|b| b.to_vec())
+                    .map_err(|e| ReadError::Io(e.to_string())),
+            };
+            if let Some(copy) = copy {
+                crate::drop_hold::release(&copy);
+            }
+            match read {
+                Ok(bytes) => take_in(ui, key.clone(), name, bytes).await,
+                Err(ReadError::TooLarge(len)) => show_notice(ui, too_large_notice(&name, len)),
+                Err(ReadError::Io(e)) => {
                     tracing::warn!("reading a dropped file failed: {e}");
                     show_notice(ui, format!("Couldn't read “{name}”."));
                 }
             }
         }
     });
+}
+
+/// Why a dropped file could not be read.
+enum ReadError {
+    /// Over [`MAX_FILE_BYTES`] (its size), so not read at all.
+    TooLarge(u64),
+    Io(String),
+}
+
+/// Read a held copy of a dropped file off the UI thread, refusing one over the cap
+/// before reading it.
+async fn read_held(copy: std::path::PathBuf) -> Result<Vec<u8>, ReadError> {
+    let read = tokio::task::spawn_blocking(move || {
+        let len = std::fs::metadata(&copy)
+            .map_err(|e| ReadError::Io(e.to_string()))?
+            .len();
+        if len > MAX_FILE_BYTES {
+            return Err(ReadError::TooLarge(len));
+        }
+        std::fs::read(&copy).map_err(|e| ReadError::Io(e.to_string()))
+    })
+    .await;
+    read.unwrap_or_else(|e| Err(ReadError::Io(e.to_string())))
 }
 
 /// One pasted file as the paste listener posts it.
