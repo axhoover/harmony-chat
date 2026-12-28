@@ -15,6 +15,7 @@ model"). CI runs the model checker on every PR (`.github/workflows/ci.yml`, job 
 Status (2026-12-25): rules R1, R2 (per device, implicit), R4 and R6 are built; decisions D1
 to D6 are adopted (Alex, 2026-12-24) and D1, D2 and D6 are built; the rest are listed under
 [Adopted, not yet built](#adopted-not-yet-built). 2026-12-26: R18 (healing a split) is built.
+2026-12-28: R19 (profiles are the account's: pictures level-triggered) is built.
 
 ## 1. System model and notation
 
@@ -110,10 +111,10 @@ missed in every configuration where the data comes by another.
 | Call ops | author account | as chat ops, never in a bundle | newest op per author; ONE device of an account is in a call of a space (R8) | **fixed** (L5) |
 | Role assignments | Manage roles, judged per epoch | commits (space context) | the context of the agreed epoch; an account's roles go in the commit that removes its last leaf (R9) | **fixed** (L3) |
 | Private-channel membership | the private channel's members, under its own roles | commits of the private channel | follows the parent named in its agreed context (R10) | **fixed** (L9) |
-| Profile record | any device of the account, signed | gossip, peer buffer, relay folder, profile pull | max of (version, H(record)) (R6) | **fixed** (F6) |
+| Profile record | any device of the account, signed | gossip, peer buffer, relay folder, profile pull | max of (version, H(record)) (R6); a device signs a new version only for an edit, and its settings follow the record (R19) | **fixed** (F6, L18) |
 | Account record | account root | gossip, peer buffer, link | KERI log merge; a fork raises `AccountForked` | not examined in depth |
 | File bytes, custom emoji images | sender serves, any holder re-serves | blob fetch, relay file buffer | content-addressed; the download reconciler (R1) | **fixed** (F1) |
-| Avatar bytes | the account | blob fetch | content-addressed; fetched on profile arrival | edge-triggered still (R1 to cover it next) |
+| Avatar bytes | the account | blob fetch, relay file buffer | content-addressed; the picture reconciler (R19): every cached profile's picture, our own included, until held | **fixed** (L18) |
 | Space icon | Manage space | blob fetch, relay file buffer | content-addressed; level-triggered with retries | sound |
 | Member state: presence, status, screen share, protocol | each device | signal lane | per device, newest `sent_ms`; account view is a join (R4) | **fixed** (F4) |
 | Typing, watching | each device | signal lane | per beat / per device | sound |
@@ -137,7 +138,7 @@ The same op can arrive by seven carriers. A follow-up that is driven from the lo
 | Download a file or custom emoji image | `loop_state/file_wants.rs`: every step's `MessageReceived` (all carriers pass `drain`; the bundle path notes its files before it drops the per-message events), plus a full rescan at start, on `SpaceJoined` / `HistoryShared`, and every 10 minutes | any carrier |
 | Download from the relay file buffer | `pump_depot_media`, scans live messages | any carrier |
 | Fetch a space icon | `pump_space_icons`, from the agreed context | any carrier |
-| Fetch avatar bytes | `auto_fetch_avatars` on gossip and catch-up steps | gossip, catch-up only |
+| Fetch avatar bytes (R19) | `loop_state/avatars.rs`: every 5 s (at once after a `ProfileUpdated` from any step), the picture of every cached profile, ours included, not held; one provider per try (the relay's file buffer, else each learned peer of the account's spaces in turn), 20 s doubling to 10 min | any carrier of the record |
 | Reply with our own beat | `reply_to_new_presence` on gossip; heartbeat | gossip, heartbeat |
 | Join or leave a space the person joined or left on another device | `loop_state/linked_spaces.rs`: the fold of the note to self, at start, every 15 s, and at once when a personal entry lands | any carrier of the note to self |
 | Rejoin the other half of an overlay after a network break | `loop_state/overlay_redial.rs`: while another device of a space has sent no acknowledgement for 2.5 minutes (`Engine::quiet_devices`; presence stays online 11 minutes), ask the overlay to join up to 3 remembered members that are not neighbours, then ask for catch-up; first try after 30 s, then doubling to 10 minutes, ±25 % jitter, reset once everyone is heard | gossip overlay, catch-up |
@@ -228,6 +229,7 @@ adds it here and checks every obligation against it.
 | L14 | Members re-announced their profile and account record only when a new ACCOUNT joined a space, so a new device of a member account never learned the others' names (GUI test 2026-12-26) | P6 | announce marks keyed by device | **fixed** |
 | L15 | Quitting during a call logged no leave, and the app folded call ops in arrival order and evicted people on presence, so devices disagreed on who was in a call and a restart showed nobody (GUI test 2026-12-26) | P4 | R8 (a quit leaves the call; the app shows the model's rooms less members known to be offline) | **fixed** |
 | L16 | The app showed "Sending…" on every device of the author's account, so a post sent from one device stayed "Sending…" forever on the others (GUI test 2026-12-26) | P9 | marks only for ops this device sent (`EngineEvent::SentFromHere`) | **fixed** |
+| L18 | A profile picture was fetched once, when its record first arrived (gossip or catch-up only), from the first learned peer of a shared space: if that one try failed, the record came through the relay folder, or the device restarted without the bytes, the picture never came. A linked phone showed initials for its own account (Alex, 2026-12-28). And every launch signed the device's own settings as a NEW profile version, so a linked device that started later replaced the account's about line and colour with its defaults | P5, P6 | R19 | **fixed** |
 | L17 | After a network partition healed, two halves of a space that each kept a gossip neighbour never met again (gossip looks for peers only with none left): no message, beat or commit crossed until someone restarted (GUI test 2026-12-26) | P1, P3 | rejoin remembered members when a device's acknowledgements stop, with backoff and jitter (`IrohTransport::rejoin_space_peers`) | **fixed** |
 
 ### Rules in force
@@ -483,7 +485,20 @@ adds it here and checks every obligation against it.
   no nonce is reused). The TLA+ `Commits` module checks that switching converges
   (`MCCommits_heal`); `tests/fork.rs` and the simulator's directed and seeded runs check
   the engine.
-
+- **R19 Profiles are the account's (L18, 2026-12-28).** A profile picture is wanted while a
+  cached profile names it, OUR OWN included (it may have been set on another of our
+  devices), whatever carried the record: the runner's picture reconciler
+  (`loop_state/avatars.rs`) fetches each one we do not hold from one provider per try,
+  with a growing pause (20 s, doubling, at most 10 min): the space relay's file buffer if
+  it holds it, else each learned peer of every space the account is in, in turn. Any
+  holder serves it (content-addressed, size-bounded, verified by hash). A picture set on
+  a device is put in each of its spaces' relay file buffers, and the buffer counts the
+  pictures of a space's members as referenced by it (`Engine::member_avatar_hashes`). A
+  device signs a new profile version only for an actual change (the runner ignores a set
+  that changes nothing), and the app takes the account's record into its local settings
+  at launch and whenever a newer one arrives (`app/src/own_profile.rs`), so a launch never
+  replaces what another device set. The level-triggered half is the rule the `Blobs`
+  module checks.
 
 ## 7. The TLA+ model
 

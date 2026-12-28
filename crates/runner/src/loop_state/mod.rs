@@ -49,6 +49,7 @@ use harmony_transport::{
 use crate::*;
 
 pub(crate) mod admission;
+pub(crate) mod avatars;
 pub(crate) mod call;
 pub(crate) mod deletion_query;
 pub(crate) mod depot;
@@ -131,6 +132,8 @@ pub(crate) struct LoopState {
     pub(crate) depot: depot::DepotState,
     /// Space icons: our fetch tries for the pictures we do not hold yet.
     pub(crate) space_icons: space_icons::SpaceIconState,
+    /// Profile pictures (ours from another device too) we do not hold yet (R19).
+    pub(crate) avatars: avatars::AvatarWantState,
     /// The download reconciler: files we want and our tries at them.
     pub(crate) file_wants: file_wants::FileWantState,
     /// Direct conversations: which spaces are conversations, and their effects
@@ -879,9 +882,6 @@ impl LoopState {
         let hint = IdentityId(frame.sender);
         match engine.handle_inbound(&frame.space, &hint, &frame.bytes, now_ms()) {
             Ok(step) => {
-                // An in-space profile announce caches the avatar ref but does not
-                // fetch bytes; pull them now so the avatar appears without a click.
-                self.auto_fetch_avatars(engine, &step);
                 // A peer that just came online (via a beat OR a fresh message) should
                 // learn us back: reply with our own beat (debounced).
                 self.reply_to_new_presence(engine, &step).await;
@@ -1017,9 +1017,6 @@ impl LoopState {
                 );
                 match engine.apply_catch_up(&space, &frame, now_ms()) {
                     Ok(applied) => {
-                        // A replayed batch may carry profile announces; fetch their
-                        // avatars too (the ref-only announce never pulls bytes).
-                        self.auto_fetch_avatars(engine, &applied.step);
                         self.drain(applied.step).await;
                         // The responder has more: pull the next window from it.
                         if let Some(request) = applied.follow_up {
@@ -1139,6 +1136,7 @@ impl LoopState {
                 // Just this hash: a full recompute decodes the whole message log.
                 self.transport.protect_blob(hash);
                 self.space_icon_fetched(hash);
+                self.avatar_fetched(engine, hash).await;
                 self.file_fetch_ended(hash, true);
                 let step = engine.on_file_fetched(hash);
                 self.drain(step).await;
@@ -1241,6 +1239,10 @@ impl LoopState {
         if let Some(wanted) = self.space_icons_due(engine) {
             self.pump_space_icons(wanted).await;
         }
+        // Profile pictures of cached profiles, ours included, not held (R19).
+        if let Some(wanted) = self.avatars_due(engine) {
+            self.pump_avatars(engine, wanted).await;
+        }
         // Files a live message references that we do not hold (rule R1).
         self.pump_file_wants(engine).await;
         // Joins through the relay folder (docs/relay.md §8): a pending join looks
@@ -1322,6 +1324,7 @@ impl LoopState {
         self.direct.note_events(&step.events);
         // Every carrier's messages pass here: collect the files they reference.
         self.note_wanted_files(&step.events);
+        self.note_profile_updates(&step.events);
         for event in &step.events {
             match event {
                 // A conversation has no overlay to catch up on: what it missed

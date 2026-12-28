@@ -42,6 +42,7 @@ mod msg_menu;
 mod nav;
 mod notify;
 mod onboarding;
+mod own_profile;
 mod paths;
 mod private_channels;
 mod profile;
@@ -1072,25 +1073,31 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
         }
     }
 
-    // Push our own profile from the local UI settings: this persists + announces
-    // it to every joined space so peers learn our chosen name/colour/status.
-    // `None` KEEPS any existing avatar (a restart/auto-push must not drop the
-    // picture). The resulting ProfileUpdated for ourselves folds back through the loop.
+    // Our profile is the ACCOUNT's (R19): take its current record into the local
+    // settings, so a launch never replaces what another of our devices set with
+    // this device's settings. Only with no record yet on the account's only
+    // device (a new account) do we push the settings to create one; a linked
+    // device waits for its siblings' record. `None` keeps any picture.
     {
-        let settings = ui.settings.peek().clone();
-        let name = local_display_name(&settings, &session.username);
-        if let Err(e) = session
-            .handle
-            .set_own_profile(
-                name,
-                settings.status.clone(),
-                settings.message_color.clone(),
-                None,
-            )
-            .await
+        if !own_profile::follow(ui, &session.handle, &session.me, &session.username).await
+            && own_profile::should_create(&session.handle).await
         {
-            tracing::warn!("initial set_own_profile failed: {e}");
+            let settings = ui.settings.peek().clone();
+            let name = local_display_name(&settings, &session.username);
+            if let Err(e) = session
+                .handle
+                .set_own_profile(
+                    name,
+                    settings.status.clone(),
+                    settings.message_color.clone(),
+                    None,
+                )
+                .await
+            {
+                tracing::warn!("initial set_own_profile failed: {e}");
+            }
         }
+        let settings = ui.settings.peek().clone();
         // Seed our MANUAL presence status (Active/Away/Dnd + custom) the same way, so a
         // restart re-broadcasts the choice and peers colour our dot accordingly. Distinct
         // from the profile bio above. A no-op-ish push when it is the default Active/empty.
@@ -1545,6 +1552,10 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 // Meeting an account can settle a verified mark another of our
                 // devices made (R17).
                 settings_sync::reapply_verified(ui, &session.handle, &identity).await;
+                // Our account's profile, changed on another of our devices (R19).
+                if identity == session.me {
+                    own_profile::follow(ui, &session.handle, &session.me, &session.username).await;
+                }
                 // Rebuild the full display-only view (which folds in any held avatar
                 // bytes) rather than trust the event's text fields alone, so a
                 // name/colour edit never drops a previously-rendered avatar.

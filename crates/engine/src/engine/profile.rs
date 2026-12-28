@@ -287,6 +287,53 @@ impl<S: EngineStore> Engine<S> {
         step
     }
 
+    /// Every profile picture this device should hold: the avatar of each cached
+    /// profile, OUR OWN included (it may have been set on another of our devices,
+    /// whose bytes this device has never seen). The host's avatar reconciler
+    /// drives this set to "held" whatever carried the record (sync model rule
+    /// R19): a record is cached once, so a fetch hung off its arrival is lost for
+    /// good when that one try fails.
+    pub fn avatar_wants(&self) -> Vec<(IdentityId, AvatarRef)> {
+        self.profiles()
+            .into_iter()
+            .filter_map(|record| {
+                let avatar = record.avatar?;
+                // A cached record passed `validate` on accept; check again so a
+                // ref over the cap is never fetched.
+                (avatar.size <= harmony_core_types::MAX_AVATAR_BYTES)
+                    .then_some((record.identity, avatar))
+            })
+            .collect()
+    }
+
+    /// The avatar hashes of every account seated in `space` (from the profiles
+    /// we hold). The relay's file buffer treats them as referenced by the space,
+    /// so a member's picture can travel through the space's relay like a file.
+    pub fn member_avatar_hashes(&self, space: &SpaceId) -> Vec<[u8; 32]> {
+        self.avatar_wants()
+            .into_iter()
+            .filter(|(identity, _)| self.is_member(space, identity))
+            .map(|(_, avatar)| avatar.hash)
+            .collect()
+    }
+
+    /// The bytes of avatar `hash` are now in the host's blob store (fetched and
+    /// verified by hash there). Marks it available and emits
+    /// [`EngineEvent::AvatarUpdated`] for every account whose cached record
+    /// names it, our own included, so the UI swaps initials for the picture.
+    pub fn on_avatar_stored(&mut self, hash: [u8; 32]) -> EngineStep {
+        let mut step = EngineStep::default();
+        self.available_avatars.insert(hash);
+        for (identity, avatar) in self.avatar_wants() {
+            if avatar.hash == hash {
+                self.avatar_owners.insert(hash, identity.clone());
+                step.events
+                    .push(EngineEvent::AvatarUpdated { identity, hash });
+            }
+        }
+        step
+    }
+
     /// A blob fetch for an avatar failed (provider unreachable, unknown hash, length
     /// mismatch at the transport). Surfaces a diagnostic; no state change. The host
     /// MAY retry via [`Self::refresh_profile`]; the engine never auto-retries.
