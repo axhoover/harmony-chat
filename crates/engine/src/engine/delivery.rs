@@ -581,6 +581,18 @@ impl<S: EngineStore> Engine<S> {
         )
     }
 
+    /// A member switched post history sharing off in `space`
+    /// (`PolicyChange::ShareHistory(false)`, sticky): newcomers get no posts from
+    /// before they joined.
+    pub(super) fn history_withheld(&self, space: &SpaceId) -> Result<bool, EngineError> {
+        Ok(self.store.space_meta(space)?.iter().any(|m| {
+            matches!(
+                m.content,
+                Content::Policy(harmony_core_types::PolicyChange::ShareHistory(false))
+            ) && m.content.validate().is_ok()
+        }))
+    }
+
     /// For the ops we sent in `space`: fire "received" when another device
     /// first holds one, stop tracking it once every device that needs it holds
     /// it, and resend it when a device's acknowledgement made well after the
@@ -601,8 +613,25 @@ impl<S: EngineStore> Engine<S> {
         let others: Vec<DeviceId> = roster.into_iter().filter(|d| *d != me).collect();
         let d = self.delivery_mut(space)?;
         let review = if d.full_review { Review::All } else { review };
-        let plan = review_plan(d, me, &others, now_ms, &review);
+        let mut plan = review_plan(d, me, &others, now_ms, &review);
         d.full_review = false;
+        // A resend goes to every current member under the current epoch. With post
+        // history switched off, an op sent before some device was seated must not
+        // reach that newcomer this way (the bundle withholds it, and repair, R16,
+        // refuses it): it is not resent once such a device is in the roster.
+        if !plan.resend.is_empty() && self.history_withheld(space)? {
+            let seated = self.all_seated_since(space)?;
+            if let Some(d) = self.delivery.get(space) {
+                plan.resend.retain(|seq| {
+                    d.out
+                        .sent
+                        .get(seq)
+                        .zip(seated)
+                        .is_some_and(|(op, seated)| op.epoch >= seated)
+                });
+            }
+        }
+        let d = self.delivery_mut(space)?;
         if matches!(review, Review::All | Review::Clock) {
             d.reviewed_ms = Some(now_ms);
         }

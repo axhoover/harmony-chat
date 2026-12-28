@@ -749,3 +749,40 @@ fn a_device_whose_acknowledgements_stop_counts_as_quiet() {
         .quiet_devices(&space(), 4_000, 150_000)
         .contains(&bob_device));
 }
+
+/// Security review of v0.3.3 (D4 resend): with post history switched off, a
+/// newcomer must not read posts sent before it joined. A resend goes to the
+/// whole space under the CURRENT epoch, so Alice resending a post Bob missed
+/// before Carol joined would hand it to Carol too. The resend waits instead
+/// (repair, R16, already refuses the same ops for the same reason).
+#[test]
+fn a_resend_does_not_show_a_newcomer_posts_from_before_it_joined() {
+    use harmony_core_types::PolicyChange;
+    let (mut alice, mut bob, mut carol) = trio_with(|alice, bob| {
+        let a = alice.id.clone();
+        let off = alice
+            .engine
+            .send_op(
+                &space(),
+                Content::Policy(PolicyChange::ShareHistory(false)),
+                None,
+                1_040,
+            )
+            .unwrap();
+        deliver(&off, bob, &a, 1_040);
+        // Bob never gets this one.
+        alice
+            .engine
+            .send_op(&space(), post("before carol"), None, 1_050)
+            .unwrap();
+    });
+    let (a, b) = (alice.id.clone(), bob.id.clone());
+    // A minute on, Bob's acknowledgement still lacks it.
+    let ack = bob.engine.tick(70_000).unwrap();
+    let read = deliver(&ack, &mut alice, &b, 70_000);
+    deliver(&read, &mut carol, &a, 70_000);
+    assert!(
+        !has_post(&carol, "before carol"),
+        "Carol joined with history off and must not read Alice's older post"
+    );
+}
