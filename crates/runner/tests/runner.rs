@@ -4541,6 +4541,180 @@ async fn a_linked_device_gets_the_files_its_sibling_sends() {
     laptop.handle.shutdown().await;
 }
 
+/// Poll `h` until it holds the picture of `who`'s profile (the view carries an
+/// avatar only when its bytes are held locally).
+async fn wait_profile_picture(h: &RunnerHandle, who: &IdentityId, what: &str) -> [u8; 32] {
+    timeout(T, async {
+        loop {
+            if let Ok(Some(view)) = h.profile_view(who.clone()).await {
+                if let Some(image) = view.avatar {
+                    return image.hash;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out: {what}"))
+}
+
+/// Sync rule R19: a device that holds a member's profile but not its picture
+/// fetches the picture by itself, with no new profile to set it off. The bug: the
+/// picture was fetched once, when the record first arrived, so after a restart
+/// (or one failed try) the person showed initials forever (Alex's phone showed
+/// no picture for the account it was linked to).
+#[tokio::test]
+async fn a_profile_picture_missing_after_a_restart_downloads_by_itself() {
+    init_tracing();
+    let a = spawn_peer("alice").await;
+    let b = spawn_peer("bob").await;
+    let mut b_events = b.handle.events().expect("b events");
+    let ch = space();
+    let a_addr = a.handle.local_peer_addr();
+    timeout(T, found(&a.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(T, join(&b.handle, &ch, vec![a_addr.clone()]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut b_events, "B joined", |e| is_joined(e, &ch)).await;
+
+    // Alice sets a picture; Bob learns her profile and fetches it.
+    timeout(
+        T,
+        a.handle.set_profile_with_avatar(
+            "alice".into(),
+            "#bb0000".into(),
+            "hi".into(),
+            make_test_png(64, 64, 3),
+        ),
+    )
+    .await
+    .expect("set timeout")
+    .expect("set ok");
+    let hash = wait_profile_picture(&b.handle, &a.id, "B gets Alice's picture").await;
+    drop(b_events);
+
+    // Bob restarts with an empty blob store: he keeps Alice's record, not the
+    // bytes. Alice changes nothing, so no new record will come.
+    let b = restart_peer(b).await;
+    let view = timeout(T, b.handle.profile_view(a.id.clone()))
+        .await
+        .expect("view timeout")
+        .expect("view ok")
+        .expect("Bob kept Alice's profile");
+    assert!(
+        view.avatar.is_none(),
+        "the restart lost the picture's bytes"
+    );
+    timeout(T, join(&b.handle, &ch, vec![a_addr]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+
+    // The picture comes back by itself.
+    let again = wait_profile_picture(&b.handle, &a.id, "B fetches Alice's picture again").await;
+    assert_eq!(again, hash);
+
+    a.handle.shutdown().await;
+    b.handle.shutdown().await;
+}
+
+/// Sync rule R19: a picture set on one device before another device of the
+/// account was linked shows on the new device too (it is our OWN profile there,
+/// whose bytes that device never had).
+#[tokio::test]
+async fn a_linked_device_shows_the_profile_picture_its_sibling_set() {
+    use harmony_runner::link::{open_link, NewDeviceLink};
+
+    init_tracing();
+    let laptop = spawn_peer("alice").await;
+    let ch = space();
+    timeout(T, found(&laptop.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    timeout(
+        T,
+        laptop.handle.set_profile_with_avatar(
+            "alice".into(),
+            "#bb0000".into(),
+            "from the laptop".into(),
+            make_test_png(64, 64, 5),
+        ),
+    )
+    .await
+    .expect("set timeout")
+    .expect("set ok");
+    let hash = laptop
+        .handle
+        .profile(laptop.id.clone())
+        .await
+        .expect("profile ok")
+        .and_then(|p| p.avatar)
+        .expect("the laptop's profile has a picture")
+        .hash;
+
+    let phone_link = NewDeviceLink::start(NetMode::Local, "phone".into())
+        .await
+        .expect("start link");
+    let code = phone_link.code();
+    let phone_side = tokio::spawn(phone_link.connected());
+    let request = timeout(T, open_link(NetMode::Local, &code))
+        .await
+        .expect("dial timeout")
+        .expect("dial ok");
+    let linking = phone_side.await.expect("join").expect("phone connected");
+    let receiving = tokio::spawn(linking.receive());
+    timeout(T, request.approve(&laptop.handle, Vec::new()))
+        .await
+        .expect("approve timeout")
+        .expect("approve ok");
+    let linked = receiving.await.expect("join").expect("received");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (keystore, state) = linked
+        .finish(dir.path().join("keystore.json"), PASSWORD)
+        .expect("finish keystore");
+    let mut store = RedbStore::open(dir.path().join("store.redb")).expect("store");
+    state.import_history(&mut store).expect("import");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        Arc::new(engine.keystore().attestation_signer().expect("signer")),
+    )
+    .await
+    .expect("transport");
+    let (phone, _phone_join) = Runner::spawn(engine, transport, runner_config());
+    let mut phone_events = phone.events().expect("phone events");
+    timeout(T, join(&phone, &ch, vec![state.bootstrap.clone()]))
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+    wait_for(&mut phone_events, "phone joined", |e| is_joined(e, &ch)).await;
+
+    let got =
+        wait_profile_picture(&phone, &laptop.id, "the phone shows the account's picture").await;
+    assert_eq!(got, hash);
+    let view = phone
+        .profile_view(laptop.id.clone())
+        .await
+        .expect("view ok")
+        .expect("the phone holds the account's profile");
+    assert_eq!(view.status, "from the laptop");
+
+    phone.shutdown().await;
+    laptop.handle.shutdown().await;
+}
+
 // ---------------------------------------------------------------------------
 // Voice processing (DEFERRED.md #69): echo cancellation end to end.
 // ---------------------------------------------------------------------------

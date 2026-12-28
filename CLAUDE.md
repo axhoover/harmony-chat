@@ -1266,6 +1266,10 @@ wrong (acknowledgements, downloads, commit winners) against their expected outco
   Files and custom emoji images: `runner/src/loop_state/file_wants.rs` (want set = files a
   live op references, allowed by the carrier-independent policy `auto_downloads`, not held;
   provider rotation with backoff; full rescan at start, on join, and every 10 minutes).
+  Profile pictures: `runner/src/loop_state/avatars.rs` (R19: every cached profile's picture,
+  OUR OWN included since another of our devices may have set it, until held; never hung off
+  a record's arrival). A profile is the ACCOUNT's: sign a new version only for a real edit,
+  and the app takes the account's record into its settings (`app/src/own_profile.rs`).
 - **Per device, not per account**, for anything a device does or holds: acknowledgements
   (`Signal::Ack`, per `DeviceId`), soft state (presence, status, screen share
   per device; the account view is a join), leaves, media keys. Authorship stays per account.
