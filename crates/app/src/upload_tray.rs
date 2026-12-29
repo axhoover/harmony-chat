@@ -520,7 +520,10 @@ mod tests {
     fn a_paste_reaches_a_message_box_added_after_the_listener() {
         let js = paste_listener_js();
         assert!(js.contains("document.addEventListener('paste'"));
-        assert!(!js.contains("getElementById"), "must not look the box up at install time");
+        assert!(
+            !js.contains("getElementById"),
+            "must not look the box up at install time"
+        );
         assert!(js.contains(&format!("t.id !== '{}'", crate::COMPOSER_INPUT_ID)));
         assert!(js.contains("window.__harmonyPasteSend = (msg) => dioxus.send(msg);"));
         // The channel is updated BEFORE the once-only guard returns.
