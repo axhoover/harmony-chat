@@ -797,6 +797,57 @@ mod tests {
         );
     }
 
+    /// A message line is a WRAPPING flex row (`.msg-line`), and a part that must sit
+    /// on its own row under the text says so with `flex-basis: 100%`. A `max-width`
+    /// on that same rule clamps the basis, so the part fits BESIDE short text on a
+    /// wide window. Seen on Windows: a poll card (max 440 px) sat to the right of
+    /// its question. Put the width limit on an inner element instead.
+    #[test]
+    fn a_full_row_part_of_a_message_line_has_no_max_width() {
+        let css = css();
+        let mut rest = css.as_str();
+        while let Some(open) = rest.find('{') {
+            let selector = rest[..open].rsplit(['}', ';']).next().unwrap_or("").trim();
+            let after = &rest[open + 1..];
+            let close = after.find('}').unwrap_or(after.len());
+            let block = &after[..close];
+            if block.contains('{') {
+                // An at-rule (`@media ...`): look at the rules inside it.
+                rest = after;
+                continue;
+            }
+            let decls: Vec<&str> = block.split(';').map(str::trim).collect();
+            let full_row = decls
+                .iter()
+                .any(|d| d.replace(' ', "") == "flex-basis:100%");
+            let capped = decls.iter().any(|d| d.starts_with("max-width"));
+            assert!(
+                !(full_row && capped),
+                "main.css: `{selector}` has flex-basis: 100% and a max-width; \
+                 it will sit beside the text on a wide window"
+            );
+            rest = &after[close.min(after.len())..];
+        }
+    }
+
+    /// The verified badge's SVG fills its box (`width: 100%`), so the box itself
+    /// must have a size wherever it is used. Seen on Windows: the badge beside a
+    /// direct conversation's name in the top bar had none and filled the window.
+    #[test]
+    fn the_verified_badge_has_a_size_of_its_own() {
+        let css = css();
+        let start = css
+            .find(".verified-badge {")
+            .expect("no .verified-badge rule");
+        let body = &css[start..];
+        let body = &body[..body.find('}').unwrap_or(body.len())];
+        assert!(
+            body.contains("width:") && body.contains("height:"),
+            "`.verified-badge` needs a width and a height, or a use without its own \
+             size draws the badge as big as its container"
+        );
+    }
+
     #[test]
     fn theme_contrast_meets_wcag_aa_in_every_palette() {
         check("dark", &palette("[data-theme=\"system\"] {"));

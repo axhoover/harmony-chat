@@ -4328,6 +4328,10 @@ button.mention-row { display: block; width: 100%; text-align: left; }
 .verified-badge {
   display: inline-flex;
   flex: none;
+  /* A default size: the SVG fills this box, so a use with no size of its own
+     must not draw the badge as big as its container. */
+  width: 1em;
+  height: 1em;
   color: var(--verified-text);
 }
 .verify-badge { width: 22px; height: 22px; }
@@ -5264,9 +5268,15 @@ kbd {
   color: var(--text-muted);
 }
 
-/* Poll card: one bar per option; the bar width is the option's share of voters. */
-.poll-card {
+/* Poll card: one bar per option; the bar width is the option's share of voters.
+   The row takes the whole line width so the card always sits UNDER the question
+   (a max-width on a flex-basis: 100% item clamps the basis, and the card then fits
+   beside short text on a wide window); the card inside holds the width limit. */
+.poll-row {
   flex-basis: 100%;
+  min-width: 0;
+}
+.poll-card {
   max-width: 440px;
   margin-top: 6px;
   padding: 10px;
@@ -6809,7 +6819,10 @@ html[data-platform="ios"] body { overscroll-behavior: none; }
 }
 
 .topbar-verified {
+  width: 16px;
+  height: 16px;
   margin-left: 4px;
+  align-self: center;
 }
 
 /* A request we received: in place of the composer. */
