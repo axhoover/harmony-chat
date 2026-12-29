@@ -5933,3 +5933,73 @@ async fn an_invite_made_while_another_change_settles_admits_at_once() {
     .expect("B admitted without waiting for a retry");
     shutdown_all(vec![a, b, c]).await;
 }
+
+/// The inviter quits while the invite it just handed out is still QUEUED behind
+/// another commit: after the restart the invite still lands, and a joiner with
+/// its link gets in (the link is not dead forever).
+#[tokio::test]
+async fn an_invite_queued_when_the_inviter_quits_still_works_after_a_restart() {
+    init_tracing();
+    let ch = space();
+    let a = spawn_peer_cfg("alice", engine_config_settle(3_000)).await;
+    let c = spawn_peer("carol").await;
+    let b = spawn_peer("bob").await;
+    let mut c_events = c.handle.events().expect("c events");
+    let mut b_events = b.handle.events().expect("b events");
+    found_and_join(&a, &c, &mut c_events, &ch).await;
+
+    // The first invite's commit is in flight, so the second is only queued.
+    timeout(
+        T,
+        a.handle.create_invite(ch.clone(), InviteOptions::default()),
+    )
+    .await
+    .expect("invite timeout")
+    .expect("first invite ok");
+    let seed = timeout(
+        T,
+        a.handle.create_invite(ch.clone(), InviteOptions::default()),
+    )
+    .await
+    .expect("invite timeout")
+    .expect("invite ok");
+    // Quit at once, before the queued edit could be committed.
+    let a = restart_peer_cfg(a, engine_config_settle(3_000)).await;
+    // As the app does at launch: rejoin the space's overlay.
+    timeout(T, join(&a.handle, &ch, vec![c.handle.local_peer_addr()]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+    let a_addr = a.handle.local_peer_addr();
+
+    let ticket = JoinTicket {
+        invite: Some(seed),
+        name: "Bob".into(),
+        note: String::new(),
+        relay: None,
+        topic_check: None,
+        followed: false,
+    };
+    timeout(
+        T,
+        b.handle.join_space_with(ch.clone(), vec![a_addr], ticket),
+    )
+    .await
+    .expect("join timeout")
+    .expect("join ok");
+    timeout(Duration::from_secs(40), async {
+        loop {
+            match b_events.recv().await {
+                Some(ev) if is_joined(&ev, &ch) => break,
+                Some(EngineEvent::JoinRefused { reason, .. }) => {
+                    panic!("the restarted inviter lost the invite: {reason:?}")
+                }
+                Some(_) => continue,
+                None => panic!("stream closed"),
+            }
+        }
+    })
+    .await
+    .expect("B admitted after the inviter restarted");
+    shutdown_all(vec![a, b, c]).await;
+}
