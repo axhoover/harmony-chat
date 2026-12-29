@@ -1,0 +1,61 @@
+# A Windows PREVIEW build of a pull request, for a hand test before merging (Alex has no
+# Rust toolchain on his Windows PC). Runs only on a PR labelled `windows-preview`, and on each
+# new push to such a PR. The result is a workflow artifact (a zip), never a release: nothing
+# here can reach the update feed.
+#
+# The zip holds the app folder plus `run-preview.cmd`, which starts it with its OWN data folder
+# (`HARMONY_DATA_DIR=%LOCALAPPDATA%\HarmonyPreview`), so the installed Harmony's account,
+# spaces and settings are never touched. It is not a release build (no HARMONY_RELEASE_BUILD),
+# so it never replaces itself or the installed app with an update.
+name: windows-preview
+
+on:
+  pull_request:
+    types: [labeled, synchronize]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-preview-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  DIOXUS_CLI_VERSION: "0.7.10"
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+jobs:
+  build:
+    if: contains(github.event.pull_request.labels.*.name, 'windows-preview')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@v2
+      - uses: cargo-bins/cargo-binstall@v1.29.0
+      - run: cargo binstall -y --locked dioxus-cli@${{ env.DIOXUS_CLI_VERSION }} || cargo install --locked dioxus-cli@${{ env.DIOXUS_CLI_VERSION }}
+        shell: bash
+      - run: dx build --release --platform desktop --package harmony-app
+      - name: Pack the app folder with its launcher
+        shell: bash
+        run: |
+          mapfile -t found < <(find target/dx -type f -iname 'harmony.exe' -path '*release*')
+          if [[ "${#found[@]}" -ne 1 ]]; then
+            echo "::error::Expected one release harmony.exe under target/dx, found ${#found[@]}: ${found[*]}"
+            exit 1
+          fi
+          app="$(dirname "${found[0]}")"
+          mkdir -p preview
+          cp -r "$app"/. preview/
+          printf '%s\r\n' \
+            '@echo off' \
+            'rem Harmony preview: its own data folder, so the installed Harmony is not touched.' \
+            'set "HARMONY_DATA_DIR=%LOCALAPPDATA%\HarmonyPreview"' \
+            'start "" "%~dp0harmony.exe"' > preview/run-preview.cmd
+          ls -la preview
+      - uses: actions/upload-artifact@v7
+        with:
+          name: harmony-windows-preview-pr${{ github.event.pull_request.number }}
+          path: preview/
+          retention-days: 14
