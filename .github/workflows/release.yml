@@ -384,6 +384,11 @@ jobs:
             echo "::error::The bundle says version '${bundle_version}', not '${VERSION}'."
             exit 1
           fi
+          # Without it macOS hands every call silence from the microphone and never asks.
+          if ! plutil -extract NSMicrophoneUsageDescription raw -o - "$plist" >/dev/null; then
+            echo "::error::The bundle's Info.plist has no NSMicrophoneUsageDescription ([macos.plist] in crates/app/Dioxus.toml)."
+            exit 1
+          fi
 
           mkdir dist
           ditto -c -k --keepParent "$app" "dist/Harmony-${VERSION}-macos-${ARCH}.zip"
