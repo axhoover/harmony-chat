@@ -18,9 +18,11 @@ jobs:
       # The build as on main (before the fix): only the app's sources differ.
       - run: |
           git checkout origin/main -- crates/app/src
+          python probe/harmony-win/devtools.py
           cargo build -p harmony-app --locked
           copy target\debug\harmony.exe harmony-before.exe
           git checkout HEAD -- crates/app/src
+          python probe/harmony-win/devtools.py
         shell: cmd
       - run: cargo build -p harmony-app --locked
       - run: python probe/harmony-win/drive.py "$PWD\harmony-before.exe" before
