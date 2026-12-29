@@ -285,10 +285,14 @@ impl LoopState {
                 self.tasks.spawn(async move {
                     let outcome = match transport.fetch_blob(&addr, avatar.hash, avatar.size).await
                     {
-                        Ok(bytes) => Internal::AvatarFetched {
-                            hash: avatar.hash,
-                            bytes,
-                        },
+                        Ok(bytes) => {
+                            // Kept from this moment (L19).
+                            transport.protect_blob(avatar.hash);
+                            Internal::AvatarFetched {
+                                hash: avatar.hash,
+                                bytes,
+                            }
+                        }
                         Err(e) => Internal::AvatarFetchFailed {
                             hash: avatar.hash,
                             reason: e.to_string(),
