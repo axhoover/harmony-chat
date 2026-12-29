@@ -88,6 +88,18 @@ $res = [Drv]::Drag($png, 50, $r.B - 40, $dx - 100, $dy + 50)
 "dodragdrop2=$res"
 Start-Sleep 3
 [Drv]::Shot("$PWD\shot2.png")
+"--- again with the debounced overlay"
+Stop-Process -Id $p.Id -ErrorAction SilentlyContinue
+Start-Sleep 2
+"=== run 2 (PROBE_DEBOUNCE)" | Add-Content $log
+$env:PROBE_DEBOUNCE = "1"
+$p = Start-Process -FilePath $args[0] -PassThru
+Start-Sleep 20
+$p.Refresh(); $h = $p.MainWindowHandle
+[void][Drv]::SetForegroundWindow($h); Start-Sleep 1
+$res = [Drv]::Drag($png, 50, $r.B - 40, $dx, $dy)
+"dodragdrop3=$res"
+Start-Sleep 3
 "--- probe.log"
 Get-Content $log
 Stop-Process -Id $p.Id -ErrorAction SilentlyContinue
