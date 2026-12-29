@@ -376,8 +376,13 @@ P-frames, so a human MUST run this):**
    mostly-static screen (compare call-stats bytes/s while idle vs. while scrolling) — the whole point.
 6. **Self-feedback:** A's own tile rings (speaking indicator) when A talks — confirms the mic is
    live, even with no remote peer.
-7. **Watcher controls:** on B, hover A's video → **Expand** blows it up and hides the other
-   tiles (Minimize returns); **double-click** the video for true OS fullscreen.
+7. **Watcher controls (call stage):** on B, opening the voice channel shows the black call STAGE
+   with A's share in focus at its own aspect (an ultrawide share is letterboxed, never stretched)
+   and the other tiles in a strip below (hideable); the layout button switches to the grid. The
+   channel's chat is a closed side panel (badge for new posts). **Full screen** (button or
+   double-click) covers the WHOLE monitor, controls fade after ~2.5 s, Esc leaves. Opening a text
+   channel during the call shows a draggable MINI PLAYER that snaps to a corner and remembers it;
+   the picture keeps playing through every switch (no wait for a keyframe).
 8. **Stop:** press **Stop sharing** (crossed-out monitor icon) on A; A's tile on B reverts to the avatar AT ONCE (the
    explicit stop signal, #85a; it falls back to the ~2 s idle-timeout only if that signal is lost).
    A's own self-preview tile also clears at once.
@@ -1396,11 +1401,13 @@ MUST preserve:
     (`speaking_next`, ~500 RMS threshold + ~250 ms silent-hold) flips a per-sender state and the
     RUNNER emits `EngineEvent::SpeakingChanged { space, identity, speaking }` ONLY on a flip
     (never per tick — a per-tick event would flood the UI channel). The engine never sees PCM.
-  The GUI's `CallView` lists the call's participants as a REUSABLE `Participant` component
-  (avatar + name, a speaking ring, per-user volume slider / self mic-mute, and a small per-tile
-  PING). `Participant` is explicitly the SCAFFOLD the later video milestone extends: a video
-  surface slots into its media area and the container becomes a grid — the prop shape does not
-  change.
+  The GUI's call STAGE (`crates/app/src/stage.rs`, Discord-style) shows the call in the main
+  area when its voice channel is open: one `StageTile` per participant (avatar or share video,
+  name, speaking ring, LIVE, a small PING; volume via the member menu), a focus layout (the
+  share at its own aspect, others in a strip) or a grid, a control bar, and the channel's chat
+  as a closed side panel. In another channel the SAME component turns into a mini player, and
+  full screen is the same component covering the window: only CSS classes change, so a share's
+  `<video>` element is never recreated (a new one would wait ~2 s for the next keyframe).
 - **Per-participant call PING is read FREE off the media connection's RTT — call-scoped, no new
   protocol** (milestone call-ping; DEFERRED.md #95). Each call tile shows an estimated RTT
   ("45 ms") read from iroh's EXISTING per-path estimate on the attested MEDIA connection
@@ -1439,7 +1446,7 @@ MUST preserve:
   send); a per-share `generation` stamp drops late segments from a replaced/stopped worker. Each
   inbound screen-track `MediaFrame` becomes a runner-emitted `EngineEvent::ScreenFrame` (the heavy
   bytes move ONCE; the engine never interprets them). The GUI feeds those segments to a per-sender
-  `<video>` in `Participant`'s media slot via a `harmony-screen` custom protocol + a JS Media Source
+  `<video>` in its `StageTile` via a `harmony-screen` custom protocol + a JS Media Source
   manager in `mode="sequence"` that appends the init once (detected structurally from a keyframe
   segment) and the media thereafter — the WEBVIEW decodes H.264; nothing in Rust does. Capture runs
   on macOS (ScreenCaptureKit) AND Windows (WGC, `capture_win.rs`, software openh264); the Share
@@ -1449,8 +1456,8 @@ MUST preserve:
   then adaptive bitrate are the NEXT steps (DEFERRED.md #81/#80/#84/#85). Enhancements, all LOCAL: a
   self-PREVIEW (the runner emits a local `ScreenFrame`
   for our own segments) + a self mic speaking ring (a per-channel `self_vad` over our captured PCM,
-  kept separate from the remote VAD); and watcher EXPAND (an app-state theater mode — CSS enlarges
-  the focused tile + hides the rest) plus double-click OS fullscreen (JS `requestFullscreen`).
+  kept separate from the remote VAD); and the watcher's call stage (focus / grid layouts, mini player,
+  full screen covering the window, see `stage.rs` above).
   **What to share is picked in the app's SHARE PICKER (#86a, `crates/app/src/share_picker.rs`):**
   `harmony_screen::list_sources` (every display, then normal titled windows of OTHER apps) +
   `source_thumbnail` (SCScreenshotManager on macOS 14+, GDI PrintWindow/BitBlt on Windows) run on a

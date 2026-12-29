@@ -493,7 +493,7 @@ fn CallPanel() -> Element {
         .unwrap_or_else(|| harmony_core_types::ChannelId::GENERAL_NAME.to_string())
     };
     let open_space = space.clone();
-    let here = ui.selected.read().as_ref() == Some(&space);
+    let here = crate::stage::on_stage(ui);
     let name = crate::space_label(ui, &space);
     rsx! {
         section { class: "call-panel", aria_label: "Voice call",
@@ -507,7 +507,10 @@ fn CallPanel() -> Element {
                         button {
                             class: "call-panel-open",
                             title: "Go to the call",
-                            onclick: move |_| select_space(ui, open_space.clone()),
+                            onclick: move |_| match room {
+                                Some(room) => select_channel(ui, open_space.clone(), room),
+                                None => select_space(ui, open_space.clone()),
+                            },
                             "{name} / {room_name} · {people} here"
                         }
                     }

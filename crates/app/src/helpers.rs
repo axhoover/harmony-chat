@@ -1291,7 +1291,7 @@ pub(crate) const RTT_DISPLAY_CAP_MS: u32 = 9999;
 
 /// Format a per-participant call ping (`EngineEvent::PeerRtt`'s `rtt_ms`) for display:
 /// e.g. `"45 ms"`. Anything above [`RTT_DISPLAY_CAP_MS`] is clamped to `"9999+ ms"`.
-/// Pure — unit-tested; the [`Participant`](crate::Participant) tile renders it small
+/// Pure — unit-tested; a call tile ([`crate::stage`]) renders it small
 /// and muted next to the name.
 pub(crate) fn format_rtt(rtt_ms: u32) -> String {
     if rtt_ms > RTT_DISPLAY_CAP_MS {
