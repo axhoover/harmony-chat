@@ -53,6 +53,10 @@ mod error;
 mod frame;
 mod mux;
 mod pipeline;
+// Drawing the pointer into a frame (Desktop Duplication delivers it apart). Compiled
+// everywhere so its tests run on every CI runner; only the Windows capture calls it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod pointer;
 mod sources;
 
 // Shared capture-dimension helpers, used by the real macOS + Windows backends. Compiled everywhere so its tests run on every CI runner; only the capture backends
@@ -69,6 +73,12 @@ mod capture_mac;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod capture_win;
+
+// Whole-screen capture on Windows through DXGI Desktop Duplication (follows a game into
+// exclusive full screen). Same kind of FFI island as `capture_win`; scoped allow.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod capture_dda;
 
 // The macOS VideoToolbox HARDWARE encoder backend. The lone `unsafe` island (VideoToolbox /
 // CoreMedia / CoreVideo are C FFI); scoped allow, audited blocks. Other targets never see it.
