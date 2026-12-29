@@ -4558,6 +4558,71 @@ async fn wait_profile_picture(h: &RunnerHandle, who: &IdentityId, what: &str) ->
     .unwrap_or_else(|_| panic!("timed out: {what}"))
 }
 
+/// A device kept its OWN new profile picture only by luck: the picture was put
+/// into the on-disk blob store untagged and joined the store's keep-set only at
+/// the next keep-set refresh (every 10 s), so a store clean-up in between deleted
+/// it. The person saw their picture vanish "after a time" and nobody else could
+/// ever download it (Alex's Windows device, 2026-12-29).
+#[tokio::test]
+async fn a_new_profile_picture_survives_the_blob_store_clean_up() {
+    init_tracing();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let keystore = Keystore::create(dir.path().join("keystore.json"), "alice", PASSWORD)
+        .expect("create keystore");
+    let me = keystore.identity();
+    let store = RedbStore::open(dir.path().join("store.redb")).expect("open store");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine::new");
+    // The on-disk store, cleaned up every 100 ms instead of every minute.
+    let transport = IrohTransport::spawn_with_blob_gc(
+        NetMode::Local,
+        None,
+        Some(dir.path().join("blobs")),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
+        Duration::from_millis(100),
+    )
+    .await
+    .expect("spawn transport");
+    let (handle, join) = Runner::spawn(engine, transport, runner_config());
+    // Let the first periodic keep-set refresh pass, so the next one is 10 s out.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    timeout(
+        T,
+        handle.set_own_profile(
+            "alice".into(),
+            String::new(),
+            "#6d28d9".into(),
+            Some(RawImage {
+                bytes: make_test_png(120, 90, 7),
+                mime_hint: Some("png".into()),
+            }),
+        ),
+    )
+    .await
+    .expect("set timeout")
+    .expect("set ok");
+    // Several clean-ups, all before the periodic keep-set refresh.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let view = timeout(T, handle.profile_view(me.clone()))
+        .await
+        .expect("view timeout")
+        .expect("view ok")
+        .expect("own profile");
+    assert!(
+        view.avatar.is_some(),
+        "our own new picture must still be in the blob store after a clean-up"
+    );
+
+    handle.shutdown().await;
+    timeout(T, join).await.expect("ended").expect("clean");
+}
+
 /// Sync rule R19: a device that holds a member's profile but not its picture
 /// fetches the picture by itself, with no new profile to set it off. The bug: the
 /// picture was fetched once, when the record first arrived, so after a restart

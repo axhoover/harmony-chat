@@ -138,7 +138,7 @@ The same op can arrive by seven carriers. A follow-up that is driven from the lo
 | Download a file or custom emoji image | `loop_state/file_wants.rs`: every step's `MessageReceived` (all carriers pass `drain`; the bundle path notes its files before it drops the per-message events), plus a full rescan at start, on `SpaceJoined` / `HistoryShared`, and every 10 minutes | any carrier |
 | Download from the relay file buffer | `pump_depot_media`, scans live messages | any carrier |
 | Fetch a space icon | `pump_space_icons`, from the agreed context | any carrier |
-| Fetch avatar bytes (R19) | `loop_state/avatars.rs`: every 5 s (at once after a `ProfileUpdated` from any step), the picture of every cached profile, ours included, not held; one provider per try (the relay's file buffer, else each learned peer of the account's spaces in turn), 20 s doubling to 10 min | any carrier of the record |
+| Fetch avatar bytes (R19) | `loop_state/avatars.rs`: every 5 s (at once after a `ProfileUpdated` from any step), the picture of every cached profile, ours included, not held; one provider per try (the relay's file buffer, else each learned peer of the account's spaces in turn: a round asks every peer 3 s apart, and only between rounds does the pause grow, 20 s doubling to 10 min); tries, failures and "no peer known" are logged at info; held is re-checked each sweep and our own picture is re-served from disk first | any carrier of the record |
 | Reply with our own beat | `reply_to_new_presence` on gossip; heartbeat | gossip, heartbeat |
 | Join or leave a space the person joined or left on another device | `loop_state/linked_spaces.rs`: the fold of the note to self, at start, every 15 s, and at once when a personal entry lands | any carrier of the note to self |
 | Rejoin the other half of an overlay after a network break | `loop_state/overlay_redial.rs`: while another device of a space has sent no acknowledgement for 2.5 minutes (`Engine::quiet_devices`; presence stays online 11 minutes), ask the overlay to join up to 3 remembered members that are not neighbours, then ask for catch-up; first try after 30 s, then doubling to 10 minutes, ±25 % jitter, reset once everyone is heard | gossip overlay, catch-up |
@@ -489,8 +489,18 @@ adds it here and checks every obligation against it.
   cached profile names it, OUR OWN included (it may have been set on another of our
   devices), whatever carried the record: the runner's picture reconciler
   (`loop_state/avatars.rs`) fetches each one we do not hold from one provider per try,
-  with a growing pause (20 s, doubling, at most 10 min): the space relay's file buffer if
-  it holds it, else each learned peer of every space the account is in, in turn. Any
+  the space relay's file buffer if it holds it, else each learned peer of every space the
+  account is in, in turn: a round asks every peer 3 s apart (most members do not hold a
+  given picture, and the owner's own device may be last in the list), and only between
+  rounds does the pause grow (20 s, doubling, at most 10 min). A profile pull from an
+  opened card likewise asks the next peer when one fails, and reports "couldn't refresh"
+  only after every known peer failed. "Held" is checked again every sweep, never
+  remembered, and our own picture is re-served from the bytes saved when it was set
+  (`avatar_dir`) before any peer is asked. A picture we serve joins the blob store's
+  keep-set the moment it is served (`protect_blob`): the store keeps only tagged or
+  kept blobs, and the periodic keep-set refresh can be 10 s away, so a clean-up in
+  between deleted a newly set picture on the device that set it (Alex's Windows
+  device, 2026-12-29). Any
   holder serves it (content-addressed, size-bounded, verified by hash). A picture set on
   a device is put in each of its spaces' relay file buffers, and the buffer counts the
   pictures of a space's members as referenced by it (`Engine::member_avatar_hashes`). A

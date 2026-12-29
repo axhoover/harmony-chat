@@ -1143,12 +1143,17 @@ impl LoopState {
             }
             Internal::FileFetchFailed { hash, reason } => {
                 self.file_fetch_ended(hash, false);
+                self.avatar_fetch_failed(hash, &reason);
                 let step = engine.on_file_fetch_failed(hash, reason);
                 self.drain(step).await;
             }
             Internal::ProfileRefreshFailed { identity, reason } => {
-                // Soft: the cached view stays; the GUI just shows "couldn't refresh".
-                self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
+                // Most members do not hold a given record: ask the next peer, and
+                // only when none could does the card say "couldn't refresh" (the
+                // cached view stays).
+                if self.profile_pull_failed(engine, &identity, &reason) {
+                    self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
+                }
             }
             Internal::OverlayLeave(space) => {
                 // Rejoined (or joining again) during the grace: keep the overlay.

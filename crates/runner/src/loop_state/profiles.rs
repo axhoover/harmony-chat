@@ -25,6 +25,9 @@ impl LoopState {
                 // Serve (and pin) the normalized bytes; the engine only ever sees
                 // the resulting reference — bytes never enter the engine.
                 let hash = self.transport.serve_blob(bytes.clone()).await?;
+                // Keep it from the blob store's next clean-up: the record that
+                // names it joins the keep-set only at the next periodic refresh.
+                self.transport.protect_blob(hash);
                 // Persist the normalized bytes keyed by their content hash, so a
                 // restart can re-serve them after the in-memory blob store is wiped
                 // (stopgap pending FsStore, DEFERRED.md). Best-effort: a write
@@ -105,6 +108,8 @@ impl LoopState {
         // Read the cached record synchronously, then resolve a provider (a learned
         // peer on a space where `identity` is a member).
         let record = engine.profile(&identity);
+        // A fresh open starts a new round of pulls (see `profile_pull_failed`).
+        self.avatars.pulls.remove(&identity);
         let refreshing = match self.resolve_provider(engine, &identity) {
             Some(peer) => {
                 let hint = encode_peer(&peer);
@@ -211,7 +216,8 @@ impl LoopState {
         };
         match self.transport.serve_blob(bytes).await {
             Ok(served) if served == reference.hash => {
-                tracing::info!("re-served own avatar from disk after restart");
+                self.transport.protect_blob(served);
+                tracing::info!("re-served own avatar from disk");
             }
             Ok(_) => {
                 tracing::warn!(
