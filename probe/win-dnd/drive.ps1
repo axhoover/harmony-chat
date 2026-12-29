@@ -22,6 +22,17 @@ public static class Drv {
     Clipboard.SetDataObject(d, true);
   }
   public static void Shot(string path){ var bmp=new Bitmap(Screen.PrimaryScreen.Bounds.Width, Screen.PrimaryScreen.Bounds.Height); using(var g=Graphics.FromImage(bmp)) g.CopyFromScreen(0,0,0,0,bmp.Size); bmp.Save(path, ImageFormat.Png); }
+  public static string ControlDrag(string path){
+     var got = "nothing";
+     var tgt = new Form(); tgt.StartPosition=FormStartPosition.Manual; tgt.Location=new Point(300,200); tgt.Size=new Size(400,300); tgt.AllowDrop=true; tgt.Text="target";
+     tgt.DragEnter += (s,e)=>{ got="enter"; e.Effect=DragDropEffects.Copy; };
+     tgt.DragOver += (s,e)=>{ e.Effect=DragDropEffects.Copy; };
+     tgt.DragDrop += (s,e)=>{ var f=(string[])e.Data.GetData(DataFormats.FileDrop); got="drop:"+(f==null?"null":string.Join(",",f)); };
+     tgt.Show(); Application.DoEvents(); Thread.Sleep(500); Application.DoEvents();
+     var r = Drag(path, 60, 700, 500, 350);
+     Application.DoEvents(); tgt.Close();
+     return r + " " + got;
+  }
   public static string Drag(string path,int sx,int sy,int tx,int ty){
      var f=new Form(); f.StartPosition=FormStartPosition.Manual; f.Location=new Point(sx-40,sy-40); f.Size=new Size(80,80); f.TopMost=true; f.Show(); Application.DoEvents();
      SetCursorPos(sx,sy); Thread.Sleep(100); mouse_event(2,0,0,0,UIntPtr.Zero);
@@ -36,6 +47,10 @@ public static class Drv {
 $log = Join-Path $PWD 'probe.log'
 $env:PROBE_LOG = $log
 "screen: " + [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+"--- control drag into a WinForms target"
+$ctl = "$PWD\control.png"
+$b = New-Object System.Drawing.Bitmap 32,32; $b.Save($ctl, [System.Drawing.Imaging.ImageFormat]::Png); $b.Dispose()
+"control=" + [Drv]::ControlDrag($ctl)
 $p = Start-Process -FilePath $args[0] -PassThru
 Start-Sleep 25
 $p.Refresh()
@@ -66,6 +81,9 @@ $sc = New-Object System.Collections.Specialized.StringCollection; [void]$sc.Add(
 $dx = [int](($r.L + $r.R) / 2); $dy = [int](($r.T + $r.B) / 2) + 80
 $res = [Drv]::Drag($png, 50, $r.B - 40, $dx, $dy)
 "dodragdrop=$res"
+Start-Sleep 2
+$res = [Drv]::Drag($png, 50, $r.B - 40, $dx - 100, $dy + 50)
+"dodragdrop2=$res"
 Start-Sleep 3
 [Drv]::Shot("$PWD\shot2.png")
 "--- probe.log"
