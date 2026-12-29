@@ -195,7 +195,8 @@ pub const TYPING_BEAT_INTERVAL_MS: u64 = 4_000;
 /// capture/encode frame rate (e.g. 30 or 60). Held by the runner (set at runtime via
 /// [`RunnerHandle::set_screen_quality`], mirroring [`RunnerHandle::set_ttl_ms`]) and read by
 /// `do_start_screen_share` to size the capture + the H.264 encoder. Applies to the NEXT share;
-/// the bitrate is DERIVED from the resulting pixel rate. Defaults to 1080p/30.
+/// the bitrate is DERIVED from the resulting pixel rate. Defaults to Original (the source's
+/// own size) at 30 fps.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenQuality {
     /// Capture downscale target: the frame HEIGHT in pixels (width follows the source's
@@ -209,7 +210,7 @@ pub struct ScreenQuality {
 impl Default for ScreenQuality {
     fn default() -> Self {
         Self {
-            max_height: 1080,
+            max_height: 0,
             fps: SCREEN_SHARE_FPS,
         }
     }

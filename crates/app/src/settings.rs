@@ -18,8 +18,10 @@ use thiserror::Error;
 /// Default message-buffer TTL: 3 days, in milliseconds.
 pub const DEFAULT_TTL_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 
-/// Default screen-share capture height (1080p) — see [`Settings::screen_max_height`].
-pub const DEFAULT_SCREEN_HEIGHT: u32 = 1080;
+/// Default screen-share capture height: `0`, "Original" (the shared screen or window at its
+/// own size, the watcher fits it to their screen) — see [`Settings::screen_max_height`].
+/// Original became the default once Windows got a hardware encoder (Alex, 2026-12-29).
+pub const DEFAULT_SCREEN_HEIGHT: u32 = 0;
 /// Default screen-share frame rate (30 fps) — see [`Settings::screen_fps`].
 pub const DEFAULT_SCREEN_FPS: u32 = 30;
 /// The capture-height options the screen-share quality picker offers (px; `(value, label)`).
