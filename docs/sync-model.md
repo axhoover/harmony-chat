@@ -311,7 +311,11 @@ adds it here and checks every obligation against it.
   catches up (L19). The sender stamps a call op just after every call op of its own account
   it holds when that one is stamped later (`Engine::call_wall_clock`, a sibling up to 5 min
   ahead), so an op it has seen never sorts after its own; a wrong clock moves only its own
-  account's call ops and the call lines they open or close. A late leave
+  account's call ops and the call lines they open or close (a join dated far ahead keeps
+  that account "in" the call past its own later leave until presence shows it offline). A
+  device whose clock runs SLOW and that had not seen its sibling's op still loses to it,
+  as every device did before: the rule helps whenever clocks are closer than the time
+  between the person's two actions. A late leave
   from a device that lost the call is answered by logging our join again. Quitting the app
   leaves its call first (a logged leave, bounded like the goodbye). The app shows a call's
   people as the model's rooms (order-independent) less members known to be offline, plus

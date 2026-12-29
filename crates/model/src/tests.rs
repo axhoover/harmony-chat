@@ -678,6 +678,49 @@ fn emoji_named_in_finds_only_whole_tokens() {
 
 // === Calls ===
 
+/// Call ops are ordered by the author's wall clock, which the author chooses. A
+/// member who stamps a join far in the future (a wrong clock, or on purpose) moves
+/// only their OWN account: they stay "in" the call past their own later leave,
+/// while everyone else's joins and leaves still count, in any arrival order.
+#[test]
+fn a_join_dated_far_in_the_future_moves_only_its_own_author() {
+    let voice = ChannelId(id(40).0);
+    let mut bob_future = call(1, BOB, 2, CallEvent::Join(voice));
+    bob_future.time.wall_clock_ms = u64::MAX - 1;
+    let mut alice_join = call(2, ALICE, 3, CallEvent::Join(voice));
+    alice_join.time.wall_clock_ms = 100_000;
+    let mut bob_leave = call(3, BOB, 4, CallEvent::Leave(voice));
+    bob_leave.time.wall_clock_ms = 110_000;
+    let mut carol_join = call(4, CAROL, 5, CallEvent::Join(voice));
+    carol_join.time.wall_clock_ms = 120_000;
+    let mut alice_leave = call(5, ALICE, 6, CallEvent::Leave(voice));
+    alice_leave.time.wall_clock_ms = 130_000;
+    let list = vec![
+        create_voice(40, CAROL, 1, "lounge"),
+        bob_future,
+        alice_join,
+        bob_leave,
+        carol_join,
+        alice_leave,
+    ];
+    let calls = fold_calls(&list);
+    assert_eq!(calls.in_room(&voice), {
+        let mut v = vec![who(BOB), who(CAROL)];
+        v.sort();
+        v
+    });
+    let mut model = SpaceModel::default();
+    for op in list.iter().rev() {
+        model.apply(op);
+    }
+    assert_eq!(model.calls, calls, "the incremental model agrees");
+}
+
+/// Two devices of one account whose clocks disagree by a few seconds: the sender
+/// stamps after every call op of its account it holds (`Engine::call_wall_clock`,
+/// tested in the engine), so only ops it had NOT seen are ordered by the raw
+/// clocks, and those are seconds apart only if the person switched devices within
+/// the skew.
 /// Alex, 2026-12-29: a device that was away (the phone) joins with a stale Lamport
 /// clock, below the leave another device of the same account (the laptop) logged
 /// minutes earlier. The account must show in the call, on every device, in any
