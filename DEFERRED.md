@@ -572,7 +572,9 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
     Screen/video mixing stays out (item 67).
 69. **DONE — AEC / AGC / noise suppression.** `media-io::VoiceProcessor` wraps `sonora` (a pure-Rust
     port of the WebRTC audio-processing module: AEC3 echo canceller, noise suppressor, AGC2 adaptive
-    digital gain + limiter, high-pass filter; BSD-3, no C++ build). The runner gives each call (and the
+    digital gain + a fixed +6 dB boost + limiter, high-pass filter; BSD-3, no C++ build). The boost
+    (2026-12-29, "voice is really quiet") lifts speech from WebRTC's default ~-22 dBFS RMS to ~-17;
+    it also lifts steady background noise by 6 dB, which the noise suppressor keeps low. The runner gives each call (and the
     self-test) one processor: the mix pump feeds it every frame the speaker plays (silence when nobody
     talks) as the echo reference, and every captured frame is cleaned BEFORE the self-VAD and the Opus
     encode. Processing runs in 10 ms blocks (two per 20 ms frame); AEC3 estimates the acoustic delay
