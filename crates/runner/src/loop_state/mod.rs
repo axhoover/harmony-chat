@@ -1663,9 +1663,9 @@ mod tests {
         let mut reversed = ops.to_vec();
         reversed.reverse();
         assert_eq!(rooms, fold(&reversed), "arrival order must not matter");
-        assert_eq!(rooms.get(&who(1)).map(|r| r.2), Some(Some(room(6))));
-        assert_eq!(rooms.get(&who(2)).map(|r| r.2), Some(Some(room(7))));
-        assert_eq!(rooms.get(&who(3)).map(|r| r.2), Some(None));
+        assert_eq!(rooms.get(&who(1)).map(|r| r.1), Some(Some(room(6))));
+        assert_eq!(rooms.get(&who(2)).map(|r| r.1), Some(Some(room(7))));
+        assert_eq!(rooms.get(&who(3)).map(|r| r.1), Some(None));
         // In room 7: the room-6 member is filtered, the roommate is not; someone
         // who left, or whom we know nothing about, is let through.
         assert!(in_other_room(Some(&rooms), &who(1), room(7)));
