@@ -78,8 +78,14 @@ const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 
 eval(fs.readFileSync(managerPath, "utf8"));
 
-function expect(want) {
-  const got = JSON.stringify(appended), exp = JSON.stringify(want);
+// Wait for the appends to settle, then compare. Timers are coarse on some machines
+// (about 16 ms per timer on Windows), so wait for up to 2 s for the expected count, then
+// a little longer to catch an append that should not have happened.
+async function expect(want) {
+  const exp = JSON.stringify(want);
+  for (let waited = 0; appended.length < want.length && waited < 2000; waited += 10) await tick(10);
+  await tick(50);
+  const got = JSON.stringify(appended);
   if (got !== exp || appendErrors !== 0) {
     console.error(`appended ${got}, wanted ${exp}; ${appendErrors} append(s) refused`);
     process.exit(1);
@@ -97,7 +103,7 @@ function expect(want) {
     for (const id of [3, 1, 2, 6, 5, 4]) { release(id, segs[id]); await Promise.resolve(); }
     await tick(50);
     // Every frame, in order; the second keyframe's identical init is not appended again.
-    expect(["I1+1", "2", "3", "4", "5", "6"]);
+    await expect(["I1+1", "2", "3", "4", "5", "6"]);
   } else if (scenario === "overlapping_fetches") {
     // The live timing: a frame arrives while the previous frame's fetch is still running,
     // and the later fetch finishes first.
@@ -107,7 +113,7 @@ function expect(want) {
     release(2, delta(2)); await tick(0);
     push(4); release(4, delta(4));
     await tick(50);
-    expect(["I1+1", "2", "3", "4"]);
+    await expect(["I1+1", "2", "3", "4"]);
   } else if (scenario === "lost_frame") {
     // Frame 3 is lost: 4 and 5 cannot decode without it, so they wait for keyframe 6.
     const segs = { 1: key(1), 2: delta(2), 4: delta(4), 5: delta(5), 6: key(6), 7: delta(7) };
@@ -115,7 +121,7 @@ function expect(want) {
     await tick();
     for (let i = 1; i <= 7; i++) { release(i, segs[i] || null); await tick(2); }
     await tick(50);
-    expect(["I1+1", "2", "6", "7"]);
+    await expect(["I1+1", "2", "6", "7"]);
   } else if (scenario === "new_init") {
     // The source changed size: the next keyframe has a different init, which is appended.
     const segs = { 1: key(1, 1), 2: delta(2), 3: key(3, 2), 4: delta(4) };
@@ -123,7 +129,7 @@ function expect(want) {
     await tick();
     for (let i = 1; i <= 4; i++) { release(i, segs[i]); await tick(2); }
     await tick(50);
-    expect(["I1+1", "2", "I2+3", "4"]);
+    await expect(["I1+1", "2", "I2+3", "4"]);
   } else {
     console.error("unknown scenario " + scenario);
     process.exit(2);
