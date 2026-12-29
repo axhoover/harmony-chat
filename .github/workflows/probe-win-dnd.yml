@@ -6,21 +6,28 @@ on:
 permissions:
   contents: read
 jobs:
-  probe:
+  harmony:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - run: rustc --version
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: probe/win-dnd
-      - run: cargo build --locked
-        working-directory: probe/win-dnd
-      - run: powershell -STA -ExecutionPolicy Bypass -File drive.ps1 "$PWD\target\debug\win-dnd-probe.exe"
+      - run: pip install websocket-client
+      # The build as on main (before the fix): only the app's sources differ.
+      - run: |
+          git checkout origin/main -- crates/app/src
+          cargo build -p harmony-app --locked
+          copy target\debug\harmony.exe harmony-before.exe
+          git checkout HEAD -- crates/app/src
+        shell: cmd
+      - run: cargo build -p harmony-app --locked
+      - run: python probe/harmony-win/drive.py "$PWD\harmony-before.exe" before
         shell: pwsh
-        working-directory: probe/win-dnd
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: shots
-          path: probe/win-dnd/*.png
+        timeout-minutes: 12
+      - run: Get-Process | Where-Object { $_.ProcessName -match 'harmony|msedgewebview2' } | Stop-Process -Force -ErrorAction SilentlyContinue
+        shell: pwsh
+      - run: python probe/harmony-win/drive.py "$PWD\target\debug\harmony.exe" after
+        shell: pwsh
+        timeout-minutes: 12

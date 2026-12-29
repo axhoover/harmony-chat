@@ -5218,6 +5218,10 @@ fn Feed() -> Element {
     let mut revealed = use_signal(HashSet::<String>::new);
     // Files are being dragged over the chat (the drop overlay shows).
     let mut drop_hover = use_signal(|| false);
+    // Bumped by every dragover and dragleave: a hide of the drop overlay waits and
+    // goes ahead only if nothing bumped it since (see the overlay's `ondragleave`).
+    let drop_leave = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u64)));
+    let drop_leave_out = drop_leave.clone();
     use_effect(move || {
         let space = selected.read().clone();
         let channel = space
@@ -5363,6 +5367,8 @@ fn Feed() -> Element {
                     return;
                 }
                 e.prevent_default();
+                // A drag still over the chat: a pending hide of the overlay is off.
+                drop_leave.set(drop_leave.get().wrapping_add(1));
                 let files = e.files();
                 if files.is_empty() {
                     return;
@@ -5388,7 +5394,21 @@ fn Feed() -> Element {
                 div {
                     class: "drop-overlay",
                     "aria-hidden": "true",
-                    ondragleave: move |_| drop_hover.set(false),
+                    // Hide a moment later, unless the drag comes back or drops. On
+                    // Windows the drop arrives right AFTER a dragleave on the overlay;
+                    // hiding at once took the overlay, the drop's target, out of the
+                    // page first, so the drop was lost.
+                    ondragleave: move |_| {
+                        let gen = drop_leave_out.get().wrapping_add(1);
+                        drop_leave_out.set(gen);
+                        let pending = drop_leave_out.clone();
+                        spawn(async move {
+                            tokio::time::sleep(DROP_OVERLAY_HIDE_DELAY).await;
+                            if pending.get() == gen {
+                                drop_hover.set(false);
+                            }
+                        });
+                    },
                     div { class: "drop-overlay-card",
                         Icon { name: IconName::Upload, size: 32 }
                         span { class: "drop-overlay-title", "Drop to attach" }
@@ -5582,6 +5602,10 @@ fn Feed() -> Element {
         }
     }
 }
+
+/// How long the drop overlay stays after a drag leaves it, so a drop that follows at
+/// once (Windows sends a dragleave just before its drop) still finds it.
+const DROP_OVERLAY_HIDE_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Scroll the feed to its newest message (the "Jump to present" button).
 const JUMP_TO_PRESENT_JS: &str = "{ const f = document.querySelector('.feed'); \

@@ -308,35 +308,47 @@ pub(crate) struct PastedFile {
     pub(crate) probe: bool,
 }
 
-/// The paste listener on the message box: a paste that carries FILES (a screenshot,
+/// The paste listener for the message box: a paste that carries FILES (a screenshot,
 /// a copied image or file) posts each as `{ name, data, size }` and keeps them out of
-/// the text; a plain-text paste is left alone. Installed once per message box.
+/// the text; a plain-text paste is left alone.
+///
+/// It listens on the DOCUMENT (capture phase) and acts on a paste whose target is the
+/// message box, so it works whenever the box exists: the script can run before the
+/// box is in the page, and the box can be replaced. Each run only points the one
+/// listener at its own channel to Rust (`__harmonyPasteSend`), so a message box that
+/// mounts again takes over the pastes.
 pub(crate) const PASTE_LISTENER_JS: &str = r#"
 (() => {
-  const el = document.getElementById('composer-input');
-  if (!el || el.__harmonyPaste) return;
-  el.__harmonyPaste = true;
-  el.addEventListener('paste', (e) => {
+  window.__harmonyPasteSend = (msg) => dioxus.send(msg);
+  if (window.__harmonyPaste) return;
+  window.__harmonyPaste = true;
+  document.addEventListener('paste', (e) => {
+    const t = e.target;
+    if (!t || t.id !== 'composer-input') return;
+    const send = (msg) => window.__harmonyPasteSend(msg);
     const d = e.clipboardData;
-    const files = [...((d && d.files) || [])];
+    let files = [...((d && d.files) || [])];
+    if (!files.length && d && d.items) {
+      files = [...d.items].filter((i) => i.kind === 'file').map((i) => i.getAsFile()).filter(Boolean);
+    }
     if (!files.length) {
       // Nothing readable at all (a copied picture on Linux): ask Rust to look.
-      if (d && d.types && d.types.length === 0) dioxus.send({ name: '', data: '', size: 0, probe: true });
+      if (d && d.types && d.types.length === 0) send({ name: '', data: '', size: 0, probe: true });
       return;
     }
     e.preventDefault();
     for (const f of files) {
       const name = f.name || 'pasted-image.png';
-      if (f.size > MAX_PASTE) { dioxus.send({ name, data: '', size: f.size }); continue; }
+      if (f.size > MAX_PASTE) { send({ name, data: '', size: f.size }); continue; }
       const r = new FileReader();
       r.onload = () => {
         const s = String(r.result || '');
         const i = s.indexOf(',');
-        dioxus.send({ name, data: i >= 0 ? s.slice(i + 1) : '', size: f.size });
+        send({ name, data: i >= 0 ? s.slice(i + 1) : '', size: f.size });
       };
       r.readAsDataURL(f);
     }
-  });
+  }, true);
 })();
 "#;
 
