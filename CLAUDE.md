@@ -1063,7 +1063,10 @@ that still binds new work:
   Lamport comparison. Marks merge by UNION (never newest-wins) and follow the person: the runner
   (`loop_state/read_marks.rs`) writes them into the note to self as `PersonalKey::ReadMark`
   (10 s throttle, 30-day lifetime) and unions the person's marks back, emitting
-  `EngineEvent::ReadMarkChanged` so the app recounts. `Settings.last_read` now only SEEDS a
+  `EngineEvent::ReadMarkChanged` so the app recounts. A live arrival never adds one to a
+  badge: the app has the engine count the channel again (`schedule_badge_recount`), so the
+  live badge equals the one a restart shows. Direct conversations' ops carry no number:
+  their floor is the newest line someone else wrote, and their marks travel too. `Settings.last_read` now only SEEDS a
   channel's mark once (`seed_read_mark`) and still drives the "new since" divider.
 - **A space shows at most ONE status, in plain words (redesign R1, `crates/app/src/status.rs`).**
   Reachability, catch-up and a newer peer fold through the pure `status::space_status` into one

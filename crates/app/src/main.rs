@@ -317,6 +317,7 @@ fn App() -> Element {
         notice: use_signal(|| None),
         send_status: use_signal(HashMap::new),
         sent_here: use_signal(HashSet::new),
+        badge_recounts: use_signal(HashSet::new),
         connections: use_signal(HashMap::new),
         joining: use_signal(Vec::new),
         contexts: use_signal(HashMap::new),
@@ -1285,10 +1286,11 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
                 // A live chat message from someone else either marks the open space READ
                 // (advance the durable watermark, so it stays read across a restart) or
-                // bumps the in-session unread badge for a space we are not viewing. The
-                // startup repopulation and `SpaceJoined` seed the badge from the persisted
-                // marker instead (backfill recomputes, never increments). Call signals,
-                // reactions, and our own messages never count.
+                // has the channel's badges counted again from the engine's read mark:
+                // never `+= 1` per arrival, which counted a message that came twice
+                // and one another of our devices had read (Alex 2026-12-29), and so
+                // disagreed with the count after a restart. Call signals, reactions,
+                // and our own messages never count.
                 if is_chat && !is_own {
                     let viewing = ui.selected.peek().as_ref() == Some(&space)
                         && channel_in_view_now(ui, &space) == channel;
@@ -1309,22 +1311,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     if viewing {
                         mark_read(ui, &space, &channel, logical);
                     } else {
-                        *ui.unread
-                            .write()
-                            .entry(space.clone())
-                            .or_default()
-                            .entry(channel)
-                            .or_insert(0) += 1;
-                        // A mention of us in a channel we are not viewing bumps the
-                        // distinct mention badge too (#89). Cleared on view, like unread.
-                        if mentions_me {
-                            *ui.mentions
-                                .write()
-                                .entry(space.clone())
-                                .or_default()
-                                .entry(channel)
-                                .or_insert(0) += 1;
-                        }
+                        // The mention badge (#89) is counted with it.
+                        schedule_badge_recount(ui, &session, &space, channel);
                     }
                 }
                 for hash in file_hashes {

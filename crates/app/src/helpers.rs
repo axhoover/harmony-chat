@@ -456,6 +456,41 @@ pub(crate) async fn recount_channel(
     }
 }
 
+/// How long a channel's badges wait before they are counted again after a
+/// message lands, so a catch-up burst costs one count, not one per message.
+const BADGE_RECOUNT_DELAY_MS: u64 = 250;
+
+/// Count `channel`'s badges in `space` again from the engine soon (a message
+/// from someone else landed there while it is not in view). The engine's read
+/// mark decides (rule R17), so the live badge always equals the one a restart
+/// shows: a copy of a message we hold, or one another of our devices read, adds
+/// nothing.
+pub(crate) fn schedule_badge_recount(
+    mut ui: Ui,
+    session: &Session,
+    space: &SpaceId,
+    channel: ChannelId,
+) {
+    let first = {
+        let mut due = ui.badge_recounts.write();
+        let first = due.is_empty();
+        due.insert((space.clone(), channel));
+        first
+    };
+    if !first {
+        return;
+    }
+    let handle = session.handle.clone();
+    let me = session.me.clone();
+    dioxus::core::spawn_forever(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(BADGE_RECOUNT_DELAY_MS)).await;
+        let due = std::mem::take(&mut *ui.badge_recounts.write());
+        for (space, channel) in due {
+            recount_channel(ui, &handle, &space, channel, &me).await;
+        }
+    });
+}
+
 /// Load the next page of `channel`'s feed in `space` (the lines older than every
 /// one already loaded, with the ops that target them) into the message list and
 /// model. Returns how many lines it added. Called by "Show older messages" once

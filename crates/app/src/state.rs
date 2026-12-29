@@ -343,6 +343,10 @@ pub(crate) struct Ui {
     /// echo's `MessageReceived`: only these get a "sending…" state. A post from
     /// another device of our account has our author but is not ours to track.
     pub(crate) sent_here: Signal<HashSet<MessageId>>,
+    /// Channels whose badges are counted again from the engine shortly
+    /// ([`crate::helpers::schedule_badge_recount`]): a burst of arrivals costs
+    /// one count per channel.
+    pub(crate) badge_recounts: Signal<HashSet<(SpaceId, ChannelId)>>,
     /// Live per-space connectivity (true = ≥1 connected peer). Drives the
     /// online/offline indicator. Absent = unknown/connecting.
     pub(crate) connections: Signal<HashMap<SpaceId, bool>>,

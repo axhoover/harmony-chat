@@ -408,7 +408,12 @@ adds it here and checks every obligation against it.
   offline, which lands late with a LOW Lamport time, is unread when it lands (logic review
   L2, `tests/logic_findings.rs`). Seeing a channel absorbs every op this device holds there
   and names every roster device (empty ranges for one we hold nothing of), with the floor
-  at the space clock (`Engine::mark_read`). Marks merge by UNION
+  at the space clock (`Engine::mark_read`). In a direct conversation, whose ops carry no
+  number, the floor is instead the Lamport time of the newest line someone ELSE wrote that
+  we hold: our own clock also counts what we wrote, so a message the other person wrote
+  offline, before seeing ours, would have read as read when it landed (Alex 2026-12-29,
+  `tests/direct.rs`). Each of their devices stamps in rising order, so a later op of a
+  device we hold a line of is above the floor. Marks merge by UNION
   (`ReadMark::merge`), a CRDT, so no device's reading is lost whatever the order; a mark
   keeps at most 64 devices (the least-read go, falling back to the floor) and 8 ranges per
   device (the lowest gaps are filled: an op may read as read, never the reverse). The
@@ -430,8 +435,17 @@ adds it here and checks every obligation against it.
   writes the app's changes (newest per key, every 10 s) and reports each key's winner to
   the app, minus keys it is still writing; once the account has another device and a note
   to self, the app writes every setting the report lacks. A device alone in its account
-  writes nothing. Residuals: a direct conversation's mark stays on the device (its ops are
-  not numbered); a setting changed while the device could not share it is overwritten by
+  writes nothing. A direct conversation's mark travels the same way (only the note to
+  self's own is kept back: nothing in it is ever unread). The app never counts a badge by
+  adding one per arrival: a message from someone else in a channel not in view has the
+  engine count that channel again (`helpers::schedule_badge_recount`, one count per
+  channel per 250 ms), so the live badge is the one a restart shows, and a copy of an op
+  already held or read on another device adds nothing. An op already in the log that
+  arrives again (a resend, a live copy of a bundle op, a direct conversation's request
+  item sent again over the group after the accept, which has no number to tell) is not
+  surfaced again (`inbound.rs`). Residuals: in a direct conversation, a message written
+  offline by the other person's SECOND device, below the newest line of their first, reads
+  as read; a setting changed while the device could not share it is overwritten by
   an older entry from another device. A device that joins the note to self later gets
   each key's NEWEST entry in its bundle (`bundle.rs`), so old read marks never crowd the
   person's spaces out of the budget; an older concurrent read mark left out only reads as
