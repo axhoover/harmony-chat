@@ -373,8 +373,8 @@ pub(crate) const ENTRIES: &[Entry] = &[
         "video-resolution",
         S::Voice,
         "Screen-share resolution",
-        "Higher looks sharper but uses more CPU and bandwidth. Applies to your next share.",
-        "screen share quality 720p 1080p",
+        "Higher looks sharper but uses more CPU and bandwidth. Original sends the screen or window at its own size. Applies to your next share.",
+        "screen share quality 720p 1080p original native ultrawide",
     ),
     e("video-fps", S::Voice, "Screen-share frame rate", "", "screen share fps frames"),
     e(

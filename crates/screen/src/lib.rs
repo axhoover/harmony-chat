@@ -55,9 +55,9 @@ mod mux;
 mod pipeline;
 mod sources;
 
-// Shared capture-dimension helpers, used by the real macOS + Windows backends. Gated to those
-// targets so a viewer-only build (e.g. Linux) does not flag them unused.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+// Shared capture-dimension helpers, used by the real macOS + Windows backends. Compiled everywhere so its tests run on every CI runner; only the capture backends
+// (macOS, Windows) call it.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 mod scale;
 
 #[cfg(target_os = "macos")]

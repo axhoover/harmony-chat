@@ -2065,6 +2065,78 @@ mod tests {
         assert!(frames >= 1, "the frames before the end were still sent");
     }
 
+    /// A capture that delivers `frames` frames and then nothing (a still screen, or a game
+    /// in exclusive full screen that Windows cannot capture), without ending.
+    struct StillCapture {
+        inner: harmony_screen::SyntheticScreenCapture,
+        left: usize,
+    }
+
+    impl ScreenCapture for StillCapture {
+        fn next_frame(&mut self) -> Option<harmony_screen::RawFrame> {
+            self.left = self.left.checked_sub(1)?;
+            self.inner.next_frame()
+        }
+        fn dimensions(&self) -> (u32, u32) {
+            self.inner.dimensions()
+        }
+        fn ended(&self) -> bool {
+            false
+        }
+    }
+
+    /// Alex's share of a full-screen game (2026-12-29) went to "loading" and then a black,
+    /// frozen tile: while the capture delivers nothing new, no frame left at all, so
+    /// watchers timed the share out (2 s). The worker must keep sending the last picture.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn screen_share_keeps_sending_the_last_frame_while_the_screen_is_still() {
+        let (w, h) = (64u32, 48u32);
+        let cfg = EncodeConfig {
+            fps: 12,
+            bitrate_bps: 500_000,
+        };
+        let capture: Box<dyn ScreenCapture + Send> = Box::new(StillCapture {
+            inner: harmony_screen::SyntheticScreenCapture::new(w, h).expect("capture"),
+            left: 1,
+        });
+        let encoder = ScreenEncoder::new(w, h, cfg).expect("encoder");
+        let (tx, mut rx) = mpsc::channel::<ScreenSegmentMsg>(16);
+        let control = Arc::new(watch::ShareControl::new(cfg.bitrate_bps));
+        let worker_control = Arc::clone(&control);
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            run_screen_worker(
+                SpaceId::from_label("screen-still"),
+                1,
+                capture,
+                encoder,
+                100,
+                tx,
+                worker_control,
+            )
+        });
+        let first = rx
+            .blocking_recv()
+            .and_then(|m| m.segment)
+            .expect("first frame");
+        assert!(first.keyframe);
+        let second = rx
+            .blocking_recv()
+            .and_then(|m| m.segment)
+            .expect("a repeat");
+        let waited = started.elapsed();
+        assert!(!second.bytes.is_empty());
+        assert!(
+            waited >= screen::SCREEN_REPEAT_AFTER && waited < screen::SCREEN_REPEAT_AFTER * 2,
+            "the last frame is sent again after about {:?}, not {waited:?}",
+            screen::SCREEN_REPEAT_AFTER
+        );
+        control.stop.store(true, Ordering::Relaxed);
+        drop(rx);
+        handle.join().expect("worker exits");
+    }
+
     use std::cell::Cell;
     use std::net::{Ipv4Addr, SocketAddr};
 

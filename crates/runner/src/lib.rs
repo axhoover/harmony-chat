@@ -198,8 +198,9 @@ pub const TYPING_BEAT_INTERVAL_MS: u64 = 4_000;
 /// the bitrate is DERIVED from the resulting pixel rate. Defaults to 1080p/30.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScreenQuality {
-    /// Capture downscale target: the frame HEIGHT in pixels (width follows the display
-    /// aspect ratio). The app's picker offers 720 and 1080.
+    /// Capture downscale target: the frame HEIGHT in pixels (width follows the source's
+    /// aspect ratio), or `0` for the source's own resolution (up to the encoder's
+    /// 3840x2160). The app's picker offers 720, 1080 and Original.
     pub max_height: u32,
     /// Capture + encode frame rate (frames/sec). The app's picker offers 30 and 60.
     pub fps: u32,
