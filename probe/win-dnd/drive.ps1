@@ -36,6 +36,8 @@ public static class Drv {
   public static string Drag(string path,int sx,int sy,int tx,int ty){
      var f=new Form(); f.StartPosition=FormStartPosition.Manual; f.Location=new Point(sx-40,sy-40); f.Size=new Size(80,80); f.TopMost=true; f.Show(); Application.DoEvents();
      SetCursorPos(sx,sy); Thread.Sleep(100); mouse_event(2,0,0,0,UIntPtr.Zero);
+     for(int i=0;i<10;i++){ Thread.Sleep(30); Application.DoEvents(); }
+     Console.WriteLine("button down seen: " + (Control.MouseButtons & MouseButtons.Left));
      var t=new Thread(()=>{ Thread.Sleep(600); for(int i=1;i<=40;i++){ SetCursorPos(sx+(tx-sx)*i/40, sy+(ty-sy)*i/40); mouse_event(1,0,0,0,UIntPtr.Zero); Thread.Sleep(40);} for(int i=0;i<10;i++){ mouse_event(1,1,0,0,UIntPtr.Zero); Thread.Sleep(60); mouse_event(1,-1,0,0,UIntPtr.Zero); Thread.Sleep(60);} Thread.Sleep(500); mouse_event(4,0,0,0,UIntPtr.Zero);});
      t.Start();
      var d=new DataObject(); var sc=new System.Collections.Specialized.StringCollection(); sc.Add(path); d.SetFileDropList(sc);
