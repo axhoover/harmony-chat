@@ -20,7 +20,7 @@ impl LoopState {
             AvatarChange::Keep => engine.own_profile().and_then(|profile| profile.avatar),
             AvatarChange::Clear => None,
             AvatarChange::Set(image) => {
-                let (bytes, mime) = normalize_avatar_image(&image)?;
+                let (bytes, mime) = super::space_icons::normalize_off_loop(image).await?;
                 let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
                 // Serve (and pin) the normalized bytes; the engine only ever sees
                 // the resulting reference — bytes never enter the engine.
