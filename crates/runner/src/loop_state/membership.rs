@@ -802,13 +802,19 @@ impl LoopState {
             }
             // Re-check the invite at issue time (DEFERRED.md #117): it may have
             // been revoked, used up or expired while the request waited.
-            let invite_key = match engine.admission(
+            // An invite of ours still queued behind another commit cannot be
+            // used yet (the add counts its use): hold the joiner until it lands.
+            let invite_key = match self.admission_check(
+                engine,
                 space,
                 &invite.key_package,
                 invite.proof.as_ref(),
-                now_ms(),
             ) {
-                Ok(check) => match check.admission {
+                Ok((_, true)) => {
+                    waiting.push(invite);
+                    continue;
+                }
+                Ok((check, false)) => match check.admission {
                     harmony_core_types::Admission::Admit { invite } => invite,
                     other => {
                         tracing::info!(space = ?space, admission = ?other, "queued joiner no longer admitted; dropping");

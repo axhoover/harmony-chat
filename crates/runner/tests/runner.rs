@@ -5866,3 +5866,70 @@ async fn quitting_during_a_call_leaves_the_call() {
     b.handle.shutdown().await;
     timeout(T, b.join).await.expect("b ended").expect("b clean");
 }
+
+/// An invite made while another change to the space is still settling is only
+/// QUEUED when its link is handed out. A joiner who pastes that link at once
+/// must still be let in (and never told the invite is unknown), not refused
+/// and left waiting for a retry a minute and a half later.
+#[tokio::test]
+async fn an_invite_made_while_another_change_settles_admits_at_once() {
+    init_tracing();
+    let ch = space();
+    // A's commits settle for 3 s, so the first invite is still pending when
+    // the second is made.
+    let a = spawn_peer_cfg("alice", engine_config_settle(3_000)).await;
+    let c = spawn_peer("carol").await;
+    let b = spawn_peer("bob").await;
+    let mut c_events = c.handle.events().expect("c events");
+    let mut b_events = b.handle.events().expect("b events");
+    found_and_join(&a, &c, &mut c_events, &ch).await;
+    let a_addr = a.handle.local_peer_addr();
+
+    // Two links in a row: the first one's commit is in flight, so the second
+    // (the one B gets) is only queued when its link is handed out.
+    timeout(
+        T,
+        a.handle.create_invite(ch.clone(), InviteOptions::default()),
+    )
+    .await
+    .expect("invite timeout")
+    .expect("first invite ok");
+    let seed = timeout(
+        T,
+        a.handle.create_invite(ch.clone(), InviteOptions::default()),
+    )
+    .await
+    .expect("invite timeout")
+    .expect("invite ok");
+
+    let ticket = JoinTicket {
+        invite: Some(seed),
+        name: "Bob".into(),
+        note: String::new(),
+        relay: None,
+        topic_check: None,
+        followed: false,
+    };
+    timeout(
+        T,
+        b.handle.join_space_with(ch.clone(), vec![a_addr], ticket),
+    )
+    .await
+    .expect("join timeout")
+    .expect("join ok");
+    timeout(Duration::from_secs(30), async {
+        loop {
+            match b_events.recv().await {
+                Some(ev) if is_joined(&ev, &ch) => break,
+                Some(EngineEvent::JoinRefused { reason, .. }) => {
+                    panic!("the inviter refused a link it just made: {reason:?}")
+                }
+                Some(_) => continue,
+                None => panic!("stream closed"),
+            }
+        }
+    })
+    .await
+    .expect("B admitted without waiting for a retry");
+    shutdown_all(vec![a, b, c]).await;
+}
