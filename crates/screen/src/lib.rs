@@ -52,6 +52,10 @@ mod encode;
 mod error;
 mod frame;
 mod mux;
+// BGRA -> NV12 for the Windows hardware encoder. Compiled everywhere so its tests run on
+// every CI runner.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod nv12;
 mod pipeline;
 // Drawing the pointer into a frame (Desktop Duplication delivers it apart). Compiled
 // everywhere so its tests run on every CI runner; only the Windows capture calls it.
@@ -79,6 +83,12 @@ mod capture_win;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod capture_dda;
+
+// The Windows Media Foundation HARDWARE encoder backend (NVENC / AMF / Quick Sync through
+// the driver's encoder transform). COM FFI island; scoped allow, audited blocks.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod encode_mf;
 
 // The macOS VideoToolbox HARDWARE encoder backend. The lone `unsafe` island (VideoToolbox /
 // CoreMedia / CoreVideo are C FFI); scoped allow, audited blocks. Other targets never see it.
