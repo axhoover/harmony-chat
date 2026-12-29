@@ -511,4 +511,21 @@ mod tests {
         assert!(paste_listener_js().contains(&MAX_PASTE_BYTES.to_string()));
         assert!(!paste_listener_js().contains("MAX_PASTE"));
     }
+
+    /// A pasted screenshot did nothing on Windows when the script ran before the
+    /// message box was in the page (it bailed out) or the box was replaced: the
+    /// listener must sit on the document, find the box by id at paste time, and send
+    /// through the newest run's channel.
+    #[test]
+    fn a_paste_reaches_a_message_box_added_after_the_listener() {
+        let js = paste_listener_js();
+        assert!(js.contains("document.addEventListener('paste'"));
+        assert!(!js.contains("getElementById"), "must not look the box up at install time");
+        assert!(js.contains(&format!("t.id !== '{}'", crate::COMPOSER_INPUT_ID)));
+        assert!(js.contains("window.__harmonyPasteSend = (msg) => dioxus.send(msg);"));
+        // The channel is updated BEFORE the once-only guard returns.
+        let update = js.find("window.__harmonyPasteSend =").unwrap_or(usize::MAX);
+        let guard = js.find("if (window.__harmonyPaste) return;").unwrap_or(0);
+        assert!(update < guard);
+    }
 }

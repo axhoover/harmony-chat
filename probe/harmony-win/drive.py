@@ -8,6 +8,8 @@ here = os.path.dirname(os.path.abspath(__file__))
 data = tempfile.mkdtemp(prefix="harmony-" + tag + "-")
 env = dict(os.environ, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS="--remote-debugging-port=9222",
            HARMONY_DATA_DIR=data, HARMONY_NET="local")
+subprocess.run(["reg", "add", r"HKCU\Software\Policies\Microsoft\Edge\WebView2\AdditionalBrowserArguments",
+                "/v", os.path.basename(exe), "/t", "REG_SZ", "/d", "--remote-debugging-port=9222", "/f"])
 proc = subprocess.Popen([exe], env=env)
 print(f"[{tag}] started pid {proc.pid}", flush=True)
 
@@ -27,7 +29,11 @@ for _ in range(120):
     except Exception:
         pass
     time.sleep(1)
-print(f"[{tag}] devtools {url}", flush=True)
+print(f"[{tag}] devtools {url} alive={proc.poll() is None}", flush=True)
+if not url:
+    print(subprocess.run(["netstat", "-ano", "-p", "tcp"], capture_output=True, text=True).stdout[-3000:])
+    print(subprocess.run(["tasklist"], capture_output=True, text=True).stdout[-3000:])
+    sys.exit(1)
 ws = websocket.create_connection(url, suppress_origin=True, timeout=60)
 n = [0]
 def ev(expr):
