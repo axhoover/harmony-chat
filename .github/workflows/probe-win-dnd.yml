@@ -1,0 +1,26 @@
+name: probe-win-dnd (temporary)
+on:
+  push:
+    branches: [claude/project-thread-ofe6wm]
+    paths: [probe/**, .github/workflows/probe-win-dnd.yml]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: probe/win-dnd
+      - run: cargo build --locked
+        working-directory: probe/win-dnd
+      - run: powershell -STA -ExecutionPolicy Bypass -File drive.ps1 "$PWD\target\debug\win-dnd-probe.exe"
+        shell: pwsh
+        working-directory: probe/win-dnd
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: shots
+          path: probe/win-dnd/*.png
