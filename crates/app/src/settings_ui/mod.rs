@@ -209,9 +209,10 @@ pub(crate) fn Frame(
     // scrolling, not only clicks. Defensive: a missing pane just no-ops.
     use_future(move || async move {
         let mut eval = document::eval(
-            "requestAnimationFrame(() => { \
+            "let tries = 0; \
+             const install = () => { \
                const c = document.querySelector('.settings-content'); \
-               if (!c) return; \
+               if (!c) { if (tries++ < 60) requestAnimationFrame(install); return; } \
                const report = () => { \
                  const top = c.getBoundingClientRect().top; \
                  const secs = c.querySelectorAll('.settings-anchor'); \
@@ -224,7 +225,8 @@ pub(crate) fn Frame(
                }; \
                c.addEventListener('scroll', report); \
                report(); \
-             });",
+             }; \
+             requestAnimationFrame(install);",
         );
         while let Ok(id) = eval.recv::<String>().await {
             if let Some(next) = Section::from_anchor(&id) {
