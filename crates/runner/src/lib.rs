@@ -88,13 +88,12 @@
 //! transport and schedules the same catch-up — no key-package / welcome dance.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harmony_core_types::{
     AvatarMime, ChannelId, Content, IdentityId, Message, MessageId, Post, PresenceState,
-    ProfileRecord, SignatureKey, SpaceId, AVATAR_TARGET_DIM, MAX_AVATAR_BYTES,
+    ProfileRecord, SignatureKey, SpaceId,
 };
 use harmony_engine::{Engine, EngineEvent, PeerHint, TrackId};
 use harmony_transport::{IrohTransport, PeerAddr, TopicKey, Transport, TransportError};
@@ -226,7 +225,6 @@ impl ScreenQuality {
     }
 }
 
-use image::{imageops::FilterType, ImageFormat};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
@@ -364,43 +362,6 @@ pub(crate) const RESERVE_BLOCK: u64 = 1024;
 /// persisted reservation without a higher one being durable first.
 pub(crate) const REFILL_WATERMARK: u64 = 128;
 
-/// Hard cap on the RAW (encoded) bytes of an uploaded image we will even attempt
-/// to decode — a guard against decode bombs applied BEFORE the bytes reach the
-/// decoder. The decoded + re-encoded result is separately bounded by
-/// [`MAX_AVATAR_BYTES`].
-pub(crate) const MAX_AVATAR_SOURCE_BYTES: usize = 8 * 1024 * 1024;
-
-/// Decode an untrusted image, downscale it to the [`AVATAR_TARGET_DIM`] square, and
-/// re-encode it to PNG, returning the normalized bytes + their [`AvatarMime`].
-///
-/// This is the ONE place raw image bytes are handled; it lives in the runner (the
-/// impure shell), never the engine. Pure CPU and total: a malformed or oversize
-/// image yields a typed [`RunnerError::Image`], never a panic. The encoded output
-/// is rejected if it exceeds [`MAX_AVATAR_BYTES`].
-pub(crate) fn normalize_avatar_image(input: &[u8]) -> Result<(Vec<u8>, AvatarMime), RunnerError> {
-    if input.len() > MAX_AVATAR_SOURCE_BYTES {
-        return Err(RunnerError::Image(format!(
-            "source image is {} bytes, over the {MAX_AVATAR_SOURCE_BYTES}-byte decode guard",
-            input.len()
-        )));
-    }
-    let image =
-        image::load_from_memory(input).map_err(|e| RunnerError::Image(format!("decode: {e}")))?;
-    // `resize_to_fill` crops to a centered square at the target dimension.
-    let resized = image.resize_to_fill(AVATAR_TARGET_DIM, AVATAR_TARGET_DIM, FilterType::Lanczos3);
-    let mut out = Vec::new();
-    resized
-        .write_to(&mut Cursor::new(&mut out), ImageFormat::Png)
-        .map_err(|e| RunnerError::Image(format!("encode: {e}")))?;
-    if out.len() as u64 > u64::from(MAX_AVATAR_BYTES) {
-        return Err(RunnerError::Image(format!(
-            "normalized avatar is {} bytes, over the {MAX_AVATAR_BYTES}-byte cap",
-            out.len()
-        )));
-    }
-    Ok((out, AvatarMime::Png))
-}
-
 /// Encode a [`PeerAddr`] into the opaque [`PeerHint`] the engine threads through a
 /// profile pull / avatar fetch effect without interpreting it.
 pub(crate) fn encode_peer(addr: &PeerAddr) -> PeerHint {
@@ -524,7 +485,7 @@ pub enum RunnerError {
     /// The OS random-number generator failed while minting a space topic key.
     #[error("could not generate a channel topic key: {0}")]
     Rng(String),
-    #[error("avatar image normalization error: {0}")]
+    #[error("picture error: {0}")]
     Image(String),
     #[error("file attachment error: {0}")]
     File(String),
@@ -594,6 +555,10 @@ pub struct ProfileView {
 pub struct RawImage {
     pub bytes: Vec<u8>,
     pub mime_hint: Option<String>,
+    /// The square the person framed in the crop step, in pixels of the upright
+    /// picture ([`PicturePreview::width`] by [`PicturePreview::height`]); `None`
+    /// takes the centred largest square.
+    pub crop: Option<SquareCrop>,
 }
 
 /// A raw file the GUI staged to send as an attachment: the bytes plus the original
@@ -889,7 +854,7 @@ pub const DEFAULT_INVITE_VALIDITY_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub(crate) enum AvatarChange {
     Keep,
     Clear,
-    Set(Vec<u8>),
+    Set(RawImage),
 }
 
 /// Commands sent from a [`RunnerHandle`] to the engine-owning task.
@@ -918,7 +883,7 @@ pub(crate) enum Command {
     /// image, serve it, then queue the context edit (needs Manage space).
     SetSpaceIcon {
         space: SpaceId,
-        image: Option<Vec<u8>>,
+        image: Option<RawImage>,
         reply: oneshot::Sender<Result<(), RunnerError>>,
     },
     /// Delete `space` for everyone (owner only, DEFERRED.md #119): a queued
@@ -1565,8 +1530,9 @@ impl RunnerHandle {
     }
 
     /// Set `space`'s icon (its picture in the space list) from `image` (PNG, JPEG,
-    /// WebP or GIF bytes, at most 8 MiB), or clear it with `None`. Needs Manage
-    /// space. The image is decoded, cropped to a centred square, scaled to
+    /// WebP or GIF bytes, at most [`MAX_AVATAR_SOURCE_BYTES`]), or clear it with
+    /// `None`. Needs Manage space. The image is decoded, cut to the square the
+    /// person framed (`RawImage::crop`, see [`picture_preview`]), scaled to
     /// 256 px and re-encoded as PNG (so no metadata of the original travels),
     /// then served from our blob store; only its
     /// [`FileRef`](harmony_core_types::FileRef) goes into the space's context, by
@@ -1577,7 +1543,7 @@ impl RunnerHandle {
     pub async fn set_space_icon(
         &self,
         space: SpaceId,
-        image: Option<Vec<u8>>,
+        image: Option<RawImage>,
     ) -> Result<(), RunnerError> {
         self.request(|reply| Command::SetSpaceIcon {
             space,
@@ -2344,7 +2310,11 @@ impl RunnerHandle {
             display_name,
             color,
             status,
-            avatar: AvatarChange::Set(avatar_image),
+            avatar: AvatarChange::Set(RawImage {
+                bytes: avatar_image,
+                mime_hint: None,
+                crop: None,
+            }),
             reply,
         })
         .await?
@@ -2407,7 +2377,7 @@ impl RunnerHandle {
         avatar_source: Option<RawImage>,
     ) -> Result<(), RunnerError> {
         let avatar = match avatar_source {
-            Some(raw) => AvatarChange::Set(raw.bytes),
+            Some(raw) => AvatarChange::Set(raw),
             None => AvatarChange::Keep,
         };
         self.request(|reply| Command::SetProfile {
@@ -2708,6 +2678,11 @@ impl Runner {
 }
 
 mod catch_up;
+mod picture;
+pub use picture::{
+    normalize_avatar_image, picture_preview, PicturePreview, SquareCrop, MAX_AVATAR_SOURCE_BYTES,
+    PICTURE_PREVIEW_DIM,
+};
 pub mod link;
 mod loop_state;
 mod media_stream;
@@ -2777,7 +2752,10 @@ mod tests {
         });
         let mut bytes = Vec::new();
         image::DynamicImage::ImageRgb8(img)
-            .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
             .expect("encode test png");
         bytes
     }
@@ -2785,34 +2763,21 @@ mod tests {
     /// Acceptance #7: a valid image normalizes to <= cap and the target square.
     #[test]
     fn normalizes_a_valid_image_to_target_dims_and_cap() {
-        let (bytes, mime) = normalize_avatar_image(&png(640, 400)).expect("normalize");
+        let (bytes, mime) = normalize_avatar_image(&png(640, 400), None).expect("normalize");
         assert_eq!(mime, AvatarMime::Png);
         assert!(
-            bytes.len() as u32 <= MAX_AVATAR_BYTES,
+            bytes.len() as u32 <= harmony_core_types::MAX_AVATAR_BYTES,
             "normalized avatar is within the cap"
         );
         let decoded = image::load_from_memory(&bytes).expect("re-decode normalized");
         assert_eq!(
             (decoded.width(), decoded.height()),
-            (AVATAR_TARGET_DIM, AVATAR_TARGET_DIM),
+            (
+                harmony_core_types::AVATAR_TARGET_DIM,
+                harmony_core_types::AVATAR_TARGET_DIM
+            ),
             "downscaled to the target square"
         );
-    }
-
-    /// Acceptance #7: a malformed image returns a typed error, never a panic.
-    #[test]
-    fn malformed_image_is_a_typed_error() {
-        let err = normalize_avatar_image(b"definitely not an image").unwrap_err();
-        assert!(matches!(err, RunnerError::Image(_)));
-    }
-
-    /// Acceptance #7: input over the pre-decode size guard is a typed error (we
-    /// never hand oversize bytes to the decoder).
-    #[test]
-    fn oversize_source_is_rejected_before_decode() {
-        let huge = vec![0u8; MAX_AVATAR_SOURCE_BYTES + 1];
-        let err = normalize_avatar_image(&huge).unwrap_err();
-        assert!(matches!(err, RunnerError::Image(_)));
     }
 
     /// A dialable-but-fake address for resolution tests (no network).
@@ -2887,9 +2852,11 @@ mod tests {
         let RawImage {
             bytes: _,
             mime_hint: _,
+            crop: _,
         } = RawImage {
             bytes: Vec::new(),
             mime_hint: None,
+            crop: None,
         };
     }
 }

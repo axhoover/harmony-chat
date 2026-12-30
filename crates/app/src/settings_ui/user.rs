@@ -88,9 +88,9 @@ fn ProfileSection() -> Element {
         return rsx! {};
     };
     let settings = ui.settings.read().clone();
-    // A picture chosen but not saved yet (bytes + file name for the hint).
-    let mut staged_avatar = use_signal(|| None::<RawImage>);
-    let mut staged_name = use_signal(|| None::<String>);
+    // A picked picture waiting in the crop step: the bytes to send and its preview.
+    let mut cropping = use_signal(|| None::<(Vec<u8>, crate::picture_crop::CropSource)>);
+    let mut avatar_busy = use_signal(|| false);
     // The runner's typed validation errors, shown inline (the GUI never re-implements
     // the caps).
     let mut profile_error = use_signal(String::new);
@@ -104,34 +104,45 @@ fn ProfileSection() -> Element {
     let choose_avatar = move |_| {
         spawn(async move {
             let Some(file) = crate::file_dialog::AsyncFileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                .add_filter("Images", crate::picture_crop::PICTURE_EXTENSIONS)
                 .set_title("Choose a profile picture")
                 .pick_file()
                 .await
             else {
                 return; // cancelled
             };
-            let name = file.file_name();
-            let mime_hint = name
-                .rsplit_once('.')
-                .map(|(_, ext)| ext.to_ascii_lowercase());
             let bytes = file.read().await;
-            staged_name.set(Some(name));
-            staged_avatar.set(Some(RawImage { bytes, mime_hint }));
+            avatar_busy.set(true);
             profile_error.set(String::new());
+            match crate::picture_crop::prepare(bytes).await {
+                Ok(ready) => cropping.set(Some(ready)),
+                Err(text) => profile_error.set(text),
+            }
+            avatar_busy.set(false);
         });
     };
-    let save_avatar = move |_| {
-        let Some(raw) = staged_avatar.peek().clone() else {
+    // Save the framed picture. It must reach the runner even if Settings closes
+    // meanwhile, so the call is detached; only the report back is ours.
+    let mut save_avatar = move |raw: RawImage| {
+        let Some(session) = ui.session.peek().clone() else {
             return;
         };
+        let current = ui.settings.peek().clone();
+        let name = local_display_name(&current, &session.username);
+        avatar_busy.set(true);
+        profile_error.set(String::new());
+        let done = crate::picture_crop::run_detached(async move {
+            session
+                .handle
+                .set_own_profile(name, current.status, current.message_color, Some(raw))
+                .await
+        });
         spawn(async move {
-            // Clear the staged picture only once the runner accepted it.
-            push_profile(ui, profile_error, Some(raw)).await;
-            if profile_error.peek().is_empty() {
-                staged_avatar.set(None);
-                staged_name.set(None);
+            if let Ok(Err(e)) = done.await {
+                tracing::warn!("profile picture not saved: {e}");
+                profile_error.set(crate::picture_crop::picture_error_text(&e.to_string()));
             }
+            avatar_busy.set(false);
         });
     };
 
@@ -238,15 +249,34 @@ fn ProfileSection() -> Element {
                         }
                     }
                     div { class: "avatar-picker-actions",
-                        button { id: ctl("profile-avatar"), class: "btn-ghost", onclick: choose_avatar, "Choose image…" }
-                        if staged_avatar.read().is_some() {
-                            button { class: "btn-accent", onclick: save_avatar, "Save picture" }
+                        button {
+                            id: ctl("profile-avatar"),
+                            class: "btn-ghost",
+                            disabled: avatar_busy(),
+                            onclick: choose_avatar,
+                            "Choose image…"
+                        }
+                        if avatar_busy() {
+                            span { class: "settings-hint", role: "status", "Saving…" }
                         }
                     }
                 }
             }
-            if let Some(name) = staged_name.read().clone() {
-                div { class: "settings-hint", "Selected, not saved yet: {name}" }
+            if let Some((bytes, source)) = cropping() {
+                crate::picture_crop::PictureCropper {
+                    source,
+                    title: "Frame your profile picture".to_string(),
+                    round: true,
+                    on_save: move |crop| {
+                        cropping.set(None);
+                        save_avatar(RawImage {
+                            bytes: bytes.clone(),
+                            mime_hint: None,
+                            crop: Some(crop),
+                        });
+                    },
+                    on_cancel: move |_| cropping.set(None),
+                }
             }
             if !profile_error.read().is_empty() {
                 div { class: "modal-error", role: "alert", "{profile_error}" }
