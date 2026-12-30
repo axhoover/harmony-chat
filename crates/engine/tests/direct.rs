@@ -523,6 +523,26 @@ fn a_linked_device_joins_the_conversation_and_the_note_to_self() {
     pump(&mut [&mut a, &mut b, &mut phone], 2, sent, later);
     assert!(texts(&b, &DM).contains(&"from my phone".to_string()));
     assert!(texts(&a, &DM).contains(&"from my phone".to_string()));
+
+    // What the laptop read in the conversation, the phone reads too once the
+    // mark reaches it (rule R17; the runner sends conversation marks through
+    // the note to self like a space's, Alex 2026-12-29).
+    let general = harmony_core_types::ChannelId::GENERAL;
+    let reply = b
+        .engine
+        .send_op(&DM, post("read me anywhere"), None, later + 1)
+        .unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 1, reply, later + 1);
+    let unread = |dev: &mut Node| dev.engine.unread_lines(&DM, &general, 50).unwrap().len();
+    assert!(unread(&mut a) > 0 && unread(&mut phone) > 0);
+    let mark = a.engine.mark_read(&DM, &general).unwrap().unwrap();
+    assert_eq!(unread(&mut a), 0);
+    assert!(phone.engine.merge_read_mark(&DM, &general, &mark).unwrap());
+    assert_eq!(
+        unread(&mut phone),
+        0,
+        "read on the laptop, read on the phone"
+    );
 }
 
 fn follow_entry(space: &SpaceId, joined: bool) -> Content {
@@ -1060,4 +1080,92 @@ fn a_welcome_into_anything_but_the_conversation_is_refused() {
         Some(DirectStatus::RequestSent { .. })
     ));
     assert!(!a.engine.active_spaces().contains(&DM));
+}
+
+/// How many times `events` surface the message `id` as received.
+fn surfaced(events: &[EngineEvent], id: &harmony_core_types::MessageId) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, EngineEvent::MessageReceived(m) if &m.id == id))
+        .count()
+}
+
+/// Alex 2026-12-29: unread badges on direct messages counted messages twice.
+/// A request's first messages reach the recipient inside the request, and the
+/// requester sends them again over the group once it is accepted: the second
+/// copy must not surface as a new message (it bumped the badge again).
+#[test]
+fn a_first_message_that_comes_twice_counts_as_one_unread() {
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let now = 1_000_000;
+    shared_space(&mut [&mut a, &mut b], "club", now);
+    let t = now + 10_000;
+    let start = a.engine.start_direct(&DM, KEY, &b.id, t).unwrap();
+    pump(&mut [&mut a, &mut b], 0, start, t);
+    let sent = a.engine.send_op(&DM, post("hi bob"), None, t).unwrap();
+    pump(&mut [&mut a, &mut b], 0, sent, t);
+    let first = a.engine.history(&DM).unwrap()[0].id.clone();
+
+    let mut seen = Vec::new();
+    let accept = b.engine.accept_direct(&DM, t + 1).unwrap();
+    seen.extend(pump(&mut [&mut a, &mut b], 1, accept, t + 1).swap_remove(1));
+    for k in 1..4 {
+        seen.extend(tick_all(&mut [&mut a, &mut b], t + k * 5_000).swap_remove(1));
+    }
+    assert_eq!(status(&b, &DM), Some(DirectStatus::Active));
+    assert_eq!(surfaced(&seen, &first), 1, "surfaced once");
+    assert_eq!(
+        b.engine
+            .unread_lines(&DM, &harmony_core_types::ChannelId::GENERAL, 50)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Direct-message ops carry no number, so a read mark falls back to Lamport
+/// time there. A message the other person wrote while offline carries a LOW time
+/// (they had not seen ours yet): reading the conversation before it arrives must
+/// not count it read (logic review L2, for conversations; Alex 2026-12-29).
+#[test]
+fn a_direct_message_written_offline_is_unread_when_it_lands() {
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let now = 1_000_000;
+    shared_space(&mut [&mut a, &mut b], "club", now);
+    let t = now + 10_000;
+    let start = a.engine.start_direct(&DM, KEY, &b.id, t).unwrap();
+    pump(&mut [&mut a, &mut b], 0, start, t);
+    let accept = b.engine.accept_direct(&DM, t + 1).unwrap();
+    pump(&mut [&mut a, &mut b], 1, accept, t + 1);
+    tick_all(&mut [&mut a, &mut b], t + 5_000);
+    assert_eq!(status(&a, &DM), Some(DirectStatus::Active));
+    let general = harmony_core_types::ChannelId::GENERAL;
+
+    // Bob writes while offline; Alice, meanwhile, writes twice and reads.
+    let held = b
+        .engine
+        .send_op(&DM, post("written offline"), None, t + 6_000)
+        .unwrap();
+    let held = routed(&mut b, held, t + 6_000);
+    b.online = false;
+    for (k, text) in ["one", "two"].into_iter().enumerate() {
+        let sent = a
+            .engine
+            .send_op(&DM, post(text), None, t + 7_000 + k as u64)
+            .unwrap();
+        pump(&mut [&mut a, &mut b], 0, sent, t + 7_000 + k as u64);
+    }
+    a.engine.mark_read(&DM, &general).unwrap();
+
+    // Bob is back: his message lands with a Lamport time below Alice's.
+    b.online = true;
+    let events = pump(&mut [&mut a, &mut b], 1, held, t + 9_000);
+    assert!(events[0]
+        .iter()
+        .any(|e| matches!(e, EngineEvent::MessageReceived(m) if m.author == b.id)));
+    let unread = a.engine.unread_lines(&DM, &general, 50).unwrap();
+    assert_eq!(unread.len(), 1, "Bob's late message is unread");
+    assert_eq!(unread[0].content.post().unwrap().text, "written offline");
 }
