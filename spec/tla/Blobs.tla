@@ -18,7 +18,7 @@
 (* names it: a store clean-up deletes every other blob. Whether a blob is  *)
 (* kept the moment it is stored is the second choice modelled:             *)
 (*                                                                          *)
-(*   KeepAtOnce = FALSE - the code before L19: a stored blob joined the    *)
+(*   KeepAtOnce = FALSE - the code before L21: a stored blob joined the    *)
 (*                   keep-set only at the next periodic refresh, so a      *)
 (*                   clean-up in between deleted a just-set profile        *)
 (*                   picture on the device that set it (the only copy);    *)
