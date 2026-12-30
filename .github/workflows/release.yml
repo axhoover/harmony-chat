@@ -151,14 +151,19 @@ jobs:
             fi
           fi
 
+          # The description: the fixed download and first-launch text, then this version's
+          # notes from docs/release-notes/ when they are already on main. Without them,
+          # GitHub lists the merged pull requests; notes merged later replace that list
+          # (release-notes.yml, and the publish job below).
           notes="${RUNNER_TEMP}/notes.md"
-          {
-            echo 'Downloads: `macos-aarch64` for Apple silicon Macs, `macos-x86_64` for Intel Macs, `windows-x86_64` for Windows, and the `.AppImage` or `.deb` for Linux.'
-            echo
-            echo 'An installed Harmony updates itself from this release: it checks each download against the size and SHA-256 in `harmony-update.json` before it installs anything. Only the AppImage updates itself on Linux.'
-            echo
-            echo 'These builds are not signed with a paid certificate. On first launch macOS asks you to right-click > Open (or allow the app under System Settings > Privacy & Security) and Windows SmartScreen asks you to choose "More info" > "Run anyway".'
-          } > "$notes"
+          notes_file="docs/release-notes/${TAG}.md"
+          if [[ -s "$notes_file" ]]; then
+            generate=false
+          else
+            notes_file=""
+            generate=true
+          fi
+          scripts/release-body.sh "$notes_file" > "$notes"
 
           release_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases" \
             -f tag_name="$TAG" \
@@ -167,7 +172,7 @@ jobs:
             -F body="@${notes}" \
             -F draft=true \
             -F prerelease=false \
-            -F generate_release_notes=true \
+            -F generate_release_notes="$generate" \
             --jq '.id')"
           echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
 
@@ -473,7 +478,19 @@ jobs:
             echo "Uploaded ${name}"
           done
 
+          # Notes merged to main while the builds ran become the description now, so the
+          # release goes out with them (the release is still a draft until this PATCH).
+          # Read from main, which only takes reviewed pull requests; no notes, no change.
+          body_args=()
+          git fetch --quiet --depth=1 origin main
+          if git cat-file -e "FETCH_HEAD:docs/release-notes/v${VERSION}.md" 2>/dev/null; then
+            git show "FETCH_HEAD:docs/release-notes/v${VERSION}.md" > "${RUNNER_TEMP}/notes-src.md"
+            "${GITHUB_WORKSPACE}/scripts/release-body.sh" "${RUNNER_TEMP}/notes-src.md" > "${RUNNER_TEMP}/body.md"
+            body_args=(-F "body=@${RUNNER_TEMP}/body.md")
+          fi
+
           gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            "${body_args[@]}" \
             -F draft=false \
             -F prerelease=false \
             -f make_latest=true > /dev/null

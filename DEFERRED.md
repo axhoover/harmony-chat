@@ -1488,3 +1488,17 @@ ephemeral skippable `KIND_TYPING` beat. See CLAUDE.md for the invariants. Limits
      - **The anonymous envelope writer lives as long as the link**, and its uploads go up in the
        same job as the device's own frames, so folder timestamps can still tie them together. A
        fresh writer per envelope and a separate, jittered upload would hide it.
+
+## Notifications
+
+124. **OS notifications are never withdrawn once their message is read (Alex, 2026-12-30).** The
+     app posts each one with `notify_rust::Notification::show` (`crates/app/src/notify.rs`) and
+     keeps no handle, so a notification whose message was later read, on this device or on
+     another linked device (read marks sync, R17), stays in macOS Notification Center (and the
+     Windows Action Center / a Linux daemon's history) until the person clears it. A fix keeps
+     the handle (or an identifier) per channel and withdraws them when the channel's read mark
+     covers the message: `notify-rust`'s handle can `close()` on Linux only, so macOS needs
+     `UNUserNotificationCenter` `removeDeliveredNotifications(withIdentifiers:)` (which needs a
+     bundle-identified, notification-authorized app) and Windows a toast tag/group removal.
+     Low priority; revisit together with iPhone push notifications (phone alerts design), which
+     need the same "withdraw when read elsewhere" rule.
