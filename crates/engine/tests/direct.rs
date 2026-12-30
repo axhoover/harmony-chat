@@ -1082,6 +1082,43 @@ fn a_welcome_into_anything_but_the_conversation_is_refused() {
     assert!(!a.engine.active_spaces().contains(&DM));
 }
 
+/// A file attached to a message in a request that is not accepted yet must stay
+/// in the blob GC keep-set on the sender's device: the request may wait for days,
+/// and the recipient fetches the file from the sender after accepting. Found
+/// while checking PR 98's class of bug (stored data deleted by clean-up before
+/// anything refers to it).
+#[test]
+fn a_file_in_a_request_not_yet_accepted_is_kept_by_the_sender() {
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let now = 1_000_000;
+    shared_space(&mut [&mut a, &mut b], "club", now);
+    let t = now + 10_000;
+    let start = a.engine.start_direct(&DM, KEY, &b.id, t).unwrap();
+    pump(&mut [&mut a, &mut b], 0, start, t);
+    let file = harmony_core_types::FileRef {
+        hash: [42; 32],
+        size: 1_000,
+        name: "photo.png".into(),
+        mime: "image/png".into(),
+    };
+    let mut with_file = Post::text("look");
+    with_file.attachments = vec![file.clone()];
+    let sent = a
+        .engine
+        .send_op(&DM, Content::Post(with_file), None, t)
+        .unwrap();
+    pump(&mut [&mut a, &mut b], 0, sent, t);
+    assert!(matches!(
+        status(&a, &DM),
+        Some(DirectStatus::RequestSent { .. })
+    ));
+    assert!(
+        a.engine.referenced_blob_hashes().contains(&file.hash),
+        "the sender's own file in a pending request was left to the blob clean-up"
+    );
+}
+
 /// How many times `events` surface the message `id` as received.
 fn surfaced(events: &[EngineEvent], id: &harmony_core_types::MessageId) -> usize {
     events

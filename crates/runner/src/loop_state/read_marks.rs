@@ -99,7 +99,11 @@ impl LoopState {
         }
     }
 
-    async fn flush_read_marks<S: RunnerStore>(&mut self, engine: &mut Engine<S>, now: u64) {
+    pub(crate) async fn flush_read_marks<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        now: u64,
+    ) {
         let notes = Self::notes_to_self(engine);
         // A device alone in its account has nobody to tell.
         if notes.is_empty() && engine.keystore().account().live_devices().len() < 2 {
@@ -111,7 +115,8 @@ impl LoopState {
             .find(|(_, active)| *active)
             .map(|(id, _)| id.clone())
         else {
-            // The linked-spaces service starts the note to self; try again later.
+            // None yet: start it (nothing else may ever need one), and try again later.
+            self.start_note_to_self(engine).await;
             self.read_marks.flush_at = now.saturating_add(READ_MARK_FLUSH_MS);
             return;
         };

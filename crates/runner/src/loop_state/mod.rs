@@ -291,6 +291,10 @@ pub(crate) async fn run_loop<S: RunnerStore>(
         state.flush_context_edits(&mut engine);
     }
 
+    // What the person changed here in the last few seconds (a setting, what they
+    // read, a space joined or left) still waits for its write throttle: write it
+    // now, or the next launch reports an older entry over it (sync rule R17).
+    state.flush_personal_now(&mut engine).await;
     // Leave our calls first, as the person would: quitting logged no leave, so
     // every member's log kept us in the call, and after any restart the call
     // list showed us there (GUI test 2026-12-26). Bounded like the goodbye.

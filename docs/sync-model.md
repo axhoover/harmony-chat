@@ -217,6 +217,7 @@ adds it here and checks every obligation against it.
 | F11 | OpenMLS keeps a sender's message key for only 4 newer messages from that sender (`out_of_order_tolerance` 5), so a frame lost on gossip and read later by catch-up or the relay folder, after 5 live ones, can never be decrypted. Found by the simulator (docs/simulator.md) | P3 | R2, R16 | kept at 5 on purpose: the author's resend under the current generation (R2) and repair from any member's copy (R16) deliver the op anyway. Measured for a window of 64 (PQ suite, two members): a message write grows from ~2.35 KB to ~2.65 KB with no loss, up to ~9.3 KB (vs ~2.8 KB) with every other frame lost and ~15.7 KB (vs ~3.2 KB) right after 64 lost in a row, per lossy sender, and the skipped keys would sit on disk until used (forward secrecy, RFC 9420 §9.2) |
 | L1 | One op stamped at the fixed Lamport cap pinned every receiver's engine-wide clock; their later ops were dropped by everyone, in every space | P3 | R7 | **fixed** |
 | L2 | A read mark over Lamport time misses ops that arrive late with a low time (offline posts) | P8 | D3, R17 (ops named by device and number) | **fixed** |
+| L20 | Settings and read marks never synced until a space was made or left after linking (no note to self); one changed in the 10 s before quitting was never written and an older entry was applied over it at the next launch | P8 | R17 (`start_note_to_self`, `flush_personal_now`) | **fixed** |
 | L3 | Roles survived a kick or a leave, so rejoining restored them | P2 | R9 | **fixed** |
 | L4 | An older build dropped context fields it did not know when it edited the context | P1 | R11 | **fixed** |
 | L5 | Call ops name an account: one device leaving took the person out of a call another device was in | P4 | R8 | **fixed** |
@@ -448,7 +449,12 @@ adds it here and checks every obligation against it.
   writes the app's changes (newest per key, every 10 s) and reports each key's winner to
   the app, minus keys it is still writing; once the account has another device and a note
   to self, the app writes every setting the report lacks. A device alone in its account
-  writes nothing. A direct conversation's mark travels the same way (only the note to
+  writes nothing. Whatever has a mark or setting to write and finds no note to self
+  starts one (`start_note_to_self`; before, only a space joined or left after linking did,
+  so a freshly linked pair never synced either). The 10 s throttle never outlives the
+  process: quitting, and leaving the screen (a phone may be stopped there), write what
+  waits at once (`flush_personal_now`), so the next launch never reports an older entry
+  over a change made just before (L20). A direct conversation's mark travels the same way (only the note to
   self's own is kept back: nothing in it is ever unread). The app never counts a badge by
   adding one per arrival: a message from someone else in a channel not in view has the
   engine count that channel again (`helpers::schedule_badge_recount`, one count per
