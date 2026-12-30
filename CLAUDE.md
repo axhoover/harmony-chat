@@ -131,6 +131,12 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
 
 Shell / tooling:
 - `app`         — Dioxus (`dioxus-desktop`) GUI. Thin: it drives `runner`, holds no protocol logic.
+                  It writes a LOG FILE, `<data dir>/logs/harmony.log` (`logfile.rs`; 5 MB × 3 files, a week
+                  at most, never sent anywhere). Every line passes `logfile::scrub` (links, IPs, ids, the
+                  home folder); still NEVER log message text, names, keys, invite codes, relay links or
+                  passwords. Settings → Advanced → "Detailed network logging" (off by default, this device
+                  only) adds iroh/noq debug lines and keeps addresses and ids. The app's tracing target is
+                  `harmony::…` (the binary's crate name), not `harmony_app`.
 - `scrub`       — `harmony-scrub`: PURE, lossless removal of identifying METADATA from a photo or
                   video before it is sent (no I/O, no decoder, `thiserror` only). JPEG / PNG / WebP /
                   GIF are rebuilt without Exif, XMP, IPTC, comments and thumbnails, keeping pixels,
@@ -748,7 +754,9 @@ that still binds new work:
   shows in the feed of the channel its event names (`store::feed_channel`). The MEDIA
   plane is unchanged and still per SPACE (one key schedule, one set of media connections): the
   runner learns each member's room from the logged call ops (`call::note_call_op`, newest op
-  per author by `(logical, id)`) and DROPS inbound voice and screen frames from a member known
+  per author by `harmony_model::CallOrderKey` = (author's wall clock, logical, id), the
+  key `fold_calls` uses too, because a device back from being away joins with a stale Lamport
+  clock, sync rule R8 / L19) and DROPS inbound voice and screen frames from a member known
   to be in another room (`LoopState::drop_other_rooms`), before decode, mix or display. A room
   is a courtesy, NOT a confidentiality boundary: every member of the space holds the media
   keys and a member in any call still receives the frames. Use a private channel (its own
@@ -972,7 +980,8 @@ that still binds new work:
   reactions, the custom-emoji set, call lines and unread/mention counts are folded by
   `harmony_model::SpaceModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,
   `unread_after`, ...), which the app calls and never re-implements. Every fold is ORDER-INDEPENDENT:
-  it sorts by `OrderKey = (logical, MessageId)` or keeps a per-key max, so two peers that hold the
+  it sorts by `OrderKey = (logical, MessageId)` (call ops by `CallOrderKey`, the author's wall
+  clock first, R8) or keeps a per-key max, so two peers that hold the
   same set of ops show the same thing whatever order the ops arrived in. `tests.rs::
   every_fold_is_independent_of_arrival_order` checks this over random permutations; any new fold
   MUST be added to it. The crate depends on `core-types` only (no I/O, no engine).
@@ -1065,7 +1074,10 @@ that still binds new work:
   Lamport comparison. Marks merge by UNION (never newest-wins) and follow the person: the runner
   (`loop_state/read_marks.rs`) writes them into the note to self as `PersonalKey::ReadMark`
   (10 s throttle, 30-day lifetime) and unions the person's marks back, emitting
-  `EngineEvent::ReadMarkChanged` so the app recounts. `Settings.last_read` now only SEEDS a
+  `EngineEvent::ReadMarkChanged` so the app recounts. A live arrival never adds one to a
+  badge: the app has the engine count the channel again (`schedule_badge_recount`), so the
+  live badge equals the one a restart shows. Direct conversations' ops carry no number:
+  their floor is the newest line someone else wrote, and their marks travel too. `Settings.last_read` now only SEEDS a
   channel's mark once (`seed_read_mark`) and still drives the "new since" divider.
 - **A space shows at most ONE status, in plain words (redesign R1, `crates/app/src/status.rs`).**
   Reachability, catch-up and a newer peer fold through the pure `status::space_status` into one

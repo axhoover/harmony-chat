@@ -24,6 +24,7 @@ CHECKS=(
   "MCDelivery MCDelivery_explicit holds R2: explicit acks (catch-up cursors) never lose an op"
   "MCBlobs    MCBlobs_edge        fails F1: edge-triggered downloads miss files from other carriers"
   "MCBlobs    MCBlobs_level       holds R1: the download reconciler gets every wanted file"
+  "MCBlobs    MCBlobs_keep_late   fails L19: a blob kept only from the next keep-set refresh can be cleaned up first"
   "MCCommits  MCCommits_gossip    fails F8: gossip min-hash forks on a late commit (DEFERRED.md #6)"
   "MCCommits  MCCommits_mixed     fails F9: relay-only and gossip members pick different winners"
   "MCCommits  MCCommits_folder    holds D2: the relay folder as commit sequencer agrees"

@@ -43,8 +43,15 @@ impl LoopState {
     ) {
         match engine.mark_read(&space, &channel) {
             Ok(Some(mark)) => {
-                if engine.is_direct(&space) {
-                    // A conversation's own ops are not numbered; its mark stays here.
+                // A conversation's mark travels too (its ops carry no number, so
+                // it reads by Lamport time, which every device of the person
+                // means the same by; Alex 2026-12-29: a DM read on the Mac stayed
+                // unread on the phone). Only the note to self's own mark stays:
+                // nothing in it is ever unread.
+                if Self::notes_to_self(engine)
+                    .iter()
+                    .any(|(id, _)| id == &space)
+                {
                     return;
                 }
                 if self.read_marks.pending.is_empty() {

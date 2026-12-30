@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// How far ahead of our own clock another device of our account may have stamped
+/// a call op for ours to still be stamped after it (see
+/// [`Engine::call_wall_clock`]): clocks synced over the network differ by far less.
+pub(crate) const CALL_CLOCK_MAX_LEAD_MS: u64 = 5 * 60_000;
+
 impl<S: EngineStore> Engine<S> {
     /// Whether `channel` is a listed VOICE channel of `space` (folded from the
     /// space's channel ops; the only kind that holds a call).
@@ -13,6 +18,29 @@ impl<S: EngineStore> Engine<S> {
     ) -> Result<bool, EngineError> {
         let ops = self.store.space_meta(space)?;
         Ok(harmony_model::fold_channels(&ops).is_voice(channel))
+    }
+
+    /// The wall clock to stamp on a call op of ours in `space`: `now_ms`, or just
+    /// past the newest call op of OUR ACCOUNT we hold when that one is stamped
+    /// later (a sibling device whose clock runs a little ahead). Call ops are
+    /// ordered by wall clock first (`harmony_model::CallOrderKey`), so this keeps
+    /// every call op we have seen before ours, like a Lamport tick would. A sibling
+    /// stamped more than [`CALL_CLOCK_MAX_LEAD_MS`] ahead is not followed: its
+    /// clock is wrong, and only its own account's call ops suffer.
+    fn call_wall_clock(&self, space: &SpaceId, now_ms: u64) -> Result<u64, EngineError> {
+        let newest = self
+            .store
+            .space_meta(space)?
+            .iter()
+            .filter(|op| op.author == self.me && matches!(op.content, Content::Call(_)))
+            .map(|op| op.time.wall_clock_ms)
+            .max();
+        Ok(match newest {
+            Some(at) if at >= now_ms && at < now_ms.saturating_add(CALL_CLOCK_MAX_LEAD_MS) => {
+                at.saturating_add(1)
+            }
+            _ => now_ms,
+        })
     }
 
     /// Send one logged op ([`Content`]) to `space`: validate it, tick Lamport,
@@ -361,6 +389,10 @@ impl<S: EngineStore> Engine<S> {
                 max: MAX_MESSAGE_CONTENT_BYTES,
             });
         }
+        let wall_clock_ms = match &content {
+            Content::Call(_) => self.call_wall_clock(space, now_ms)?,
+            _ => now_ms,
+        };
         let logical = self.tick_clock(space);
         let id = message_id(&self.me, space, logical, &content)?;
         // We hold our own attachments' bytes already (the runner served them); never
@@ -376,7 +408,7 @@ impl<S: EngineStore> Engine<S> {
             author: self.me.clone(),
             time: SendTime {
                 logical,
-                wall_clock_ms: now_ms,
+                wall_clock_ms,
             },
             content,
             lifetime_ms,

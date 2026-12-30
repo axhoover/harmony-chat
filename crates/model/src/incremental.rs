@@ -62,7 +62,8 @@ enum Slot {
     Pin(MessageId),
     Vote(MessageId),
     Emoji,
-    Call,
+    /// A call op, with its [`crate::CallOrderKey`].
+    Call(crate::CallOrderKey),
     Channel,
     Leave,
     Admission,
@@ -148,7 +149,7 @@ pub struct SpaceModel {
     posts: HashMap<MessageId, PostInfo>,
     targets: HashMap<MessageId, TargetOps>,
     emoji_ops: BTreeMap<OrderKey, (EmojiChange, IdentityId)>,
-    call_ops: BTreeMap<OrderKey, (MessageId, IdentityId, CallEvent)>,
+    call_ops: BTreeMap<crate::CallOrderKey, (MessageId, IdentityId, CallEvent)>,
     channel_ops: BTreeMap<OrderKey, (MessageId, IdentityId, ChannelChange)>,
     admission_ops: BTreeMap<OrderKey, (MessageId, IdentityId, harmony_core_types::AdmissionOp)>,
     policy_ops: BTreeMap<OrderKey, (IdentityId, PolicyChange)>,
@@ -278,9 +279,10 @@ impl SpaceModel {
                 Slot::Emoji
             }
             Content::Call(event) => {
+                let call_key = crate::call_order_key(op);
                 self.call_ops
-                    .insert(key, (op.id.clone(), op.author.clone(), *event));
-                Slot::Call
+                    .insert(call_key, (op.id.clone(), op.author.clone(), *event));
+                Slot::Call(call_key)
             }
             Content::Channel(change) => {
                 self.channel_ops
@@ -343,8 +345,8 @@ impl SpaceModel {
             Slot::Emoji => {
                 self.emoji_ops.remove(&key);
             }
-            Slot::Call => {
-                self.call_ops.remove(&key);
+            Slot::Call(call_key) => {
+                self.call_ops.remove(call_key);
             }
             Slot::Channel => {
                 self.channel_ops.remove(&key);
@@ -408,7 +410,7 @@ impl SpaceModel {
                     vec![Delta::EmojiSetChanged]
                 }
             }
-            Slot::Call => {
+            Slot::Call(_) => {
                 let next = self.fold_calls();
                 if next == self.calls {
                     Vec::new()

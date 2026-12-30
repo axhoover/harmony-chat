@@ -345,6 +345,8 @@ impl<S: EngineStore> Engine<S> {
             .delete_membership(MembershipSlot::WelcomeMailbox, space)?;
         self.store
             .delete_membership(MembershipSlot::JoinTicket, space)?;
+        self.store
+            .delete_membership(MembershipSlot::ContextEdits, space)?;
         let mut step = EngineStep::default();
         step.events.push(EngineEvent::SpaceLeft(space.clone()));
         self.forget_direct(space, &mut step)?;
@@ -410,6 +412,28 @@ impl<S: EngineStore> Engine<S> {
         Ok(self
             .store
             .load_membership(MembershipSlot::JoinTicket, space)?)
+    }
+
+    /// Persist the runner's QUEUED CONTEXT EDITS blob for `space` (DEFERRED.md
+    /// #117): edits waiting behind another commit, whose effect (an invite
+    /// link) may already be handed out. A durable pass-through like
+    /// [`Self::save_join_ticket`]; an EMPTY blob deletes the row.
+    /// [`Self::leave_space`] deletes it too.
+    pub fn save_context_edits(&mut self, space: &SpaceId, blob: &[u8]) -> Result<(), EngineError> {
+        if blob.is_empty() {
+            self.store
+                .delete_membership(MembershipSlot::ContextEdits, space)?;
+        } else {
+            self.store
+                .save_membership(MembershipSlot::ContextEdits, space, blob)?;
+        }
+        Ok(())
+    }
+
+    /// Every persisted queued-context-edits blob, by space (see
+    /// [`Self::save_context_edits`]).
+    pub fn queued_context_edits(&self) -> Result<Vec<(SpaceId, Vec<u8>)>, EngineError> {
+        Ok(self.store.list_membership(MembershipSlot::ContextEdits)?)
     }
 
     /// Persist `space`'s 32-byte gossip topic key (DEFERRED.md #105). A durable

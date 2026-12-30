@@ -39,6 +39,7 @@ mod invite;
 mod ios_keyboard;
 mod keyboard;
 mod layout;
+mod logfile;
 mod msg_menu;
 mod nav;
 mod notify;
@@ -156,19 +157,13 @@ fn main() {
     // ignore the Err if something already installed it.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                // Quiet openmls' internal validation logs (Wrong Epoch etc.) — they
-                // are EXPECTED during the join handshake / concurrent-commit warmup,
-                // and the engine surfaces the meaningful outcome itself. Everything is
-                // overridable via RUST_LOG.
-                tracing_subscriber::EnvFilter::new(
-                    "harmony_app=info,harmony_runner=info,harmony_transport=info,harmony_screen=info,screen_diag=info,warn,openmls=off",
-                )
-            }),
-        )
-        .init();
+    // Logging: stderr as before, plus the log file in the data folder (`logfile.rs`),
+    // at the level this device's settings pick.
+    let data_dir = paths::data_dir();
+    let detailed_log = paths::settings_path()
+        .map(settings::load)
+        .is_some_and(|s| s.detailed_network_log);
+    logfile::init(data_dir.as_deref(), detailed_log);
 
     let window = WindowBuilder::new()
         .with_title("harmony")
@@ -318,6 +313,7 @@ fn App() -> Element {
         notice: use_signal(|| None),
         send_status: use_signal(HashMap::new),
         sent_here: use_signal(HashSet::new),
+        badge_recounts: use_signal(HashSet::new),
         connections: use_signal(HashMap::new),
         joining: use_signal(Vec::new),
         contexts: use_signal(HashMap::new),
@@ -1286,10 +1282,11 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                 }
                 // A live chat message from someone else either marks the open space READ
                 // (advance the durable watermark, so it stays read across a restart) or
-                // bumps the in-session unread badge for a space we are not viewing. The
-                // startup repopulation and `SpaceJoined` seed the badge from the persisted
-                // marker instead (backfill recomputes, never increments). Call signals,
-                // reactions, and our own messages never count.
+                // has the channel's badges counted again from the engine's read mark:
+                // never `+= 1` per arrival, which counted a message that came twice
+                // and one another of our devices had read (Alex 2026-12-29), and so
+                // disagreed with the count after a restart. Call signals, reactions,
+                // and our own messages never count.
                 if is_chat && !is_own {
                     let viewing = ui.selected.peek().as_ref() == Some(&space)
                         && channel_in_view_now(ui, &space) == channel;
@@ -1310,22 +1307,8 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     if viewing {
                         mark_read(ui, &space, &channel, logical);
                     } else {
-                        *ui.unread
-                            .write()
-                            .entry(space.clone())
-                            .or_default()
-                            .entry(channel)
-                            .or_insert(0) += 1;
-                        // A mention of us in a channel we are not viewing bumps the
-                        // distinct mention badge too (#89). Cleared on view, like unread.
-                        if mentions_me {
-                            *ui.mentions
-                                .write()
-                                .entry(space.clone())
-                                .or_default()
-                                .entry(channel)
-                                .or_insert(0) += 1;
-                        }
+                        // The mention badge (#89) is counted with it.
+                        schedule_badge_recount(ui, &session, &space, channel);
                     }
                 }
                 for hash in file_hashes {
@@ -1422,7 +1405,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             }
             EngineEvent::JoinRefused { space, reason } => {
                 let text = match reason {
-                    harmony_core_types::InviteRefusal::Unknown => "invite not recognised yet…",
+                    harmony_core_types::InviteRefusal::Unknown => {
+                        "this invite isn't active yet, still trying…"
+                    }
                     harmony_core_types::InviteRefusal::Expired => "invite expired",
                     harmony_core_types::InviteRefusal::UsedUp => "invite used up",
                     harmony_core_types::InviteRefusal::BadProof => "invite refused",
@@ -1728,7 +1713,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     .get(&from)
                     .map(|p| p.display_name.clone())
                     .unwrap_or_else(|| profile::short_label(&from));
-                tracing::info!(?space, count, "applied a history bundle from {who}");
+                tracing::info!(?space, count, from = ?from, "applied a history bundle");
                 if count > 0 {
                     show_notice(
                         ui,
@@ -2358,6 +2343,9 @@ fn Gate() -> Element {
                                 "aria-label": "Recovery phrase, 24 words",
                                 value: "{phrase_input}",
                                 autocomplete: "off",
+                                // The phone keyboard must not "fix" or capitalize the words.
+                                "autocorrect": "off",
+                                "autocapitalize": "off",
                                 spellcheck: false,
                                 oninput: move |e| phrase_input.set(e.value()),
                             }
@@ -5219,6 +5207,10 @@ fn Feed() -> Element {
     let mut revealed = use_signal(HashSet::<String>::new);
     // Files are being dragged over the chat (the drop overlay shows).
     let mut drop_hover = use_signal(|| false);
+    // Bumped by every dragover and dragleave: a hide of the drop overlay waits and
+    // goes ahead only if nothing bumped it since (see the overlay's `ondragleave`).
+    let drop_leave = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u64)));
+    let drop_leave_out = drop_leave.clone();
     use_effect(move || {
         let space = selected.read().clone();
         let channel = space
@@ -5364,6 +5356,8 @@ fn Feed() -> Element {
                     return;
                 }
                 e.prevent_default();
+                // A drag still over the chat: a pending hide of the overlay is off.
+                drop_leave.set(drop_leave.get().wrapping_add(1));
                 let files = e.files();
                 if files.is_empty() {
                     return;
@@ -5389,7 +5383,21 @@ fn Feed() -> Element {
                 div {
                     class: "drop-overlay",
                     "aria-hidden": "true",
-                    ondragleave: move |_| drop_hover.set(false),
+                    // Hide a moment later, unless the drag comes back or drops. On
+                    // Windows the drop arrives right AFTER a dragleave on the overlay;
+                    // hiding at once took the overlay, the drop's target, out of the
+                    // page first, so the drop was lost.
+                    ondragleave: move |_| {
+                        let gen = drop_leave_out.get().wrapping_add(1);
+                        drop_leave_out.set(gen);
+                        let pending = drop_leave_out.clone();
+                        spawn(async move {
+                            tokio::time::sleep(DROP_OVERLAY_HIDE_DELAY).await;
+                            if pending.get() == gen {
+                                drop_hover.set(false);
+                            }
+                        });
+                    },
                     div { class: "drop-overlay-card",
                         Icon { name: IconName::Upload, size: 32 }
                         span { class: "drop-overlay-title", "Drop to attach" }
@@ -5583,6 +5591,21 @@ fn Feed() -> Element {
         }
     }
 }
+
+/// The message box's caret listener: one listener per event on the DOCUMENT that acts
+/// when the message box is the target, so it works even when this script runs before
+/// the box is in the page (it did on Windows, and the caret was never tracked). Each
+/// run points the listeners at its own channel to Rust, so a remounted box takes over.
+const CARET_LISTENER_JS: &str = "window.__harmonyCaretSend = (pos) => dioxus.send(pos); \
+     if (!window.__harmonyCaret) { window.__harmonyCaret = true; \
+       ['keyup','click','select'].forEach(ev => document.addEventListener(ev, (e) => { \
+         const el = e.target; \
+         if (el && el.id === 'composer-input') window.__harmonyCaretSend(el.selectionStart); \
+       }, true)); }";
+
+/// How long the drop overlay stays after a drag leaves it, so a drop that follows at
+/// once (Windows sends a dragleave just before its drop) still finds it.
+const DROP_OVERLAY_HIDE_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Scroll the feed to its newest message (the "Jump to present" button).
 const JUMP_TO_PRESENT_JS: &str = "{ const f = document.querySelector('.feed'); \
@@ -6391,7 +6414,11 @@ fn EditBox(
                 "aria-describedby": "edit-hint",
                 value: "{value}",
                 rows: "{rows}",
-                spellcheck: false,
+                "autocorrect": PROSE_AUTOCORRECT,
+                "autocapitalize": PROSE_AUTOCAPITALIZE,
+                spellcheck: PROSE_SPELLCHECK,
+                // Enter saves the edit.
+                "enterkeyhint": "done",
                 oninput: move |e| {
                     if let Some(draft) = ui.editing.clone().write().as_mut() {
                         draft.text = e.value();
@@ -6862,11 +6889,7 @@ fn Composer(space: SpaceId, channel: ChannelId) -> Element {
     use_future(move || {
         let caret_roster = caret_roster.clone();
         async move {
-            let mut eval = document::eval(
-                "const el = document.getElementById('composer-input'); \
-                 if (el) { const post = () => dioxus.send(el.selectionStart); \
-                   ['keyup','click','select'].forEach(ev => el.addEventListener(ev, post)); }",
-            );
+            let mut eval = document::eval(CARET_LISTENER_JS);
             while let Ok(pos16) = eval.recv::<u32>().await {
                 let value = draft.peek().clone();
                 let caret = utf16_to_byte_idx(&value, pos16 as usize);
@@ -7316,9 +7339,11 @@ fn Composer(space: SpaceId, channel: ChannelId) -> Element {
                     value: "{draft}",
                     rows: "{rows}",
                     autocomplete: "off",
-                    "autocorrect": "off",
-                    "autocapitalize": "off",
-                    spellcheck: false,
+                    "autocorrect": PROSE_AUTOCORRECT,
+                    "autocapitalize": PROSE_AUTOCAPITALIZE,
+                    spellcheck: PROSE_SPELLCHECK,
+                    // Enter sends, so the on-screen Return key says so.
+                    "enterkeyhint": "send",
                     oninput: move |e| {
                         let value = e.value();
                         draft.set(value.clone());
@@ -8577,6 +8602,21 @@ fn byte_to_utf16_idx(s: &str, byte_idx: usize) -> usize {
 /// The composer textarea's stable DOM id, used by the caret read/restore evals (#87).
 const COMPOSER_INPUT_ID: &str = "composer-input";
 
+/// Typing aids for the boxes where people write messages (the composer and the edit box):
+/// the iPhone keyboard's autocorrection, capital letter at the start of a sentence and
+/// spelling marks, as in Messages. They were off everywhere, a desktop choice that took
+/// autocorrect away on the phone (Alex, 2026-12-29). The desktop keeps them off. Names,
+/// codes, links and the recovery phrase keep them off on every platform.
+const PROSE_AUTOCORRECT: &str = if cfg!(target_os = "ios") { "on" } else { "off" };
+/// See [`PROSE_AUTOCORRECT`].
+const PROSE_AUTOCAPITALIZE: &str = if cfg!(target_os = "ios") {
+    "sentences"
+} else {
+    "off"
+};
+/// See [`PROSE_AUTOCORRECT`].
+const PROSE_SPELLCHECK: bool = cfg!(target_os = "ios");
+
 /// Read the composer textarea's caret (`selectionStart`, a UTF-16 offset) from the
 /// webview, or `None` if it is not mounted. One-shot eval over the `dioxus.send`
 /// space (the same mechanism as the global key listener).
@@ -8760,6 +8800,11 @@ fn feed_scroll<V: PartialEq>(
 /// a passive scroll listener on the feed that records whether the reader is within
 /// [`FEED_STICK_PX`] of the bottom. Content growth fires no scroll event, so the flag
 /// still describes where the reader was BEFORE the new message arrived.
+///
+/// It also watches the feed's own size: when the feed gets shorter (the iPhone keyboard
+/// opens and the app stops above it, or the message box grows a line) the scroll position
+/// would stay put and the newest messages would slide under the message box (Alex,
+/// 2026-12-29). A reader who was at the bottom is kept at the bottom.
 fn feed_scroll_js(force: bool) -> String {
     format!(
         "requestAnimationFrame(() => {{ const f = document.querySelector('.feed'); \
@@ -8768,7 +8813,9 @@ fn feed_scroll_js(force: bool) -> String {
            f.addEventListener('scroll', () => {{ \
              f.__hfStick = f.scrollHeight - f.scrollTop - f.clientHeight <= {FEED_STICK_PX}; \
              if (f.parentElement) f.parentElement.classList.toggle('scrolled-up', !f.__hfStick); \
-           }}, {{ passive: true }}); }} \
+           }}, {{ passive: true }}); \
+           if (window.ResizeObserver) new ResizeObserver(() => {{ \
+             if (f.__hfStick) f.scrollTop = f.scrollHeight; }}).observe(f); }} \
          if ({force} || f.__hfStick) {{ f.scrollTop = f.scrollHeight; f.__hfStick = true; \
            if (f.parentElement) f.parentElement.classList.remove('scrolled-up'); }} }})"
     )
@@ -9250,6 +9297,22 @@ fn fmt_time(wall_clock_ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// The caret listener must not depend on the message box being in the page when it
+    /// is installed (on Windows it was not, and the caret was never tracked).
+    #[test]
+    fn caret_tracking_works_for_a_message_box_added_after_the_listener() {
+        assert!(!CARET_LISTENER_JS.contains("getElementById"));
+        assert!(CARET_LISTENER_JS.contains("document.addEventListener(ev"));
+        assert!(CARET_LISTENER_JS.contains(&format!("el.id === '{COMPOSER_INPUT_ID}'")));
+        let update = CARET_LISTENER_JS
+            .find("window.__harmonyCaretSend =")
+            .unwrap_or(usize::MAX);
+        let guard = CARET_LISTENER_JS
+            .find("if (!window.__harmonyCaret)")
+            .unwrap_or(0);
+        assert!(update < guard);
+    }
     #[test]
     fn whoever_left_still_holds_the_relay_link() {
         let (a, b, c) = (

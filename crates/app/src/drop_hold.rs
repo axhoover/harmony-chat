@@ -120,7 +120,8 @@ fn hold_one(dir: &Path, path: &Path) -> Option<PathBuf> {
     match std::fs::copy(path, &copy) {
         Ok(_) => Some(copy),
         Err(e) => {
-            tracing::warn!(path = %path.display(), error = %e, "could not hold a dragged file");
+            // The file's name stays out of the log (it may never be sent); its kind is enough.
+            tracing::warn!(extension = %extension(path), error = %e, "could not hold a dragged file");
             remove(&copy);
             None
         }
@@ -140,10 +141,17 @@ pub(crate) fn release(copy: &Path) {
     remove(copy);
 }
 
+/// A file's extension for the log, never its name.
+fn extension(path: &Path) -> String {
+    path.extension()
+        .map(|e| e.to_string_lossy().chars().take(10).collect())
+        .unwrap_or_default()
+}
+
 fn remove(copy: &Path) {
     if let Err(e) = std::fs::remove_file(copy) {
         if e.kind() != std::io::ErrorKind::NotFound {
-            tracing::warn!(path = %copy.display(), error = %e, "could not delete a held drop");
+            tracing::warn!(extension = %extension(copy), error = %e, "could not delete a held drop");
         }
     }
 }
