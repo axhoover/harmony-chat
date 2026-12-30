@@ -57,6 +57,8 @@ pub(crate) struct AdmissionState {
     pub(crate) requested: HashMap<(SpaceId, IdentityId), Instant>,
     /// Open space-card requests.
     pub(crate) cards: HashMap<SpaceId, CardRequest>,
+    /// Spaces whose queued edits changed since they were last written to disk.
+    pub(crate) edits_dirty: HashSet<SpaceId>,
 }
 
 impl AdmissionState {
@@ -66,6 +68,20 @@ impl AdmissionState {
             .entry(space.clone())
             .or_default()
             .push_front(edit);
+        self.edits_dirty.insert(space.clone());
+    }
+
+    /// The invite `key` of `space` that a queued (not yet committed)
+    /// [`ContextEdit::CreateInvite`] adds, if any.
+    pub(crate) fn queued_invite(
+        &self,
+        space: &SpaceId,
+        key: &harmony_core_types::InviteKey,
+    ) -> Option<&InviteEntry> {
+        self.edits.get(space)?.iter().find_map(|edit| match edit {
+            ContextEdit::CreateInvite(entry) if &entry.key == key => Some(entry),
+            _ => None,
+        })
     }
 
     /// The invite `key` of `space` that a queued (not yet committed)
@@ -85,6 +101,7 @@ impl AdmissionState {
     pub(crate) fn forget_space(&mut self, space: &SpaceId) {
         self.tickets.remove(space);
         self.edits.remove(space);
+        self.edits_dirty.remove(space);
         self.requested.retain(|(s, _), _| s != space);
     }
 }
@@ -521,13 +538,80 @@ impl LoopState {
             .entry(space.clone())
             .or_default()
             .push_back(edit);
+        // On disk before the caller hands anything out (an invite link): a
+        // queued edit must survive a restart like a staged one does.
+        self.admission.edits_dirty.insert(space.clone());
+        self.persist_context_edits(engine, &space)?;
         self.pump_context_edits_for(engine, &space).await;
         Ok(())
     }
 
+    /// Write `space`'s queued edits to disk if they changed (none: the row goes).
+    fn persist_context_edits<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        space: &SpaceId,
+    ) -> Result<(), RunnerError> {
+        if !self.admission.edits_dirty.remove(space) {
+            return Ok(());
+        }
+        let blob = match self.admission.edits.get(space) {
+            Some(edits) if !edits.is_empty() => match postcard::to_allocvec(edits) {
+                Ok(blob) => blob,
+                Err(e) => {
+                    self.admission.edits_dirty.insert(space.clone());
+                    tracing::warn!(error = %e, space = ?space, "could not encode queued context edits");
+                    return Ok(());
+                }
+            },
+            _ => Vec::new(),
+        };
+        if let Err(e) = engine.save_context_edits(space, &blob) {
+            self.admission.edits_dirty.insert(space.clone());
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Write every space's queued edits that changed since they were last
+    /// written (run after every loop handler, like the Welcome mailbox).
+    pub(crate) fn flush_context_edits<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        let dirty: Vec<SpaceId> = self.admission.edits_dirty.iter().cloned().collect();
+        for space in dirty {
+            if let Err(e) = self.persist_context_edits(engine, &space) {
+                tracing::warn!(error = %e, space = ?space, "could not save queued context edits");
+            }
+        }
+    }
+
+    /// At startup: the context edits that were still queued when we stopped.
+    pub(crate) fn load_context_edits<S: RunnerStore>(&mut self, engine: &Engine<S>) {
+        let rows = match engine.queued_context_edits() {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not load queued context edits");
+                return;
+            }
+        };
+        for (space, blob) in rows {
+            match postcard::from_bytes::<VecDeque<ContextEdit>>(&blob) {
+                Ok(edits) if !edits.is_empty() => {
+                    self.admission.edits.insert(space, edits);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!(error = %e, space = ?space, "undecodable queued context edits; dropped")
+                }
+            }
+        }
+    }
+
     /// Commit the next queued context edit of every space whose gate is open.
     pub(crate) async fn pump_context_edits<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
-        let spaces: Vec<SpaceId> = self.admission.edits.keys().cloned().collect();
+        let mut spaces: Vec<SpaceId> = self.admission.edits.keys().cloned().collect();
+        spaces.extend(self.admission.edits_dirty.iter().cloned());
+        spaces.sort();
+        spaces.dedup();
         for space in spaces {
             self.pump_context_edits_for(engine, &space).await;
         }
@@ -537,6 +621,20 @@ impl LoopState {
     /// the context no longer accepts (another member's change got there first)
     /// is dropped with a warning.
     async fn pump_context_edits_for<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        space: &SpaceId,
+    ) {
+        self.pump_context_edits_inner(engine, space).await;
+        // A staged edit is durable with its pending commit, so it leaves the
+        // queue on disk now (a crash in between only replays it, and an
+        // invite added twice is refused as no longer applying).
+        if let Err(e) = self.persist_context_edits(engine, space) {
+            tracing::warn!(error = %e, space = ?space, "could not save queued context edits");
+        }
+    }
+
+    async fn pump_context_edits_inner<S: RunnerStore>(
         &mut self,
         engine: &mut Engine<S>,
         space: &SpaceId,
@@ -554,6 +652,7 @@ impl LoopState {
                 self.admission.edits.remove(space);
                 return;
             };
+            self.admission.edits_dirty.insert(space.clone());
             match engine.edit_space_context(space, &edit, now_ms()) {
                 Ok(step) => {
                     self.drain(step).await;

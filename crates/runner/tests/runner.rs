@@ -205,6 +205,11 @@ async fn restart_peer(peer: Peer) -> Peer {
 
 /// Like [`restart_peer`] but with a caller-chosen [`EngineConfig`].
 async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
+    restart_peer_with(peer, config, runner_config()).await
+}
+
+/// Like [`restart_peer_cfg`] with a caller-chosen [`RunnerConfig`] too.
+async fn restart_peer_with(peer: Peer, config: EngineConfig, runner: RunnerConfig) -> Peer {
     let Peer {
         handle,
         join,
@@ -240,7 +245,7 @@ async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
     )
     .await
     .expect("respawn transport");
-    let (handle, join) = Runner::spawn(engine, transport, runner_config());
+    let (handle, join) = Runner::spawn(engine, transport, runner);
 
     Peer {
         handle,
@@ -6002,6 +6007,76 @@ async fn an_invite_made_while_another_change_settles_admits_at_once() {
     shutdown_all(vec![a, b, c]).await;
 }
 
+/// The inviter quits while the invite it just handed out is still QUEUED behind
+/// another commit: after the restart the invite still lands, and a joiner with
+/// its link gets in (the link is not dead forever).
+#[tokio::test]
+async fn an_invite_queued_when_the_inviter_quits_still_works_after_a_restart() {
+    init_tracing();
+    let ch = space();
+    let a = spawn_peer_cfg("alice", engine_config_settle(3_000)).await;
+    let c = spawn_peer("carol").await;
+    let b = spawn_peer("bob").await;
+    let mut c_events = c.handle.events().expect("c events");
+    let mut b_events = b.handle.events().expect("b events");
+    found_and_join(&a, &c, &mut c_events, &ch).await;
+
+    // The first invite's commit is in flight, so the second is only queued.
+    timeout(
+        T,
+        a.handle.create_invite(ch.clone(), InviteOptions::default()),
+    )
+    .await
+    .expect("invite timeout")
+    .expect("first invite ok");
+    let seed = timeout(
+        T,
+        a.handle.create_invite(ch.clone(), InviteOptions::default()),
+    )
+    .await
+    .expect("invite timeout")
+    .expect("invite ok");
+    // Quit at once, before the queued edit could be committed.
+    let a = restart_peer_cfg(a, engine_config_settle(3_000)).await;
+    // As the app does at launch: rejoin the space's overlay.
+    timeout(T, join(&a.handle, &ch, vec![c.handle.local_peer_addr()]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+    let a_addr = a.handle.local_peer_addr();
+
+    let ticket = JoinTicket {
+        invite: Some(seed),
+        name: "Bob".into(),
+        note: String::new(),
+        relay: None,
+        topic_check: None,
+        followed: false,
+    };
+    timeout(
+        T,
+        b.handle.join_space_with(ch.clone(), vec![a_addr], ticket),
+    )
+    .await
+    .expect("join timeout")
+    .expect("join ok");
+    timeout(Duration::from_secs(40), async {
+        loop {
+            match b_events.recv().await {
+                Some(ev) if is_joined(&ev, &ch) => break,
+                Some(EngineEvent::JoinRefused { reason, .. }) => {
+                    panic!("the restarted inviter lost the invite: {reason:?}")
+                }
+                Some(_) => continue,
+                None => panic!("stream closed"),
+            }
+        }
+    })
+    .await
+    .expect("B admitted after the inviter restarted");
+    shutdown_all(vec![a, b, c]).await;
+}
+
 /// A picked picture with no crop (the centred square), as the app sends it.
 fn raw_picture(bytes: Vec<u8>) -> RawImage {
     RawImage {
@@ -6009,4 +6084,98 @@ fn raw_picture(bytes: Vec<u8>) -> RawImage {
         mime_hint: None,
         crop: None,
     }
+}
+
+/// Two members make an invite at the same moment; one invite's commit loses
+/// and goes back in the queue. If that member quits before its next tick
+/// re-commits it, the invite must still land after the restart: the link
+/// was already handed out.
+#[tokio::test]
+async fn an_invite_whose_commit_lost_survives_a_quit_before_it_is_retried() {
+    init_tracing();
+    let ch = space();
+    let a = spawn_peer("alice").await;
+    let c = spawn_peer("carol").await;
+    let b = spawn_peer("bob").await;
+    let d = spawn_peer("dave").await;
+    let mut c_events = c.handle.events().expect("c events");
+    let mut b_events = b.handle.events().expect("b events");
+    let mut d_events = d.handle.events().expect("d events");
+    found_and_join(&a, &c, &mut c_events, &ch).await;
+
+    // No timer runs from here: a commit settles only by meeting its rival, and
+    // a requeued edit is retried only at a tick that never comes.
+    let still = RunnerConfig {
+        tick_interval: Duration::from_secs(3600),
+        ..runner_config()
+    };
+    let slow = engine_config_settle(3_600_000);
+    let a = restart_peer_with(a, slow.clone(), still.clone()).await;
+    let c = restart_peer_with(c, slow, still).await;
+    let (a_addr, c_addr) = (a.handle.local_peer_addr(), c.handle.local_peer_addr());
+    timeout(T, join(&a.handle, &ch, vec![c_addr.clone()]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+    timeout(T, join(&c.handle, &ch, vec![a_addr.clone()]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let (seed_a, seed_c) = tokio::join!(
+        a.handle.create_invite(ch.clone(), InviteOptions::default()),
+        c.handle.create_invite(ch.clone(), InviteOptions::default()),
+    );
+    let (seed_a, seed_c) = (seed_a.expect("a invite"), seed_c.expect("c invite"));
+    // Let the two commits meet: one wins, the other is requeued.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // Both quit and come back with ordinary timers.
+    let a = restart_peer_cfg(a, engine_config_settle(500)).await;
+    let c = restart_peer_cfg(c, engine_config_settle(500)).await;
+    let (a_addr, c_addr) = (a.handle.local_peer_addr(), c.handle.local_peer_addr());
+    timeout(T, join(&a.handle, &ch, vec![c_addr.clone()]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+    timeout(T, join(&c.handle, &ch, vec![a_addr.clone()]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+
+    for (joiner, events, seed, contact) in [
+        (&b, &mut b_events, seed_a, a_addr),
+        (&d, &mut d_events, seed_c, c_addr),
+    ] {
+        let ticket = JoinTicket {
+            invite: Some(seed),
+            name: "joiner".into(),
+            note: String::new(),
+            relay: None,
+            topic_check: None,
+            followed: false,
+        };
+        timeout(
+            T,
+            joiner
+                .handle
+                .join_space_with(ch.clone(), vec![contact], ticket),
+        )
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+        timeout(Duration::from_secs(60), async {
+            loop {
+                match events.recv().await {
+                    Some(ev) if is_joined(&ev, &ch) => break,
+                    Some(_) => continue,
+                    None => panic!("stream closed"),
+                }
+            }
+        })
+        .await
+        .expect("both invites still let their joiner in");
+    }
+    shutdown_all(vec![a, b, c, d]).await;
 }

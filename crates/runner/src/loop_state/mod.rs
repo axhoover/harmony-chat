@@ -286,6 +286,9 @@ pub(crate) async fn run_loop<S: RunnerStore>(
         // A Welcome issued by the handler above is made durable before the next
         // event (see `LoopState::flush_mailbox`).
         state.flush_mailbox(&mut engine);
+        // Likewise a context edit the handler queued again (its commit lost):
+        // its invite link may be out, so it is on disk before the next event.
+        state.flush_context_edits(&mut engine);
     }
 
     // Leave our calls first, as the person would: quitting logged no leave, so
