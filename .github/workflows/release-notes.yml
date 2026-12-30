@@ -1,0 +1,69 @@
+# Writes a release's description from its notes file on main, so nobody has to paste notes
+# into GitHub by hand (docs/releasing.md, "Release notes").
+#
+# When a pull request adds or changes docs/release-notes/v<version>.md and it lands on
+# main, this sets the description of the release v<version> (draft or published) to the
+# fixed download and first-launch text plus those notes (scripts/release-body.sh). A
+# release that does not exist yet is skipped: release.yml uses the file when it creates the
+# draft, and again just before it publishes.
+#
+# It writes ONLY descriptions: it never touches assets, tags, the draft flag or "latest",
+# and the app's updater never reads a description (it reads harmony-update.json). It runs
+# only on main (which only takes reviewed pull requests) or by hand, and runs no third-party
+# code: checkout, then gh and jq.
+name: release-notes
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "docs/release-notes/**"
+      - "scripts/release-body.sh"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-notes
+  cancel-in-progress: false
+
+jobs:
+  update:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Write each release's description from its notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          releases="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100")"
+          shopt -s nullglob
+          for file in docs/release-notes/v*.md; do
+            name="$(basename "$file" .md)"
+            if [[ ! "$name" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::warning::Skipping ${file}: the name is not v<major.minor.patch>.md."
+              continue
+            fi
+            body="${RUNNER_TEMP}/${name}.md"
+            scripts/release-body.sh "$file" > "$body"
+            ids="$(jq --raw-output --arg tag "$name" '.[] | select(.tag_name == $tag) | .id' <<< "$releases")"
+            if [[ -z "$ids" ]]; then
+              echo "No release ${name} yet; release.yml will use the notes."
+              continue
+            fi
+            while IFS= read -r id; do
+              current="$(jq --raw-output --argjson id "$id" '.[] | select(.id == $id) | .body // ""' <<< "$releases")"
+              if [[ "$current" == "$(cat "$body")" ]]; then
+                echo "${name} (release ${id}) is already up to date."
+                continue
+              fi
+              gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${id}" \
+                -F body="@${body}" > /dev/null
+              echo "Wrote the description of ${name} (release ${id})." | tee -a "$GITHUB_STEP_SUMMARY"
+            done <<< "$ids"
+          done
