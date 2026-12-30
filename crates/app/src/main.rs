@@ -1417,7 +1417,9 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
             }
             EngineEvent::JoinRefused { space, reason } => {
                 let text = match reason {
-                    harmony_core_types::InviteRefusal::Unknown => "invite not recognised yet…",
+                    harmony_core_types::InviteRefusal::Unknown => {
+                        "this invite isn't active yet, still trying…"
+                    }
                     harmony_core_types::InviteRefusal::Expired => "invite expired",
                     harmony_core_types::InviteRefusal::UsedUp => "invite used up",
                     harmony_core_types::InviteRefusal::BadProof => "invite refused",
