@@ -39,6 +39,7 @@ mod invite;
 mod ios_keyboard;
 mod keyboard;
 mod layout;
+mod logfile;
 mod msg_menu;
 mod nav;
 mod notify;
@@ -156,19 +157,13 @@ fn main() {
     // ignore the Err if something already installed it.
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                // Quiet openmls' internal validation logs (Wrong Epoch etc.) — they
-                // are EXPECTED during the join handshake / concurrent-commit warmup,
-                // and the engine surfaces the meaningful outcome itself. Everything is
-                // overridable via RUST_LOG.
-                tracing_subscriber::EnvFilter::new(
-                    "harmony_app=info,harmony_runner=info,harmony_transport=info,harmony_screen=info,screen_diag=info,warn,openmls=off",
-                )
-            }),
-        )
-        .init();
+    // Logging: stderr as before, plus the log file in the data folder (`logfile.rs`),
+    // at the level this device's settings pick.
+    let data_dir = paths::data_dir();
+    let detailed_log = paths::settings_path()
+        .map(settings::load)
+        .is_some_and(|s| s.detailed_network_log);
+    logfile::init(data_dir.as_deref(), detailed_log);
 
     let window = WindowBuilder::new()
         .with_title("harmony")
@@ -1718,7 +1713,7 @@ async fn run_event_pump(mut ui: Ui, session: Session, screen: ScreenStore) {
                     .get(&from)
                     .map(|p| p.display_name.clone())
                     .unwrap_or_else(|| profile::short_label(&from));
-                tracing::info!(?space, count, "applied a history bundle from {who}");
+                tracing::info!(?space, count, from = ?from, "applied a history bundle");
                 if count > 0 {
                     show_notice(
                         ui,

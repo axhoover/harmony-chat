@@ -131,6 +131,12 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
 
 Shell / tooling:
 - `app`         — Dioxus (`dioxus-desktop`) GUI. Thin: it drives `runner`, holds no protocol logic.
+                  It writes a LOG FILE, `<data dir>/logs/harmony.log` (`logfile.rs`; 5 MB × 3 files, a week
+                  at most, never sent anywhere). Every line passes `logfile::scrub` (links, IPs, ids, the
+                  home folder); still NEVER log message text, names, keys, invite codes, relay links or
+                  passwords. Settings → Advanced → "Detailed network logging" (off by default, this device
+                  only) adds iroh/noq debug lines and keeps addresses and ids. The app's tracing target is
+                  `harmony::…` (the binary's crate name), not `harmony_app`.
 - `scrub`       — `harmony-scrub`: PURE, lossless removal of identifying METADATA from a photo or
                   video before it is sent (no I/O, no decoder, `thiserror` only). JPEG / PNG / WebP /
                   GIF are rebuilt without Exif, XMP, IPTC, comments and thumbnails, keeping pixels,

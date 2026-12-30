@@ -71,10 +71,8 @@ pub(crate) fn resolve_input_device(selected: Option<&str>) -> Option<cpal::Devic
         return Some(device);
     }
     if selected.is_some() {
-        tracing::warn!(
-            device = selected,
-            "selected input device not found; using default"
-        );
+        // The device's name stays out of the log: it often holds a person's name.
+        tracing::warn!("selected input device not found; using default");
     }
     cpal::default_host().default_input_device()
 }
@@ -89,10 +87,8 @@ pub(crate) fn resolve_output_device(selected: Option<&str>) -> Option<cpal::Devi
         return Some(device);
     }
     if selected.is_some() {
-        tracing::warn!(
-            device = selected,
-            "selected output device not found; using default"
-        );
+        // The device's name stays out of the log: it often holds a person's name.
+        tracing::warn!("selected output device not found; using default");
     }
     cpal::default_host().default_output_device()
 }

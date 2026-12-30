@@ -447,6 +447,20 @@ pub(crate) const ENTRIES: &[Entry] = &[
         "export import backup reset defaults restore transfer json",
     ),
     e("advanced-data", S::Advanced, "Data folder", "Where this device keeps your keys, messages and files.", "folder directory path storage files"),
+    e(
+        "advanced-log",
+        S::Advanced,
+        "Log file",
+        "What Harmony did, kept on this device to help find bugs; never sent anywhere. It leaves out message text, keys, invites, relay links, passwords, IP addresses and who you talked to. At most 15 MB; files older than a week are deleted.",
+        "log logs file debug diagnostics troubleshoot bug",
+    ),
+    e(
+        "advanced-network-log",
+        S::Advanced,
+        "Detailed network logging",
+        "For testing connection problems. Adds the network library's debug lines to the log file, with IP addresses and device network ids, so the log shows which addresses were tried. Still no message text, keys, invites or passwords. Turn it off after the test.",
+        "log logs network debug connection iroh ip address detailed verbose",
+    ),
     e("advanced-bug", S::Advanced, "Report a bug", "Opens a pre-filled GitHub issue (F2). Nothing is sent until you submit it.", "bug issue feedback github"),
     // --- Updates & about ---
     e("updates-version", S::Updates, "Version", "", "about build protocol release"),

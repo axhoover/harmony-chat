@@ -697,6 +697,11 @@ pub(crate) fn AdvancedSection() -> Element {
     let data_label = data_dir
         .as_ref()
         .map_or_else(|| "Unavailable".to_string(), |p| p.display().to_string());
+    let log_file = data_dir.as_deref().map(crate::logfile::log_path);
+    let log_label = log_file
+        .as_ref()
+        .map_or_else(|| "Unavailable".to_string(), |p| p.display().to_string());
+    let log_dir = log_file.and_then(|p| p.parent().map(std::path::Path::to_path_buf));
     rsx! {
         SectionBlock { section: Section::Advanced,
             Block { id: "advanced-connection",
@@ -835,6 +840,34 @@ pub(crate) fn AdvancedSection() -> Element {
                             "Open folder"
                         }
                     }
+                }
+            }
+            Block { id: "advanced-log",
+                div { class: "connstr",
+                    code { class: "mono data-path", "{log_label}" }
+                    if let Some(dir) = log_dir {
+                        button {
+                            id: ctl("advanced-log"),
+                            class: "btn-ghost",
+                            onclick: move |_| {
+                                if let Err(e) = open::that(&dir) {
+                                    tracing::warn!("could not open the log folder: {e}");
+                                }
+                            },
+                            "Open folder"
+                        }
+                    }
+                }
+            }
+            Row { id: "advanced-network-log",
+                input {
+                    id: ctl("advanced-network-log"),
+                    r#type: "checkbox",
+                    checked: s.detailed_network_log,
+                    "aria-describedby": "hint-advanced-network-log",
+                    onchange: move |e| {
+                        update_settings(ui, |s| s.detailed_network_log = e.checked());
+                    },
                 }
             }
             Row { id: "advanced-bug",

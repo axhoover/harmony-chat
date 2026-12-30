@@ -51,6 +51,9 @@ pub(crate) fn update_settings(mut ui: Ui, change: impl FnOnce(&mut Settings)) ->
     change(&mut next);
     ui.settings.set(next.clone());
     persist_settings(ui);
+    // The log level follows the setting at once, whichever way it changed (the
+    // switch, an import, a reset). A no-op when it did not change.
+    crate::logfile::set_detailed(next.detailed_network_log);
     next
 }
 
