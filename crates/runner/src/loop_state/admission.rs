@@ -560,6 +560,17 @@ impl LoopState {
         Ok(())
     }
 
+    /// Write every space's queued edits that changed since they were last
+    /// written (run after every loop handler, like the Welcome mailbox).
+    pub(crate) fn flush_context_edits<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        let dirty: Vec<SpaceId> = self.admission.edits_dirty.iter().cloned().collect();
+        for space in dirty {
+            if let Err(e) = self.persist_context_edits(engine, &space) {
+                tracing::warn!(error = %e, space = ?space, "could not save queued context edits");
+            }
+        }
+    }
+
     /// At startup: the context edits that were still queued when we stopped.
     pub(crate) fn load_context_edits<S: RunnerStore>(&mut self, engine: &Engine<S>) {
         let rows = match engine.queued_context_edits() {
