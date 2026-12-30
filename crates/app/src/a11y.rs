@@ -830,6 +830,49 @@ mod tests {
         }
     }
 
+    /// Every part a message line shows UNDER its text either takes a full row itself
+    /// (`flex-basis: 100%`) or is named in the caption rule that puts the text on its
+    /// own row (`.msg-line > .msg-text:has(~ ...)`). Seen on Windows: a poll card, and
+    /// then (pre-merge check) an invite card and a thread chip, sat beside short text.
+    /// A new part under the text goes in this list.
+    #[test]
+    fn every_part_under_a_message_text_takes_its_own_row() {
+        const UNDER_THE_TEXT: [&str; 9] = [
+            "file-link",
+            "file-video",
+            "file-card",
+            "invite-embed",
+            "thread-chip",
+            "poll-row",
+            "msg-pinned",
+            "reactions",
+            "reply-body",
+        ];
+        let css = css();
+        let caption = css
+            .find(".msg-line > .msg-text:has(")
+            .map(|i| {
+                let rest = &css[i..];
+                &rest[..rest.find('{').unwrap_or(rest.len())]
+            })
+            .unwrap_or("");
+        for part in UNDER_THE_TEXT {
+            let named = caption.contains(&format!("~ .{part}"));
+            let full_row = css.match_indices(&format!(".{part} {{")).any(|(i, m)| {
+                let body = &css[i + m.len()..];
+                let body = &body[..body.find('}').unwrap_or(body.len())];
+                body.lines()
+                    .any(|l| l.trim().replace(' ', "") == "flex-basis:100%;")
+            });
+            assert!(
+                named || full_row,
+                "main.css: `.{part}` goes under a message's text but neither has \
+                 flex-basis: 100% nor is named in the `.msg-text:has(...)` caption rule; \
+                 it will sit beside short text on a wide window"
+            );
+        }
+    }
+
     /// The verified badge's SVG fills its box (`width: 100%`), so the box itself
     /// must have a size wherever it is used. Seen on Windows: the badge beside a
     /// direct conversation's name in the top bar had none and filled the window.
