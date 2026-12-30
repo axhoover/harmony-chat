@@ -68,6 +68,19 @@ impl AdmissionState {
             .push_front(edit);
     }
 
+    /// The invite `key` of `space` that a queued (not yet committed)
+    /// [`ContextEdit::CreateInvite`] adds, if any.
+    pub(crate) fn queued_invite(
+        &self,
+        space: &SpaceId,
+        key: &harmony_core_types::InviteKey,
+    ) -> Option<&InviteEntry> {
+        self.edits.get(space)?.iter().find_map(|edit| match edit {
+            ContextEdit::CreateInvite(entry) if &entry.key == key => Some(entry),
+            _ => None,
+        })
+    }
+
     /// Drop everything held for `space` (we left it).
     pub(crate) fn forget_space(&mut self, space: &SpaceId) {
         self.tickets.remove(space);
@@ -188,6 +201,9 @@ impl LoopState {
         // yet. Any other refusal ends the join only once every contact refused,
         // so one contact with a skewed clock (or a hostile one) cannot end it.
         if reason == InviteRefusal::Unknown {
+            if let Some(retry) = self.membership.joins.get_mut(&space) {
+                retry.on_not_known_yet(Instant::now());
+            }
             let _ = self.events.send(EngineEvent::JoinRefused { space, reason });
             return;
         }
@@ -324,8 +340,11 @@ impl LoopState {
         let Some(context) = engine.space_context(&space) else {
             return;
         };
+        // An invite of ours still queued behind another commit counts too: its
+        // link is already out.
         let live = engine
             .invite_entry(&space, &proof.key)
+            .or_else(|| self.admission.queued_invite(&space, &proof.key).cloned())
             .is_some_and(|entry| entry.check(now_ms()).is_ok());
         if !live {
             tracing::debug!(space = ?space, "space card request for a dead invite; ignored");
@@ -336,6 +355,36 @@ impl LoopState {
             members: account_count(engine.members(&space)),
         };
         self.direct_send(from, KxArtifact::CardResponse { space, card });
+    }
+
+    /// [`Engine::admission`], plus the invites WE created whose context edit is
+    /// still queued behind another commit: their link is already handed out,
+    /// so a joiner pasting it at once is judged as if the invite had landed
+    /// (the add itself waits for it, see [`Self::pump_invites`]). The flag says
+    /// the answer rests on such a queued invite.
+    pub(crate) fn admission_check<S: RunnerStore>(
+        &self,
+        engine: &Engine<S>,
+        space: &SpaceId,
+        key_package: &[u8],
+        proof: Option<&InviteProof>,
+    ) -> Result<(harmony_engine::AdmissionCheck, bool), harmony_engine::EngineError> {
+        let now = now_ms();
+        let mut check = engine.admission(space, key_package, proof, now)?;
+        // `Unknown` with a proof means the proof verified (a bad one is
+        // `BadProof`) but no committed or staged context lists its key.
+        if check.admission != Admission::Refused(InviteRefusal::Unknown) {
+            return Ok((check, false));
+        }
+        let (Some(proof), Some(mut context)) = (proof, engine.space_context(space)) else {
+            return Ok((check, false));
+        };
+        let Some(entry) = self.admission.queued_invite(space, &proof.key) else {
+            return Ok((check, false));
+        };
+        context.invites.push(entry.clone());
+        check.admission = context.admission(&check.account, Some(&proof.key), now);
+        Ok((check, true))
     }
 
     /// Decide on a join request. Returns `true` when the joiner is admitted
@@ -349,8 +398,8 @@ impl LoopState {
         sender: [u8; 32],
         request: &JoinRequestInfo,
     ) -> bool {
-        let check = match engine.admission(space, key_package, request.proof.as_ref(), now_ms()) {
-            Ok(check) => check,
+        let check = match self.admission_check(engine, space, key_package, request.proof.as_ref()) {
+            Ok((check, _)) => check,
             Err(e) => {
                 tracing::warn!(error = %e, space = ?space, "could not check a join request");
                 return false;
