@@ -748,7 +748,9 @@ that still binds new work:
   shows in the feed of the channel its event names (`store::feed_channel`). The MEDIA
   plane is unchanged and still per SPACE (one key schedule, one set of media connections): the
   runner learns each member's room from the logged call ops (`call::note_call_op`, newest op
-  per author by `(logical, id)`) and DROPS inbound voice and screen frames from a member known
+  per author by `harmony_model::CallOrderKey` = (author's wall clock, logical, id), the
+  key `fold_calls` uses too, because a device back from being away joins with a stale Lamport
+  clock, sync rule R8 / L19) and DROPS inbound voice and screen frames from a member known
   to be in another room (`LoopState::drop_other_rooms`), before decode, mix or display. A room
   is a courtesy, NOT a confidentiality boundary: every member of the space holds the media
   keys and a member in any call still receives the frames. Use a private channel (its own
@@ -972,7 +974,8 @@ that still binds new work:
   reactions, the custom-emoji set, call lines and unread/mention counts are folded by
   `harmony_model::SpaceModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,
   `unread_after`, ...), which the app calls and never re-implements. Every fold is ORDER-INDEPENDENT:
-  it sorts by `OrderKey = (logical, MessageId)` or keeps a per-key max, so two peers that hold the
+  it sorts by `OrderKey = (logical, MessageId)` (call ops by `CallOrderKey`, the author's wall
+  clock first, R8) or keeps a per-key max, so two peers that hold the
   same set of ops show the same thing whatever order the ops arrived in. `tests.rs::
   every_fold_is_independent_of_arrival_order` checks this over random permutations; any new fold
   MUST be added to it. The crate depends on `core-types` only (no I/O, no engine).

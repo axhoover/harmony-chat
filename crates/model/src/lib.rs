@@ -61,6 +61,27 @@ pub fn order_key(op: &Message) -> OrderKey {
     (op.time.logical, op.id.0)
 }
 
+/// The order of CALL ops ([`Content::Call`]): the author's wall clock first, then
+/// the [`OrderKey`]. Total and the same on every device, so the call fold stays
+/// order-independent.
+///
+/// Why not the Lamport [`OrderKey`] alone: one account is in at most one call, on
+/// one device, and its devices take turns by their call ops. A device that was
+/// away (an iPhone reopened, a laptop back from sleep) holds a stale Lamport clock
+/// until it catches up, so its new join was ordered BEFORE the leave its sibling
+/// logged minutes earlier, and every other member saw the account out of the call
+/// until the device caught up and joined again (Alex, 2026-12-29). The devices of
+/// one person act one after another in real time, which the wall clock orders. A
+/// sender stamps a call op after every call op of its account it holds
+/// (`Engine::send_op`), so an op it has seen never sorts after its own; a wrong
+/// clock moves only its own account's call ops.
+pub type CallOrderKey = (u64, u64, [u8; 32]);
+
+/// The [`CallOrderKey`] of `op`.
+pub fn call_order_key(op: &Message) -> CallOrderKey {
+    (op.time.wall_clock_ms, op.time.logical, op.id.0)
+}
+
 /// The ops in `ops` that pass the validation table, sorted by [`OrderKey`]. The
 /// entry point of every sequential fold, so arrival order never matters.
 pub(crate) fn ordered_valid(ops: &[Message]) -> Vec<&Message> {

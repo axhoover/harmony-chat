@@ -108,7 +108,7 @@ missed in every configuration where the data comes by another.
 | Reactions | reactor | as chat ops | newest op per (target, emoji, reactor) | sound |
 | Space-state ops: channels, emoji, pins, policy | per permission | as chat ops, always in the bundle | per-kind folds | sound |
 | Lamport time of an op | the author's clock for that space | with the op | per space; an op stamped above `logical_cap(e)` of its sending epoch e is dropped by every member (R7) | **fixed** (L1) |
-| Call ops | author account | as chat ops, never in a bundle | newest op per author; ONE device of an account is in a call of a space (R8) | **fixed** (L5) |
+| Call ops | author account | as chat ops, never in a bundle | newest op per author by `CallOrderKey` = (author's wall clock, logical, id), stamped after every call op of the account the sender holds; ONE device of an account is in a call of a space (R8) | **fixed** (L5, L19) |
 | Role assignments | Manage roles, judged per epoch | commits (space context) | the context of the agreed epoch; an account's roles go in the commit that removes its last leaf (R9) | **fixed** (L3) |
 | Private-channel membership | the private channel's members, under its own roles | commits of the private channel | follows the parent named in its agreed context (R10) | **fixed** (L9) |
 | Profile record | any device of the account, signed | gossip, peer buffer, relay folder, profile pull | max of (version, H(record)) (R6); a device signs a new version only for an edit, and its settings follow the record (R19) | **fixed** (F6, L18) |
@@ -230,6 +230,7 @@ adds it here and checks every obligation against it.
 | L15 | Quitting during a call logged no leave, and the app folded call ops in arrival order and evicted people on presence, so devices disagreed on who was in a call and a restart showed nobody (GUI test 2026-12-26) | P4 | R8 (a quit leaves the call; the app shows the model's rooms less members known to be offline) | **fixed** |
 | L16 | The app showed "Sending…" on every device of the author's account, so a post sent from one device stayed "Sending…" forever on the others (GUI test 2026-12-26) | P9 | marks only for ops this device sent (`EngineEvent::SentFromHere`) | **fixed** |
 | L18 | A profile picture was fetched once, when its record first arrived (gossip or catch-up only), from the first learned peer of a shared space: if that one try failed, the record came through the relay folder, or the device restarted without the bytes, the picture never came. A linked phone showed initials for its own account (Alex, 2026-12-28). And every launch signed the device's own settings as a NEW profile version, so a linked device that started later replaced the account's about line and colour with its defaults | P5, P6 | R19 | **fixed** |
+| L19 | Call ops were ordered by Lamport time alone. A device back from being away (a phone reopened) joined a call before catching up, so its join sorted BEFORE the leave its sibling device had logged minutes earlier: every other member showed the account out of the call until the device caught up and joined again (Alex, iPhone + Mac + Windows, 2026-12-29) | P4 | R8 (`CallOrderKey`: wall clock first) | **fixed** in new builds; an older build still orders by Lamport time and shows the old behaviour |
 | L17 | After a network partition healed, two halves of a space that each kept a gossip neighbour never met again (gossip looks for peers only with none left): no message, beat or commit crossed until someone restarted (GUI test 2026-12-26) | P1, P3 | rejoin remembered members when a device's acknowledgements stop, with backoff and jitter (`IrohTransport::rejoin_space_peers`) | **fixed** |
 | L19 | A blob a device had just stored (served or fetched) joined the blob store's keep-set only at the next periodic refresh (up to 10 s), so a store clean-up in between deleted it. A newly set profile picture vanished on the device that set it, the only copy, and no other device could ever fetch it (Alex's Windows device, 2026-12-29) | P5 | R19 (kept the moment it is stored) | **fixed** |
 
@@ -304,7 +305,18 @@ adds it here and checks every obligation against it.
   past it waits and stages a self-update, and the next epoch raises the cap
   (`Engine::dispatch_send`). TLA+ module `Clocks`.
 - **R8 One device per call.** A call op names an account; the device whose join is not the
-  account's newest call op hangs up WITHOUT logging a leave (`call_takeover`). A late leave
+  account's newest call op hangs up WITHOUT logging a leave (`call_takeover`). "Newest" is
+  by `harmony_model::CallOrderKey` = (the author's wall clock, logical, id), the same key in
+  the model's fold and the runner (`note_call_op`): one person's devices act one after
+  another in real time, while a device that was away holds a stale Lamport clock until it
+  catches up (L19). The sender stamps a call op just after every call op of its own account
+  it holds when that one is stamped later (`Engine::call_wall_clock`, a sibling up to 5 min
+  ahead), so an op it has seen never sorts after its own; a wrong clock moves only its own
+  account's call ops and the call lines they open or close (a join dated far ahead keeps
+  that account "in" the call past its own later leave until presence shows it offline). A
+  device whose clock runs SLOW and that had not seen its sibling's op still loses to it,
+  as every device did before: the rule helps whenever clocks are closer than the time
+  between the person's two actions. A late leave
   from a device that lost the call is answered by logging our join again. Quitting the app
   leaves its call first (a logged leave, bounded like the goodbye). The app shows a call's
   people as the model's rooms (order-independent) less members known to be offline, plus
