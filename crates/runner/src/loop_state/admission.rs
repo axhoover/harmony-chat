@@ -84,19 +84,6 @@ impl AdmissionState {
         })
     }
 
-    /// The invite `key` of `space` that a queued (not yet committed)
-    /// [`ContextEdit::CreateInvite`] adds, if any.
-    pub(crate) fn queued_invite(
-        &self,
-        space: &SpaceId,
-        key: &harmony_core_types::InviteKey,
-    ) -> Option<&InviteEntry> {
-        self.edits.get(space)?.iter().find_map(|edit| match edit {
-            ContextEdit::CreateInvite(entry) if &entry.key == key => Some(entry),
-            _ => None,
-        })
-    }
-
     /// Drop everything held for `space` (we left it).
     pub(crate) fn forget_space(&mut self, space: &SpaceId) {
         self.tickets.remove(space);
