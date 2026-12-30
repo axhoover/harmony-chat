@@ -582,8 +582,11 @@ impl LoopState {
             }
         }
         let proof: Option<InviteProof> = postcard::from_bytes(&file.proof).ok();
-        let check = match engine.admission(space, &file.key_package, proof.as_ref(), now_ms()) {
-            Ok(check) => check,
+        let check = match self.admission_check(engine, space, &file.key_package, proof.as_ref()) {
+            // An invite of ours still queued behind another commit: leave the
+            // request (no refusal status) and judge it once the invite landed.
+            Ok((_, true)) => return,
+            Ok((check, false)) => check,
             Err(e) => {
                 tracing::warn!(error = %e, space = ?space, "relay join: could not check a request");
                 return;
