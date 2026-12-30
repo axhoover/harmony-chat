@@ -46,6 +46,7 @@ mod notify;
 mod onboarding;
 mod own_profile;
 mod paths;
+mod picture_crop;
 mod private_channels;
 mod profile;
 mod quit;

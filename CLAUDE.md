@@ -582,9 +582,11 @@ that still binds new work:
   `transport::lookup_domain`); a domain's records may also publish invite links. A domain
   label grants nothing in the space.
 - **A space's PICTURE is `SpaceMeta.icon`, a `FileRef` in the agreed context.** Set with
-  `RunnerHandle::set_space_icon` (Manage space, a `SetMeta` context edit): the runner crops,
-  scales and re-encodes the image to a 256 px PNG BEFORE serving it, so no metadata of the
-  original travels. `SpaceMeta::validate` → `validate_space_icon` (PNG / WebP / JPEG, ≤
+  `RunnerHandle::set_space_icon` (Manage space, a `SetMeta` context edit): the person frames
+  the picture in the app's crop step (`app/src/picture_crop.rs`, shared with the profile
+  picture; the webview shows only the runner's `picture_preview`), and the runner cuts that
+  `SquareCrop` from the upright original, scales it and re-encodes it to an 8-bit 256 px PNG
+  (`runner/src/picture.rs`) BEFORE serving it, so no metadata of the original travels. `SpaceMeta::validate` → `validate_space_icon` (PNG / WebP / JPEG, ≤
   `MAX_SPACE_ICON_BYTES` = 256 KiB) runs on every context, so every member refuses a commit
   with any other icon. Only the reference rides the commit; members fetch the bytes from
   learned peers of the space or the relay's file buffer (`loop_state/space_icons.rs`), and
