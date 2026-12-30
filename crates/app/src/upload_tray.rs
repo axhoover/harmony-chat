@@ -255,7 +255,7 @@ pub(crate) fn take_in_drop(ui: Ui, key: (SpaceId, ChannelId), files: Vec<dioxus:
                     .read_bytes()
                     .await
                     .map(|b| b.to_vec())
-                    .map_err(|e| ReadError::Io(e.to_string())),
+                    .map_err(|_| ReadError::Io(None)),
             };
             if let Some(copy) = copy {
                 crate::drop_hold::release(&copy);
@@ -263,8 +263,9 @@ pub(crate) fn take_in_drop(ui: Ui, key: (SpaceId, ChannelId), files: Vec<dioxus:
             match read {
                 Ok(bytes) => take_in(ui, key.clone(), name, bytes).await,
                 Err(ReadError::TooLarge(len)) => show_notice(ui, too_large_notice(&name, len)),
-                Err(ReadError::Io(e)) => {
-                    tracing::warn!("reading a dropped file failed: {e}");
+                Err(ReadError::Io(kind)) => {
+                    // Only the error's kind: its message can name the file.
+                    tracing::warn!(?kind, "reading a dropped file failed");
                     show_notice(ui, format!("Couldn't read “{name}”."));
                 }
             }
@@ -276,7 +277,8 @@ pub(crate) fn take_in_drop(ui: Ui, key: (SpaceId, ChannelId), files: Vec<dioxus:
 enum ReadError {
     /// Over [`MAX_FILE_BYTES`] (its size), so not read at all.
     TooLarge(u64),
-    Io(String),
+    /// A read error; only its kind is kept, since the message can name the file.
+    Io(Option<std::io::ErrorKind>),
 }
 
 /// Read a held copy of a dropped file off the UI thread, refusing one over the cap
@@ -284,15 +286,15 @@ enum ReadError {
 async fn read_held(copy: std::path::PathBuf) -> Result<Vec<u8>, ReadError> {
     let read = tokio::task::spawn_blocking(move || {
         let len = std::fs::metadata(&copy)
-            .map_err(|e| ReadError::Io(e.to_string()))?
+            .map_err(|e| ReadError::Io(Some(e.kind())))?
             .len();
         if len > MAX_FILE_BYTES {
             return Err(ReadError::TooLarge(len));
         }
-        std::fs::read(&copy).map_err(|e| ReadError::Io(e.to_string()))
+        std::fs::read(&copy).map_err(|e| ReadError::Io(Some(e.kind())))
     })
     .await;
-    read.unwrap_or_else(|e| Err(ReadError::Io(e.to_string())))
+    read.unwrap_or(Err(ReadError::Io(None)))
 }
 
 /// One pasted file as the paste listener posts it.
