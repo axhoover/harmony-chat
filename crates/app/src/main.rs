@@ -5212,6 +5212,10 @@ fn Feed() -> Element {
     let mut revealed = use_signal(HashSet::<String>::new);
     // Files are being dragged over the chat (the drop overlay shows).
     let mut drop_hover = use_signal(|| false);
+    // Bumped by every dragover and dragleave: a hide of the drop overlay waits and
+    // goes ahead only if nothing bumped it since (see the overlay's `ondragleave`).
+    let drop_leave = use_hook(|| std::rc::Rc::new(std::cell::Cell::new(0u64)));
+    let drop_leave_out = drop_leave.clone();
     use_effect(move || {
         let space = selected.read().clone();
         let channel = space
@@ -5357,6 +5361,8 @@ fn Feed() -> Element {
                     return;
                 }
                 e.prevent_default();
+                // A drag still over the chat: a pending hide of the overlay is off.
+                drop_leave.set(drop_leave.get().wrapping_add(1));
                 let files = e.files();
                 if files.is_empty() {
                     return;
@@ -5382,7 +5388,21 @@ fn Feed() -> Element {
                 div {
                     class: "drop-overlay",
                     "aria-hidden": "true",
-                    ondragleave: move |_| drop_hover.set(false),
+                    // Hide a moment later, unless the drag comes back or drops. On
+                    // Windows the drop arrives right AFTER a dragleave on the overlay;
+                    // hiding at once took the overlay, the drop's target, out of the
+                    // page first, so the drop was lost.
+                    ondragleave: move |_| {
+                        let gen = drop_leave_out.get().wrapping_add(1);
+                        drop_leave_out.set(gen);
+                        let pending = drop_leave_out.clone();
+                        spawn(async move {
+                            tokio::time::sleep(DROP_OVERLAY_HIDE_DELAY).await;
+                            if pending.get() == gen {
+                                drop_hover.set(false);
+                            }
+                        });
+                    },
                     div { class: "drop-overlay-card",
                         Icon { name: IconName::Upload, size: 32 }
                         span { class: "drop-overlay-title", "Drop to attach" }
@@ -5576,6 +5596,21 @@ fn Feed() -> Element {
         }
     }
 }
+
+/// The message box's caret listener: one listener per event on the DOCUMENT that acts
+/// when the message box is the target, so it works even when this script runs before
+/// the box is in the page (it did on Windows, and the caret was never tracked). Each
+/// run points the listeners at its own channel to Rust, so a remounted box takes over.
+const CARET_LISTENER_JS: &str = "window.__harmonyCaretSend = (pos) => dioxus.send(pos); \
+     if (!window.__harmonyCaret) { window.__harmonyCaret = true; \
+       ['keyup','click','select'].forEach(ev => document.addEventListener(ev, (e) => { \
+         const el = e.target; \
+         if (el && el.id === 'composer-input') window.__harmonyCaretSend(el.selectionStart); \
+       }, true)); }";
+
+/// How long the drop overlay stays after a drag leaves it, so a drop that follows at
+/// once (Windows sends a dragleave just before its drop) still finds it.
+const DROP_OVERLAY_HIDE_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
 /// Scroll the feed to its newest message (the "Jump to present" button).
 const JUMP_TO_PRESENT_JS: &str = "{ const f = document.querySelector('.feed'); \
@@ -6859,11 +6894,7 @@ fn Composer(space: SpaceId, channel: ChannelId) -> Element {
     use_future(move || {
         let caret_roster = caret_roster.clone();
         async move {
-            let mut eval = document::eval(
-                "const el = document.getElementById('composer-input'); \
-                 if (el) { const post = () => dioxus.send(el.selectionStart); \
-                   ['keyup','click','select'].forEach(ev => el.addEventListener(ev, post)); }",
-            );
+            let mut eval = document::eval(CARET_LISTENER_JS);
             while let Ok(pos16) = eval.recv::<u32>().await {
                 let value = draft.peek().clone();
                 let caret = utf16_to_byte_idx(&value, pos16 as usize);
@@ -9271,6 +9302,22 @@ fn fmt_time(wall_clock_ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// The caret listener must not depend on the message box being in the page when it
+    /// is installed (on Windows it was not, and the caret was never tracked).
+    #[test]
+    fn caret_tracking_works_for_a_message_box_added_after_the_listener() {
+        assert!(!CARET_LISTENER_JS.contains("getElementById"));
+        assert!(CARET_LISTENER_JS.contains("document.addEventListener(ev"));
+        assert!(CARET_LISTENER_JS.contains(&format!("el.id === '{COMPOSER_INPUT_ID}'")));
+        let update = CARET_LISTENER_JS
+            .find("window.__harmonyCaretSend =")
+            .unwrap_or(usize::MAX);
+        let guard = CARET_LISTENER_JS
+            .find("if (!window.__harmonyCaret)")
+            .unwrap_or(0);
+        assert!(update < guard);
+    }
     #[test]
     fn whoever_left_still_holds_the_relay_link() {
         let (a, b, c) = (
