@@ -122,7 +122,7 @@ fn with_extension(name: &str, ext: &str) -> String {
 /// 90), through `/usr/bin/sips` in a private temporary folder that is removed after.
 /// The JPEG keeps the photo's metadata (sips copies it); the caller cleans it.
 #[cfg(target_os = "macos")]
-fn heic_to_jpeg(heic: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn heic_to_jpeg(heic: &[u8]) -> Result<Vec<u8>, String> {
     use std::os::unix::fs::DirBuilderExt as _;
     use std::process::Command;
 
