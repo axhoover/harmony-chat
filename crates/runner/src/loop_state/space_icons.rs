@@ -88,7 +88,7 @@ impl LoopState {
         &mut self,
         engine: &mut Engine<S>,
         space: SpaceId,
-        image: Option<Vec<u8>>,
+        image: Option<RawImage>,
     ) -> Result<(), RunnerError> {
         let context = engine
             .space_context(&space)
@@ -96,9 +96,9 @@ impl LoopState {
         let icon = match image {
             None => None,
             Some(image) => {
-                // Decode, crop to a centred square, re-encode as PNG: the bytes
+                // Decode, cut the framed square, re-encode as PNG: the bytes
                 // that travel carry no metadata from the original file.
-                let (bytes, mime) = normalize_avatar_image(&image)?;
+                let (bytes, mime) = normalize_off_loop(image).await?;
                 let size = bytes.len() as u64;
                 let provisional = FileRef {
                     hash: [0; 32],
@@ -247,6 +247,16 @@ impl LoopState {
             self.space_icons.held.insert(hash);
         }
     }
+}
+
+/// [`normalize_avatar_image`] on a blocking thread: decoding a full-size photo
+/// takes long enough to stall the async worker it would otherwise run on.
+pub(crate) async fn normalize_off_loop(
+    image: RawImage,
+) -> Result<(Vec<u8>, harmony_core_types::AvatarMime), RunnerError> {
+    tokio::task::spawn_blocking(move || normalize_avatar_image(&image.bytes, image.crop))
+        .await
+        .map_err(|e| RunnerError::Image(format!("encode: {e}")))?
 }
 
 #[cfg(test)]

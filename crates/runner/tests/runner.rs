@@ -2433,6 +2433,7 @@ async fn set_own_profile_validates_and_yields_a_view() {
             Some(RawImage {
                 bytes: image,
                 mime_hint: Some("png".into()),
+                crop: None,
             }),
         ),
     )
@@ -2596,6 +2597,7 @@ async fn own_avatar_is_reserved_from_disk_after_restart() {
             Some(RawImage {
                 bytes: image,
                 mime_hint: Some("png".into()),
+                crop: None,
             }),
         ),
     )
@@ -5422,7 +5424,7 @@ async fn space_icon_reaches_a_member_and_is_fetched() {
     let err = timeout(
         T,
         a.handle
-            .set_space_icon(ch.clone(), Some(b"not an image".to_vec())),
+            .set_space_icon(ch.clone(), Some(raw_picture(b"not an image".to_vec()))),
     )
     .await
     .expect("bad icon timeout")
@@ -5432,7 +5434,7 @@ async fn space_icon_reaches_a_member_and_is_fetched() {
     timeout(
         T,
         a.handle
-            .set_space_icon(ch.clone(), Some(make_test_png(640, 400, 7))),
+            .set_space_icon(ch.clone(), Some(raw_picture(make_test_png(640, 400, 7)))),
     )
     .await
     .expect("set icon timeout")
@@ -5469,7 +5471,7 @@ async fn space_icon_reaches_a_member_and_is_fetched() {
     let err = timeout(
         T,
         b.handle
-            .set_space_icon(ch.clone(), Some(make_test_png(64, 64, 9))),
+            .set_space_icon(ch.clone(), Some(raw_picture(make_test_png(64, 64, 9)))),
     )
     .await
     .expect("b icon timeout")
@@ -5865,4 +5867,13 @@ async fn quitting_during_a_call_leaves_the_call() {
 
     b.handle.shutdown().await;
     timeout(T, b.join).await.expect("b ended").expect("b clean");
+}
+
+/// A picked picture with no crop (the centred square), as the app sends it.
+fn raw_picture(bytes: Vec<u8>) -> RawImage {
+    RawImage {
+        bytes,
+        mime_hint: None,
+        crop: None,
+    }
 }
