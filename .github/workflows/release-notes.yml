@@ -62,7 +62,10 @@ jobs:
                 echo "${name} (release ${id}) is already up to date."
                 continue
               fi
+              # The tag is named again: an edit of a DRAFT that leaves it out turns its
+              # not-yet-created tag into "untagged-…", and publishing would then lose it.
               gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${id}" \
+                -f tag_name="$name" \
                 -F body="@${body}" > /dev/null
               echo "Wrote the description of ${name} (release ${id})." | tee -a "$GITHUB_STEP_SUMMARY"
             done <<< "$ids"
