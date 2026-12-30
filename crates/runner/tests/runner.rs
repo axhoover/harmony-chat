@@ -4603,6 +4603,7 @@ async fn a_new_profile_picture_survives_the_blob_store_clean_up() {
             Some(RawImage {
                 bytes: make_test_png(120, 90, 7),
                 mime_hint: Some("png".into()),
+                crop: None,
             }),
         ),
     )
