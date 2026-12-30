@@ -1207,14 +1207,17 @@ that still binds new work:
   topic check) when it founds a space or a join of the person's own completes, left on every
   leave (`do_leave`); a device alone in its account writes none. The engine accepts one ONLY in a note to self whose context names the author
   alone (`permitted`, on send, inbound and in the bundle), and it travels in that note's newcomer
-  bundle as state. `harmony_model::fold_personal`: per key, the greatest `(logical, id)` wins.
+  bundle as state. `harmony_model::fold_personal`: per key, the NEWEST entry wins by
+  `harmony_model::PersonalOrderKey` = (author's wall clock, logical, id); the engine stamps an
+  entry just after every entry for that key it holds (`Engine::personal_wall_clock`, no bound),
+  so a change made after seeing another wins over it (Alex 2026-12-30, L22).
   The runner's `loop_state/linked_spaces.rs` (level-triggered) joins, with no invite, a space an
   entry says joined that this device is not in (a FOLLOWED join, `JoinTicket::followed`, which
   records nothing on completion; the app's link-time joins are followed too), and quietly leaves
   one an entry says left. Never record "joined" just because a device is in a space (a stale
   device would undo a leave made elsewhere), and never act on a space with a write of ours waiting.
 - **A person's SETTINGS follow them too (sync rule R17, protocol 32).** `PersonalKey::{Verified,
-  Volume, Notify, PrivateLeft}` entries in the note to self, newest per key (`fold_personal` →
+  Volume, Notify, PrivateLeft}` entries in the note to self, newest per key by `PersonalOrderKey` (`fold_personal` →
   `PersonalState::settings`). The app owns the settings (`app/src/settings_sync.rs`): a change
   goes out with `RunnerHandle::set_personal`; the runner (`loop_state/settings.rs`) writes it
   (newest per key, 10 s) and reports each key's winner as `EngineEvent::PersonalSettings

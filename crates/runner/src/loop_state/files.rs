@@ -79,7 +79,7 @@ pub(crate) async fn fetch_file_with_progress(
         result = fetch => match result {
             Ok(()) => {
                 // Kept from this moment, not from when the loop gets to it: a
-                // store clean-up in between would delete it (L19).
+                // store clean-up in between would delete it (L21).
                 transport.protect_blob(hash);
                 Internal::FileFetched { hash }
             }

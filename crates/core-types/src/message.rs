@@ -23,8 +23,11 @@ pub const MAX_MESSAGE_CONTENT_BYTES: usize = 3072;
 pub const MAX_POST_TEXT_BYTES: usize = MAX_MESSAGE_CONTENT_BYTES - 128;
 
 /// A logical send time. We do NOT trust wall-clock ordering across peers:
-/// `logical` (a Lamport timestamp from `harmony-ordering`) is the authority,
-/// `wall_clock_ms` is for display only.
+/// `logical` (a Lamport timestamp from `harmony-ordering`) is the authority, and
+/// `wall_clock_ms` is for display and lifetimes, with two exceptions where only
+/// one account's ops are ordered and its devices act one after another in real
+/// time: call ops (`harmony_model::CallOrderKey`) and a person's own entries
+/// (`harmony_model::PersonalOrderKey`), ordered by wall clock first.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct SendTime {
     pub logical: u64,
@@ -113,8 +116,9 @@ pub enum Content {
     /// `harmony-engine` refuses to encode it.
     Unknown { kind: u32, raw: Vec<u8> },
     /// One of the person's OWN entries, kept in their note to self so every device
-    /// of the account sees it (docs/sync-model.md, R12): per key, the entry with the
-    /// greatest `OrderKey` wins (`harmony_model::fold_personal`). Only ever sent in,
+    /// of the account sees it (docs/sync-model.md, R12): per key, the newest entry
+    /// wins by `harmony_model::PersonalOrderKey`, the author's wall clock first
+    /// (`harmony_model::fold_personal`; read marks merge by union). Only ever sent in,
     /// and only ever accepted from, the author's own note to self; travels in that
     /// note's newcomer bundle and nowhere else. LAST: the variant order is the
     /// stored encoding, and existing rows keep their indexes.

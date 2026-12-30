@@ -9,8 +9,8 @@
 //! check) or left. The note to self is an MLS group of the account's devices
 //! only, so nothing in an entry reaches anyone else, and the engine refuses an
 //! entry anywhere else. Every device folds the entries
-//! ([`harmony_model::fold_personal`]: per space, the greatest `(logical, id)`
-//! wins) and closes the gap, level-triggered:
+//! ([`harmony_model::fold_personal`]: per space, the newest entry by
+//! [`harmony_model::PersonalOrderKey`], the author's wall clock first, wins) and closes the gap, level-triggered:
 //! - an entry says joined and this device is neither in the space nor joining
 //!   it: start a join with no invite (a new device of a member account needs
 //!   none), asking the entry's contacts; the join is FOLLOWED

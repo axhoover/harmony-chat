@@ -730,6 +730,116 @@ fn personal_entries_live_only_in_the_note_to_self() {
         ],
         "one entry per key"
     );
+
+    // The newest change wins (Alex, 2026-12-30): the phone sets Bob's volume
+    // before it has heard the laptop's change, which the laptop makes EARLIER in
+    // real time but with a later Lamport time (its clock ran on).
+    let t2 = t + 60_000;
+    let (alice_id, bob_id) = (a.id.clone(), b.id.clone());
+    let volume = move |permille: u16| {
+        Content::Personal(harmony_core_types::PersonalEntry {
+            key: harmony_core_types::PersonalKey::Volume(bob_id.clone()),
+            value: Some(harmony_core_types::PersonalValue::Volume(permille)),
+        })
+    };
+    let from_phone = phone
+        .engine
+        .send_op(&notes, volume(1_500), None, t2 + 50_000)
+        .unwrap();
+    for k in 0..3 {
+        let other = Content::Personal(harmony_core_types::PersonalEntry {
+            key: harmony_core_types::PersonalKey::Notify(None),
+            value: Some(harmony_core_types::PersonalValue::Notify(
+                harmony_core_types::NotifyChoice::Nothing,
+            )),
+        });
+        let sent = a.engine.send_op(&notes, other, None, t2 + k).unwrap();
+        pump(&mut [&mut a, &mut b, &mut phone], 0, sent, t2 + k);
+    }
+    let from_laptop = a
+        .engine
+        .send_op(&notes, volume(500), None, t2 + 1_000)
+        .unwrap();
+    pump(
+        &mut [&mut a, &mut b, &mut phone],
+        0,
+        from_laptop,
+        t2 + 1_000,
+    );
+    pump(
+        &mut [&mut a, &mut b, &mut phone],
+        2,
+        from_phone,
+        t2 + 50_000,
+    );
+    let volume_on = |dev: &Node| {
+        let folded = harmony_model::fold_personal(&dev.engine.history(&notes).unwrap(), &alice_id);
+        folded
+            .settings()
+            .into_iter()
+            .find(|e| matches!(e.key, harmony_core_types::PersonalKey::Volume(_)))
+            .and_then(|e| e.value)
+    };
+    let lamport_of = |dev: &Node, permille: u16| {
+        dev.engine
+            .history(&notes)
+            .unwrap()
+            .iter()
+            .find(|m| m.content == volume(permille))
+            .map(|m| m.time.logical)
+            .unwrap()
+    };
+    assert!(
+        lamport_of(&a, 500) > lamport_of(&a, 1_500),
+        "the laptop's older change has the later Lamport time"
+    );
+    for dev in [&a, &phone] {
+        assert_eq!(
+            volume_on(dev),
+            Some(harmony_core_types::PersonalValue::Volume(1_500)),
+            "the phone's newer change wins on every device"
+        );
+    }
+    let bundled = a
+        .engine
+        .state_bundle_contents_for_test(&notes, t2 + 60_000)
+        .unwrap();
+    assert!(
+        bundled.contains(&volume(1_500)) && !bundled.contains(&volume(500)),
+        "a device joining later gets the newest change too"
+    );
+
+    // A wrong clock: the laptop dates a change far in the future. The phone,
+    // having seen it, still overrides it with its next change, which it stamps
+    // just after the held one instead of at its own (correct) time.
+    let far = t2 + 100 * 365 * 24 * 60 * 60 * 1000;
+    let wrong = a.engine.send_op(&notes, volume(800), None, far).unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 0, wrong, far);
+    let t3 = t2 + 120_000;
+    let fixed = phone.engine.send_op(&notes, volume(300), None, t3).unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 2, fixed, t3);
+    for dev in [&a, &phone] {
+        assert_eq!(
+            volume_on(dev),
+            Some(harmony_core_types::PersonalValue::Volume(300)),
+            "a change made after seeing a far-future one wins over it"
+        );
+    }
+    // Only the newest-wins keys follow a held entry: the phone's next post in
+    // the note to self keeps its own clock.
+    let note = phone
+        .engine
+        .send_op(&notes, post("hi me"), None, t3 + 1)
+        .unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 2, note, t3 + 1);
+    let stamped = phone
+        .engine
+        .history(&notes)
+        .unwrap()
+        .iter()
+        .find(|m| m.content == post("hi me"))
+        .map(|m| m.time.wall_clock_ms);
+    assert_eq!(stamped, Some(t3 + 1));
 }
 
 #[test]

@@ -332,7 +332,7 @@ impl MediaJob {
         fed?;
         match imported {
             Ok(got) if got == hash => {
-                // Kept from this moment, not from when the loop hears of it (L19).
+                // Kept from this moment, not from when the loop hears of it (L21).
                 self.transport.protect_blob(hash);
                 Ok(())
             }
