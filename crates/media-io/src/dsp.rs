@@ -24,8 +24,8 @@
 //! Sans-io like the rest of this crate: no clock, no I/O, deterministic for the same input.
 
 use sonora::config::{
-    AdaptiveDigital, EchoCanceller, GainController2, HighPassFilter, NoiseSuppression as SonoraNs,
-    NoiseSuppressionLevel,
+    AdaptiveDigital, EchoCanceller, FixedDigital, GainController2, HighPassFilter,
+    NoiseSuppression as SonoraNs, NoiseSuppressionLevel,
 };
 use sonora::{AudioProcessing, Config, StreamConfig};
 
@@ -33,6 +33,15 @@ use crate::{MediaIoError, CHANNELS, FRAME_SAMPLES, SAMPLE_RATE_HZ};
 
 /// Samples in one 10 ms processing block (WebRTC's fixed unit) at [`SAMPLE_RATE_HZ`].
 const BLOCK_SAMPLES: usize = SAMPLE_RATE_HZ as usize / 100;
+
+/// Fixed gain (dB) the auto-gain stage adds AFTER its adaptive gain, just before its
+/// limiter. The adaptive stage alone settles speech near -22 dBFS RMS (WebRTC's default
+/// target), which played back quieter than other audio on the listener's device
+/// (2026-12-29 report: "the voice is really quiet"). With this boost speech settles
+/// near -17 dBFS RMS and the limiter turns the louder peaks into gentle compression
+/// instead of clipping. It raises steady background noise by the same amount; the
+/// noise suppressor (on by default) keeps that low.
+const SEND_BOOST_DB: f32 = 6.0;
 
 /// How hard the noise suppressor works. `Off` disables it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -58,8 +67,8 @@ pub struct VoiceProcessing {
     pub echo_cancellation: bool,
     /// Suppress steady background noise (fans, hum, keyboard hiss).
     pub noise_suppression: NoiseSuppression,
-    /// Bring a quiet or loud mic to a steady speaking level (AGC2 adaptive digital gain
-    /// plus a limiter). Digital only: it never touches the OS mic volume.
+    /// Bring a quiet or loud mic to a steady speaking level (AGC2 adaptive digital gain,
+    /// a fixed boost and a limiter). Digital only: it never touches the OS mic volume.
     pub auto_gain: bool,
 }
 
@@ -111,7 +120,9 @@ impl VoiceProcessing {
                 // Digital gain only; the OS input volume is the user's to set.
                 input_volume_controller: false,
                 adaptive_digital: Some(AdaptiveDigital::default()),
-                ..GainController2::default()
+                fixed_digital: FixedDigital {
+                    gain_db: SEND_BOOST_DB,
+                },
             }),
             ..Config::default()
         }
@@ -223,6 +234,7 @@ fn flatten(e: sonora::Error) -> MediaIoError {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing)]
     use super::*;
 
     /// A deterministic pseudo-random source (no RNG crate, no seed from the clock).
@@ -398,5 +410,135 @@ mod tests {
         let mut frame = vec![100i16; FRAME_SAMPLES];
         p.process_capture(&mut frame).expect("capture");
         assert_eq!(frame, vec![100i16; FRAME_SAMPLES]);
+    }
+
+    /// Voiced, speech-like near-end signal that the auto-gain stage's voice detector
+    /// accepts as speech (plain noise is never boosted, so it cannot test the level):
+    /// a ~120 Hz glottal pulse train with vibrato, shaped by the formants of four
+    /// vowels in 250 ms syllables, with a pause after every 2.2 s phrase. Scaled so the
+    /// active part has an RMS of `level_dbfs`. Deterministic.
+    fn voiced_speech(seconds: usize, level_dbfs: f64) -> Vec<i16> {
+        use std::f64::consts::PI;
+        const VOWELS: [[f64; 3]; 4] = [
+            [730.0, 1090.0, 2440.0],
+            [270.0, 2290.0, 3010.0],
+            [300.0, 870.0, 2240.0],
+            [530.0, 1840.0, 2480.0],
+        ];
+        const BANDWIDTHS: [f64; 3] = [80.0, 90.0, 120.0];
+        let rate = f64::from(SAMPLE_RATE_HZ);
+        let n = seconds * SAMPLE_RATE_HZ as usize;
+        // Two-pole resonators, one per formant: (a1, a2, gain, y[n-1], y[n-2]).
+        let resonators = |vowel: &[f64; 3]| -> Vec<[f64; 5]> {
+            vowel
+                .iter()
+                .zip(BANDWIDTHS)
+                .map(|(&f, bw)| {
+                    let r = (-PI * bw / rate).exp();
+                    let th = 2.0 * PI * f / rate;
+                    [2.0 * r * th.cos(), -r * r, 1.0 - r, 0.0, 0.0]
+                })
+                .collect()
+        };
+        let mut raw = Vec::with_capacity(n);
+        let mut phase = 0.0f64;
+        let mut current = usize::MAX;
+        let mut res = Vec::new();
+        for i in 0..n {
+            let t = i as f64 / rate;
+            let syllable = (t * 4.0) as usize;
+            let vowel = syllable % VOWELS.len();
+            if vowel != current {
+                current = vowel;
+                res = resonators(&VOWELS[vowel]);
+            }
+            let f0 = 120.0 + 15.0 * (t * 1.3 * 2.0 * PI).sin() + 10.0 * (syllable % 3) as f64;
+            phase += f0 / rate;
+            let pulse = if phase >= 1.0 {
+                phase -= 1.0;
+                1.0
+            } else {
+                0.0
+            };
+            let mut y = 0.0;
+            for [a1, a2, g, y1, y2] in res.iter_mut() {
+                let out = *g * pulse + *a1 * *y1 + *a2 * *y2;
+                *y2 = *y1;
+                *y1 = out;
+                y += out;
+            }
+            let envelope = ((t * 4.0).fract() * PI).sin().powf(0.6);
+            let speaking = if t % 3.0 < 2.2 { 1.0 } else { 0.0 };
+            raw.push(y * envelope * speaking);
+        }
+        let active: Vec<f64> = raw.iter().copied().filter(|v| *v != 0.0).collect();
+        let rms = (active.iter().map(|v| v * v).sum::<f64>() / active.len() as f64).sqrt();
+        let scale = 32768.0 * 10f64.powf(level_dbfs / 20.0) / rms;
+        raw.iter()
+            .map(|v| (v * scale).round().clamp(-32768.0, 32767.0) as i16)
+            .collect()
+    }
+
+    /// RMS in dBFS over the frames of `out` whose matching `input` frame is speaking.
+    fn speech_level_dbfs(input: &[i16], out: &[i16]) -> f64 {
+        let mut spoken = Vec::new();
+        for (i, o) in input
+            .as_chunks::<FRAME_SAMPLES>()
+            .0
+            .iter()
+            .zip(out.as_chunks::<FRAME_SAMPLES>().0)
+        {
+            if rms(i) > 0.0 {
+                spoken.extend_from_slice(o);
+            }
+        }
+        20.0 * (rms(&spoken) / 32768.0).log10()
+    }
+
+    /// 2026-12-29: voice in calls was "really quiet" for the listener. With the default
+    /// settings a quiet talker's speech must reach the encoder at a comfortable level
+    /// (it used to settle near -20 dBFS RMS on this signal, about -22 on real speech),
+    /// without being pushed into constant limiting either.
+    #[test]
+    fn a_quiet_talker_is_sent_at_a_comfortable_level() {
+        let seconds = 15;
+        for level in [-45.0, -35.0] {
+            let mic = voiced_speech(seconds, level);
+            let silence = vec![0i16; mic.len()];
+            let out = run(
+                &mut VoiceProcessor::new(VoiceProcessing::default()),
+                &silence,
+                &mic,
+            );
+            // Judge the last third, once the gain has settled.
+            let from = mic.len() * 2 / 3 / FRAME_SAMPLES * FRAME_SAMPLES;
+            let sent = speech_level_dbfs(&mic[from..], &out[from..]);
+            assert!(
+                (-18.0..=-10.0).contains(&sent),
+                "speech at {level} dBFS was sent at {sent:.1} dBFS"
+            );
+            let full_scale = out[from..]
+                .iter()
+                .filter(|s| s.unsigned_abs() >= 32_000)
+                .count();
+            assert!(
+                full_scale * 1000 < out.len() - from,
+                "{full_scale} samples at full scale"
+            );
+        }
+    }
+
+    #[test]
+    fn without_auto_gain_the_level_is_left_alone() {
+        let mic = voiced_speech(6, -35.0);
+        let silence = vec![0i16; mic.len()];
+        let settings = VoiceProcessing {
+            auto_gain: false,
+            ..VoiceProcessing::default()
+        };
+        let out = run(&mut VoiceProcessor::new(settings), &silence, &mic);
+        let from = mic.len() / 2 / FRAME_SAMPLES * FRAME_SAMPLES;
+        let sent = speech_level_dbfs(&mic[from..], &out[from..]);
+        assert!((-37.0..=-33.0).contains(&sent), "sent at {sent:.1} dBFS");
     }
 }

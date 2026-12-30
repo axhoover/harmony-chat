@@ -115,7 +115,7 @@ missed in every configuration where the data comes by another.
 | Account record | account root | gossip, peer buffer, link | KERI log merge; a fork raises `AccountForked` | not examined in depth |
 | File bytes, custom emoji images | sender serves, any holder re-serves | blob fetch, relay file buffer | content-addressed; the download reconciler (R1) | **fixed** (F1) |
 | Avatar bytes | the account | blob fetch, relay file buffer | content-addressed; the picture reconciler (R19): every cached profile's picture, our own included, until held | **fixed** (L18) |
-| Space icon | Manage space | blob fetch, relay file buffer | content-addressed; level-triggered with retries | sound |
+| Space icon | Manage space | blob fetch, relay file buffer | content-addressed; level-triggered with retries. The setting device makes the bytes ONCE (the square framed in the crop step, 8-bit PNG, at most 256 KiB, `runner/src/picture.rs`) and only the `FileRef` rides the commit; every member checks it with `validate_space_icon`, never the pixels. The setter keeps the blob from its GC (`protect_blob`, plus `OWN_ICON_GRACE` until a context names it) | sound |
 | Member state: presence, status, screen share, protocol | each device | signal lane | per device, newest `sent_ms`; account view is a join (R4) | **fixed** (F4) |
 | Typing, watching | each device | signal lane | per beat / per device | sound |
 | Peer buffer acknowledgements | each device, explicitly (`Signal::Ack`: per originating device, the op numbers it holds, and its epoch) | signal lane | per device, newest `sent_ms`; a frame goes once every roster device that needs it holds it (R2) | **fixed** per device (F2) and explicit (F2b) |
