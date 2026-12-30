@@ -286,7 +286,7 @@ impl LoopState {
                     let outcome = match transport.fetch_blob(&addr, avatar.hash, avatar.size).await
                     {
                         Ok(bytes) => {
-                            // Kept from this moment (L19).
+                            // Kept from this moment (L21).
                             transport.protect_blob(avatar.hash);
                             Internal::AvatarFetched {
                                 hash: avatar.hash,

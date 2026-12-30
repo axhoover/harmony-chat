@@ -233,7 +233,7 @@ adds it here and checks every obligation against it.
 | L18 | A profile picture was fetched once, when its record first arrived (gossip or catch-up only), from the first learned peer of a shared space: if that one try failed, the record came through the relay folder, or the device restarted without the bytes, the picture never came. A linked phone showed initials for its own account (Alex, 2026-12-28). And every launch signed the device's own settings as a NEW profile version, so a linked device that started later replaced the account's about line and colour with its defaults | P5, P6 | R19 | **fixed** |
 | L19 | Call ops were ordered by Lamport time alone. A device back from being away (a phone reopened) joined a call before catching up, so its join sorted BEFORE the leave its sibling device had logged minutes earlier: every other member showed the account out of the call until the device caught up and joined again (Alex, iPhone + Mac + Windows, 2026-12-29) | P4 | R8 (`CallOrderKey`: wall clock first) | **fixed** in new builds; an older build still orders by Lamport time and shows the old behaviour |
 | L17 | After a network partition healed, two halves of a space that each kept a gossip neighbour never met again (gossip looks for peers only with none left): no message, beat or commit crossed until someone restarted (GUI test 2026-12-26) | P1, P3 | rejoin remembered members when a device's acknowledgements stop, with backoff and jitter (`IrohTransport::rejoin_space_peers`) | **fixed** |
-| L19 | A blob a device had just stored (served or fetched) joined the blob store's keep-set only at the next periodic refresh (up to 10 s), so a store clean-up in between deleted it. A newly set profile picture vanished on the device that set it, the only copy, and no other device could ever fetch it (Alex's Windows device, 2026-12-29) | P5 | R19 (kept the moment it is stored) | **fixed** |
+| L21 | A blob a device had just stored (served or fetched) joined the blob store's keep-set only at the next periodic refresh (up to 10 s), so a store clean-up in between deleted it. A newly set profile picture vanished on the device that set it, the only copy, and no other device could ever fetch it (Alex's Windows device, 2026-12-29) | P5 | R19 (kept the moment it is stored) | **fixed** |
 | L22 | A person's settings and spaces (note-to-self entries) were ordered by Lamport time alone. A device that was away (a phone reopened) changed a setting before catching up, so its change sorted BEFORE an older one its sibling had made: every device kept the older value (found reading code against the model while checking PR 106, 2026-12-30) | P8 | R17 (`PersonalOrderKey`: wall clock first, stamped after held entries) | **fixed** in new builds; an older build still orders by Lamport time |
 
 ### Rules in force
@@ -550,7 +550,7 @@ adds it here and checks every obligation against it.
   or imported from a relay's file buffer, in the task that stored it): the store keeps only tagged or
   kept blobs, and the periodic keep-set refresh can be 10 s away, so a clean-up in
   between deleted a newly set picture on the device that set it (Alex's Windows
-  device, 2026-12-29; L19, the `Blobs` module's `KeepAtOnce`). The bytes are made
+  device, 2026-12-29; L21, the `Blobs` module's `KeepAtOnce`). The bytes are made
   once, on the device that sets the picture (decoded, cropped, re-encoded), and only
   the reference travels: receivers judge only the reference's size and type. Any
   holder serves it (content-addressed, size-bounded, verified by hash). A picture set on
@@ -572,7 +572,7 @@ unsafe rule must still fail, which shows the model can tell them apart.
 | Module | Property | Configurations (expected outcome) | Bounds |
 |---|---|---|---|
 | `Delivery` | NoLoss (P3, safety form): an op sent is held everywhere or still buffered somewhere | acks per account (fails, F2); implicit per device (fails, F2b); explicit (holds, R2, built) | 2 accounts, 3 devices, 3 ops |
-| `Blobs` | Available (P5, liveness under Φ_blob) | edge-triggered (fails, F1); level-triggered (holds, R1); level-triggered but a stored blob kept only from the next keep-set refresh, with clean-ups between (fails, L19) | 3 devices, 2 files |
+| `Blobs` | Available (P5, liveness under Φ_blob) | edge-triggered (fails, F1); level-triggered (holds, R1); level-triggered but a stored blob kept only from the next keep-set refresh, with clean-ups between (fails, L21) | 3 devices, 2 files |
 | `Commits` | Agreement (P1) for one epoch; Converges (P1 eventually, under fairness) | gossip (fails, F8); mixed: some members cannot reach the relay and follow gossip (fails, the F9 residual); relay folder as sequencer for every member (holds, D2, built); gossip, eventually (fails: a split stays split); gossip with rollback to the fork point (holds, R18, built) | 3 members, 3 commits |
 | `Clocks` | Agreement on accepting an op, and no honest op dropped, against a member who stamps any time | fixed cap (fails, L1); cap relative to the receiver's highest time seen (fails); cap per sending epoch with a commit past a pinned clock (holds, R7) | 2 honest devices, times up to 7, 2 commits |
 
