@@ -43,6 +43,12 @@ pub(crate) const OUTREACH_TIMEOUT: Duration = Duration::from_secs(15);
 /// seated us resend from its mailbox.
 pub(crate) const JOIN_WELCOME_WAIT: Duration = Duration::from_secs(90);
 
+/// After a contact answered that it does not know our invite YET (its copy of
+/// the space has not got the invite's commit: the inviter's settle window, or a
+/// member that was offline), ask again this soon instead of waiting out
+/// [`JOIN_WELCOME_WAIT`], which is for a contact that ACCEPTED us.
+pub(crate) const JOIN_UNKNOWN_RETRY: Duration = Duration::from_secs(20);
+
 /// Backoff after each full round of unreachable contacts, capped at the last
 /// entry: nobody listed is online, so keep trying, but rarely.
 pub(crate) const JOIN_RETRY_BACKOFF: &[Duration] = &[
@@ -76,6 +82,9 @@ pub(crate) struct JoinRetry {
     /// ends only once EVERY contact has refused, so one skewed or hostile
     /// contact cannot end it.
     pub(crate) refused: std::collections::BTreeSet<[u8; 32]>,
+    /// The contact asked last answered that it does not know the invite yet,
+    /// maybe before its request's outcome was reported.
+    pub(crate) not_known: bool,
 }
 
 impl JoinRetry {
@@ -90,6 +99,7 @@ impl JoinRetry {
             in_flight: false,
             due: now,
             refused: std::collections::BTreeSet::new(),
+            not_known: false,
         })
     }
 
@@ -112,7 +122,12 @@ impl JoinRetry {
         self.next = (self.next + 1) % self.contacts.len();
         if delivered {
             self.unreachable = 0;
-            self.due = now + JOIN_WELCOME_WAIT;
+            self.due = now
+                + if std::mem::take(&mut self.not_known) {
+                    JOIN_UNKNOWN_RETRY
+                } else {
+                    JOIN_WELCOME_WAIT
+                };
             return;
         }
         self.unreachable = self.unreachable.saturating_add(1);
@@ -143,6 +158,18 @@ impl JoinRetry {
             self.due = now;
         }
         all
+    }
+
+    /// Contact `sender` does not know our invite yet: no Welcome is coming from
+    /// it, so ask again (the next contact, or the same one once it caught up)
+    /// after [`JOIN_UNKNOWN_RETRY`] rather than the full Welcome wait.
+    pub(crate) fn on_not_known_yet(&mut self, now: Instant) {
+        if self.in_flight {
+            // The answer beat the report of its own request's delivery.
+            self.not_known = true;
+        } else {
+            self.due = self.due.min(now + JOIN_UNKNOWN_RETRY);
+        }
     }
 
     /// Put `contacts` (a re-pasted invite) at the front and ask again now.
@@ -688,6 +715,32 @@ mod tests {
         retry.on_sent(true, t0);
         assert_eq!(retry.take_due(t0 + JOIN_WELCOME_WAIT / 2), None);
         assert_eq!(retry.take_due(t0 + JOIN_WELCOME_WAIT), Some(peer(2, 1)));
+    }
+
+    #[test]
+    fn a_contact_that_does_not_know_the_invite_yet_is_asked_again_soon() {
+        let now = Instant::now();
+        let mut retry = JoinRetry::new(vec![peer(1, 1)], now).expect("retry");
+        assert!(retry.take_due(now).is_some());
+        retry.on_sent(true, now);
+        assert_eq!(retry.due, now + JOIN_WELCOME_WAIT);
+        retry.on_not_known_yet(now);
+        assert_eq!(retry.due, now + JOIN_UNKNOWN_RETRY);
+        assert!(
+            retry.take_due(now + JOIN_UNKNOWN_RETRY).is_some(),
+            "asked again"
+        );
+        // An answer that beats the report of its request's delivery still
+        // shortens the wait that report sets.
+        let later = now + JOIN_UNKNOWN_RETRY;
+        retry.on_not_known_yet(later);
+        assert!(retry.in_flight);
+        retry.on_sent(true, later);
+        assert_eq!(retry.due, later + JOIN_UNKNOWN_RETRY);
+        // The next accepted request waits for its Welcome as before.
+        assert!(retry.take_due(later + JOIN_UNKNOWN_RETRY).is_some());
+        retry.on_sent(true, later);
+        assert_eq!(retry.due, later + JOIN_WELCOME_WAIT);
     }
 
     #[test]
