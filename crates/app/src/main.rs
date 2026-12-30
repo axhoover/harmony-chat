@@ -2360,6 +2360,9 @@ fn Gate() -> Element {
                                 "aria-label": "Recovery phrase, 24 words",
                                 value: "{phrase_input}",
                                 autocomplete: "off",
+                                // The phone keyboard must not "fix" or capitalize the words.
+                                "autocorrect": "off",
+                                "autocapitalize": "off",
                                 spellcheck: false,
                                 oninput: move |e| phrase_input.set(e.value()),
                             }
@@ -6393,7 +6396,11 @@ fn EditBox(
                 "aria-describedby": "edit-hint",
                 value: "{value}",
                 rows: "{rows}",
-                spellcheck: false,
+                "autocorrect": PROSE_AUTOCORRECT,
+                "autocapitalize": PROSE_AUTOCAPITALIZE,
+                spellcheck: PROSE_SPELLCHECK,
+                // Enter saves the edit.
+                "enterkeyhint": "done",
                 oninput: move |e| {
                     if let Some(draft) = ui.editing.clone().write().as_mut() {
                         draft.text = e.value();
@@ -7318,9 +7325,11 @@ fn Composer(space: SpaceId, channel: ChannelId) -> Element {
                     value: "{draft}",
                     rows: "{rows}",
                     autocomplete: "off",
-                    "autocorrect": "off",
-                    "autocapitalize": "off",
-                    spellcheck: false,
+                    "autocorrect": PROSE_AUTOCORRECT,
+                    "autocapitalize": PROSE_AUTOCAPITALIZE,
+                    spellcheck: PROSE_SPELLCHECK,
+                    // Enter sends, so the on-screen Return key says so.
+                    "enterkeyhint": "send",
                     oninput: move |e| {
                         let value = e.value();
                         draft.set(value.clone());
@@ -8579,6 +8588,21 @@ fn byte_to_utf16_idx(s: &str, byte_idx: usize) -> usize {
 /// The composer textarea's stable DOM id, used by the caret read/restore evals (#87).
 const COMPOSER_INPUT_ID: &str = "composer-input";
 
+/// Typing aids for the boxes where people write messages (the composer and the edit box):
+/// the iPhone keyboard's autocorrection, capital letter at the start of a sentence and
+/// spelling marks, as in Messages. They were off everywhere, a desktop choice that took
+/// autocorrect away on the phone (Alex, 2026-12-29). The desktop keeps them off. Names,
+/// codes, links and the recovery phrase keep them off on every platform.
+const PROSE_AUTOCORRECT: &str = if cfg!(target_os = "ios") { "on" } else { "off" };
+/// See [`PROSE_AUTOCORRECT`].
+const PROSE_AUTOCAPITALIZE: &str = if cfg!(target_os = "ios") {
+    "sentences"
+} else {
+    "off"
+};
+/// See [`PROSE_AUTOCORRECT`].
+const PROSE_SPELLCHECK: bool = cfg!(target_os = "ios");
+
 /// Read the composer textarea's caret (`selectionStart`, a UTF-16 offset) from the
 /// webview, or `None` if it is not mounted. One-shot eval over the `dioxus.send`
 /// space (the same mechanism as the global key listener).
@@ -8762,6 +8786,11 @@ fn feed_scroll<V: PartialEq>(
 /// a passive scroll listener on the feed that records whether the reader is within
 /// [`FEED_STICK_PX`] of the bottom. Content growth fires no scroll event, so the flag
 /// still describes where the reader was BEFORE the new message arrived.
+///
+/// It also watches the feed's own size: when the feed gets shorter (the iPhone keyboard
+/// opens and the app stops above it, or the message box grows a line) the scroll position
+/// would stay put and the newest messages would slide under the message box (Alex,
+/// 2026-12-29). A reader who was at the bottom is kept at the bottom.
 fn feed_scroll_js(force: bool) -> String {
     format!(
         "requestAnimationFrame(() => {{ const f = document.querySelector('.feed'); \
@@ -8770,7 +8799,9 @@ fn feed_scroll_js(force: bool) -> String {
            f.addEventListener('scroll', () => {{ \
              f.__hfStick = f.scrollHeight - f.scrollTop - f.clientHeight <= {FEED_STICK_PX}; \
              if (f.parentElement) f.parentElement.classList.toggle('scrolled-up', !f.__hfStick); \
-           }}, {{ passive: true }}); }} \
+           }}, {{ passive: true }}); \
+           if (window.ResizeObserver) new ResizeObserver(() => {{ \
+             if (f.__hfStick) f.scrollTop = f.scrollHeight; }}).observe(f); }} \
          if ({force} || f.__hfStick) {{ f.scrollTop = f.scrollHeight; f.__hfStick = true; \
            if (f.parentElement) f.parentElement.classList.remove('scrolled-up'); }} }})"
     )
