@@ -286,6 +286,9 @@ pub(crate) async fn run_loop<S: RunnerStore>(
         // A Welcome issued by the handler above is made durable before the next
         // event (see `LoopState::flush_mailbox`).
         state.flush_mailbox(&mut engine);
+        // Likewise a context edit the handler queued again (its commit lost):
+        // its invite link may be out, so it is on disk before the next event.
+        state.flush_context_edits(&mut engine);
     }
 
     // Leave our calls first, as the person would: quitting logged no leave, so
@@ -1143,12 +1146,17 @@ impl LoopState {
             }
             Internal::FileFetchFailed { hash, reason } => {
                 self.file_fetch_ended(hash, false);
+                self.avatar_fetch_failed(hash, &reason);
                 let step = engine.on_file_fetch_failed(hash, reason);
                 self.drain(step).await;
             }
             Internal::ProfileRefreshFailed { identity, reason } => {
-                // Soft: the cached view stays; the GUI just shows "couldn't refresh".
-                self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
+                // Most members do not hold a given record: ask the next peer, and
+                // only when none could does the card say "couldn't refresh" (the
+                // cached view stays).
+                if self.profile_pull_failed(engine, &identity, &reason) {
+                    self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
+                }
             }
             Internal::OverlayLeave(space) => {
                 // Rejoined (or joining again) during the grace: keep the overlay.
@@ -1663,9 +1671,9 @@ mod tests {
         let mut reversed = ops.to_vec();
         reversed.reverse();
         assert_eq!(rooms, fold(&reversed), "arrival order must not matter");
-        assert_eq!(rooms.get(&who(1)).map(|r| r.2), Some(Some(room(6))));
-        assert_eq!(rooms.get(&who(2)).map(|r| r.2), Some(Some(room(7))));
-        assert_eq!(rooms.get(&who(3)).map(|r| r.2), Some(None));
+        assert_eq!(rooms.get(&who(1)).map(|r| r.1), Some(Some(room(6))));
+        assert_eq!(rooms.get(&who(2)).map(|r| r.1), Some(Some(room(7))));
+        assert_eq!(rooms.get(&who(3)).map(|r| r.1), Some(None));
         // In room 7: the room-6 member is filtered, the roommate is not; someone
         // who left, or whom we know nothing about, is let through.
         assert!(in_other_room(Some(&rooms), &who(1), room(7)));

@@ -5,10 +5,10 @@
 //! notification level (`Settings::notify_level_for`), so a muted space is left out
 //! and an `@mentions` space lists only channels that mention us.
 //!
-//! The collection rules are pure functions over the loaded messages and the read
-//! watermarks, tested below; the component only renders them.
+//! The collection rules are pure functions over the loaded messages and the
+//! engine's badge counts, tested below; the component only renders them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use dioxus::prelude::*;
 use harmony_core_types::{ChannelId, IdentityId, Message, SpaceId};
@@ -38,87 +38,82 @@ pub(crate) struct UnreadEntry {
 
 /// Every channel with unread lines by others, as the Unread tab lists them.
 ///
+/// WHICH channels are unread, and how many lines and mentions, come from the
+/// badges (`unread`, `mentions`): the engine counts those from its read mark
+/// (rule R17), so a channel read on another of the person's devices, or a late
+/// post with a low Lamport time, is listed exactly when its badge says so (Alex
+/// 2026-12-29: the Inbox kept its own per-device watermark and disagreed). The
+/// loaded `messages` only give the preview: the newest lines by others in the
+/// channel, as many as it has unread, up to [`PREVIEW_LINES`].
+///
 /// `include(space, mentions)` decides whether a channel with that many unread
-/// mentions of us is listed (a muted space returns false). `listed` says whether a channel still
-/// exists (a deleted channel's lines are never shown). Channels that mention us come
-/// first, then by newest unread line, then by space and channel for a stable order.
-/// Raise each entry's counts to the channel's badge counts where those are larger
-/// (the badges count lines past the watermark in the store, not just the loaded
-/// page). Entries keep their order (a channel whose only mentions are older than
-/// its loaded page is rare enough not to re-sort for).
-pub(crate) fn with_badge_counts(
-    mut entries: Vec<UnreadEntry>,
-    unread: &HashMap<SpaceId, HashMap<ChannelId, u32>>,
-    mentions: &HashMap<SpaceId, HashMap<ChannelId, u32>>,
-) -> Vec<UnreadEntry> {
-    let badge = |map: &HashMap<SpaceId, HashMap<ChannelId, u32>>, e: &UnreadEntry| {
-        map.get(&e.space)
-            .and_then(|m| m.get(&e.channel))
-            .copied()
-            .unwrap_or(0)
-    };
-    for entry in &mut entries {
-        entry.count = entry.count.max(badge(unread, entry));
-        entry.mentions = entry.mentions.max(badge(mentions, entry));
-    }
-    entries
-}
-
+/// mentions of us is listed (a muted space returns false). `listed` says whether a
+/// channel still exists (a deleted channel's lines are never shown). Channels that
+/// mention us come first, then by newest previewed line, then by space and channel
+/// for a stable order.
 pub(crate) fn collect_unread(
     messages: &HashMap<SpaceId, Vec<Message>>,
-    last_read: &BTreeMap<String, u64>,
+    unread: &HashMap<SpaceId, HashMap<ChannelId, u32>>,
+    mentions: &HashMap<SpaceId, HashMap<ChannelId, u32>>,
     me: &IdentityId,
     include: impl Fn(&SpaceId, u32) -> bool,
     listed: impl Fn(&SpaceId, &ChannelId) -> bool,
     snippet_of: impl Fn(&Message) -> String,
 ) -> Vec<UnreadEntry> {
+    let badge = |map: &HashMap<SpaceId, HashMap<ChannelId, u32>>, s: &SpaceId, c: &ChannelId| {
+        map.get(s).and_then(|m| m.get(c)).copied().unwrap_or(0)
+    };
+    // Every channel with a badge: unread lines, or (thread replies) only mentions.
+    let mut channels: Vec<(SpaceId, ChannelId)> = unread
+        .iter()
+        .chain(mentions.iter())
+        .flat_map(|(s, per)| {
+            per.iter()
+                .filter(|(_, n)| **n > 0)
+                .map(move |(c, _)| (s.clone(), *c))
+        })
+        .collect();
+    channels.sort_by_key(|(space, channel)| (space.0, channel.0));
+    channels.dedup();
     let mut out: Vec<UnreadEntry> = Vec::new();
-    for (space, list) in messages {
-        // Per channel: count, mentions, newest, and the unread lines in log order.
-        let mut per_channel: BTreeMap<ChannelId, (u32, u32, u64, Vec<&Message>)> = BTreeMap::new();
-        for m in list {
-            let Some(channel) = post_channel(m) else {
-                continue;
-            };
-            if &m.author == me || m.time.logical <= read_marker(last_read, space, &channel) {
-                continue;
-            }
-            let slot = per_channel.entry(channel).or_default();
-            slot.0 = slot.0.saturating_add(1);
-            if harmony_model::mentions(m, me) {
-                slot.1 = slot.1.saturating_add(1);
-            }
-            slot.2 = slot.2.max(m.time.logical);
-            slot.3.push(m);
+    for (space, channel) in channels {
+        let count = badge(unread, &space, &channel);
+        let mention_count = badge(mentions, &space, &channel);
+        if !listed(&space, &channel) || !include(&space, mention_count) {
+            continue;
         }
-        for (channel, (count, mentions, newest, mut lines)) in per_channel {
-            if !listed(space, &channel) {
-                continue;
-            }
-            if !include(space, mentions) {
-                continue;
-            }
-            lines.sort_by(|a, b| {
-                a.time
-                    .logical
-                    .cmp(&b.time.logical)
-                    .then_with(|| a.id.0.cmp(&b.id.0))
-            });
-            let skip = lines.len().saturating_sub(PREVIEW_LINES);
-            let preview = lines
+        let mut lines: Vec<&Message> = messages
+            .get(&space)
+            .map(|list| {
+                list.iter()
+                    .filter(|m| &m.author != me && post_channel(m) == Some(channel))
+                    .collect()
+            })
+            .unwrap_or_default();
+        lines.sort_by(|a, b| {
+            a.time
+                .logical
+                .cmp(&b.time.logical)
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
+        let shown = (count.max(mention_count) as usize).min(PREVIEW_LINES);
+        let skip = lines.len().saturating_sub(shown);
+        let preview_lines = &lines[skip..];
+        out.push(UnreadEntry {
+            space: space.clone(),
+            channel,
+            count,
+            mentions: mention_count,
+            newest: preview_lines
                 .iter()
-                .skip(skip)
+                .map(|m| m.time.logical)
+                .max()
+                .unwrap_or(0),
+            preview: preview_lines
+                .iter()
                 .map(|m| (m.author.clone(), snippet_of(m)))
-                .collect();
-            out.push(UnreadEntry {
-                space: space.clone(),
-                channel,
-                count,
-                mentions,
-                newest,
-                preview,
-            });
-        }
+                .collect(),
+        });
     }
     out.sort_by(|a, b| {
         (b.mentions > 0)
@@ -215,7 +210,8 @@ pub(crate) fn Inbox() -> Element {
     let models = ui.models.read();
     let unread = collect_unread(
         &messages,
-        &settings.last_read,
+        &ui.unread.read(),
+        &ui.mentions.read(),
         &session.me,
         // A space's notify level (Settings → Notifications) filters the Unread tab
         // the way it filters the rail: `@mentions` lists only channels that mention
@@ -232,13 +228,9 @@ pub(crate) fn Inbox() -> Element {
         },
         |m| crate::content_snippet(&m.content),
     );
-    // Only the newest page of each channel is loaded (lazy history), so a reader
-    // far behind has more unread lines than the loaded ones show: take the count
-    // from the badges, which are seeded from the store past the watermark.
-    let unread = with_badge_counts(unread, &ui.unread.read(), &ui.mentions.read());
     let mentions: Vec<MentionEntry> = collect_mentions(
         &messages,
-        &settings.last_read,
+        &ui.mentions.read(),
         &session.me,
         MENTION_INBOX_CAP,
         crate::content_snippet,
@@ -540,8 +532,47 @@ mod tests {
         }
     }
 
+    type Badges = HashMap<SpaceId, HashMap<ChannelId, u32>>;
+
+    /// The badge maps for `entries` of (space label, channel, unread, mentions).
+    fn badges(entries: &[(&str, ChannelId, u32, u32)]) -> (Badges, Badges) {
+        let (mut unread, mut mentions) = (HashMap::new(), HashMap::new());
+        for (label, channel, u, m) in entries {
+            let space = SpaceId::from_label(label);
+            let put = |map: &mut Badges, n: u32| {
+                if n > 0 {
+                    map.entry(space.clone()).or_default().insert(*channel, n);
+                }
+            };
+            put(&mut unread, *u);
+            put(&mut mentions, *m);
+        }
+        (unread, mentions)
+    }
+
+    /// Alex 2026-12-29: a channel read on another device (its badge is 0 here)
+    /// stayed in the Inbox, judged by this device's own watermark.
     #[test]
-    fn unread_lists_channels_above_the_watermark_mentions_first() {
+    fn a_channel_read_on_another_device_is_not_listed() {
+        let mut messages = HashMap::new();
+        messages.insert(
+            SpaceId::from_label("a"),
+            vec![post(5, 1, OTHER, ChannelId::GENERAL, true)],
+        );
+        let got = collect_unread(
+            &messages,
+            &HashMap::new(),
+            &HashMap::new(),
+            &IdentityId(ME),
+            |_, _| true,
+            |_, _| true,
+            |_| String::new(),
+        );
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn unread_lists_badged_channels_mentions_first() {
         let general = ChannelId::GENERAL;
         let other = ChannelId([9; 32]);
         let mut messages = HashMap::new();
@@ -555,13 +586,12 @@ mod tests {
                 post(2, 5, OTHER, other, true), // a mention, older
             ],
         );
-        let mut last_read = BTreeMap::new();
-        last_read.insert(read_key(&SpaceId::from_label("a"), &general), 1);
-        let me = IdentityId(ME);
+        let (unread, mentions) = badges(&[("a", general, 2, 0), ("a", other, 1, 1)]);
         let got = collect_unread(
             &messages,
-            &last_read,
-            &me,
+            &unread,
+            &mentions,
+            &IdentityId(ME),
             |_, _| true,
             |_, _| true,
             |m| format!("{}", m.time.logical),
@@ -574,34 +604,25 @@ mod tests {
         assert_eq!(got[1].count, 2);
         assert_eq!(got[1].newest, 5);
         let preview: Vec<&str> = got[1].preview.iter().map(|(_, s)| s.as_str()).collect();
-        assert_eq!(preview, vec!["3", "5"]);
+        assert_eq!(preview, vec!["3", "5"], "as many lines as are unread");
     }
 
     #[test]
     fn unread_respects_the_filter_and_deleted_channels() {
         let general = ChannelId::GENERAL;
         let gone = ChannelId([7; 32]);
-        let mut messages = HashMap::new();
-        messages.insert(
-            SpaceId::from_label("quiet"),
-            vec![post(2, 1, OTHER, general, false)],
-        );
-        messages.insert(
-            SpaceId::from_label("pings"),
-            vec![
-                post(2, 2, OTHER, general, false),
-                post(3, 3, OTHER, ChannelId([8; 32]), true),
-            ],
-        );
-        messages.insert(
-            SpaceId::from_label("all"),
-            vec![post(2, 4, OTHER, gone, false)],
-        );
-        let me = IdentityId(ME);
+        let pinged = ChannelId([8; 32]);
+        let (unread, mentions) = badges(&[
+            ("quiet", general, 1, 0),
+            ("pings", general, 1, 0),
+            ("pings", pinged, 1, 1),
+            ("all", gone, 1, 0),
+        ]);
         let got = collect_unread(
-            &messages,
-            &BTreeMap::new(),
-            &me,
+            &HashMap::new(),
+            &unread,
+            &mentions,
+            &IdentityId(ME),
             // As a mute / mentions-only level would decide.
             |space, mentions| {
                 if *space == SpaceId::from_label("quiet") {
@@ -617,19 +638,23 @@ mod tests {
         );
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].space, SpaceId::from_label("pings"));
-        assert_eq!(got[0].channel, ChannelId([8; 32]));
+        assert_eq!(got[0].channel, pinged);
     }
 
+    /// The count is the badge's, however far back the loaded page reaches (lazy
+    /// history); the preview keeps the newest lines in order.
     #[test]
-    fn preview_keeps_the_newest_lines_in_order() {
+    fn the_count_is_the_badge_and_the_preview_the_newest_lines() {
         let mut messages = HashMap::new();
         let list = (1..=6)
             .map(|i| post(i, i as u8, OTHER, ChannelId::GENERAL, false))
             .collect();
         messages.insert(SpaceId::from_label("a"), list);
+        let (unread, mentions) = badges(&[("a", ChannelId::GENERAL, 450, 0)]);
         let got = collect_unread(
             &messages,
-            &BTreeMap::new(),
+            &unread,
+            &mentions,
             &IdentityId(ME),
             |_, _| true,
             |_, _| true,
@@ -637,28 +662,6 @@ mod tests {
         );
         let preview: Vec<&str> = got[0].preview.iter().map(|(_, s)| s.as_str()).collect();
         assert_eq!(preview, vec!["4", "5", "6"]);
-        assert_eq!(got[0].count, 6);
-    }
-
-    #[test]
-    fn badge_counts_raise_loaded_counts() {
-        let space = SpaceId::from_label("a");
-        let entry = UnreadEntry {
-            space: space.clone(),
-            channel: ChannelId::GENERAL,
-            count: 3,
-            mentions: 0,
-            newest: 9,
-            preview: Vec::new(),
-        };
-        let mut unread = HashMap::new();
-        unread.insert(space.clone(), HashMap::from([(ChannelId::GENERAL, 450)]));
-        let mut mentions = HashMap::new();
-        mentions.insert(space, HashMap::from([(ChannelId::GENERAL, 1)]));
-        let got = with_badge_counts(vec![entry.clone()], &unread, &mentions);
-        assert_eq!((got[0].count, got[0].mentions), (450, 1));
-        // A smaller (stale) badge never lowers what the loaded lines show.
-        let got = with_badge_counts(vec![entry], &HashMap::new(), &HashMap::new());
-        assert_eq!((got[0].count, got[0].mentions), (3, 0));
+        assert_eq!(got[0].count, 450);
     }
 }

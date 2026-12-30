@@ -18,6 +18,12 @@ use harmony_core_types::{OpRanges, ReadMark};
 /// one device sees a large count either way.
 const MAX_UNREAD_SCAN_PER_DEVICE: u64 = 4_096;
 
+/// How many lines a page of [`Engine::newest_line_from_others`] reads, and how
+/// many pages it reads at most (a conversation where we wrote the last
+/// thousand lines keeps its earlier floor).
+const DIRECT_FLOOR_PAGE_LINES: usize = 256;
+const DIRECT_FLOOR_PAGES: usize = 4;
+
 impl<S: EngineStore> Engine<S> {
     fn read_marks_mut(
         &mut self,
@@ -83,7 +89,11 @@ impl<S: EngineStore> Engine<S> {
                 held.entry(device).or_default();
             }
         }
-        let logical = self.clocks.get(space).map_or(0, |c| c.current());
+        let logical = if self.is_direct(space) {
+            self.newest_line_from_others(space, channel)?
+        } else {
+            self.clocks.get(space).map_or(0, |c| c.current())
+        };
         let marks = self.read_marks_mut(space)?;
         let mark = marks.entry(*channel).or_default();
         if !mark.absorb(&held, logical) {
@@ -92,6 +102,45 @@ impl<S: EngineStore> Engine<S> {
         let mark = mark.clone();
         self.save_read_marks(space)?;
         Ok(Some(mark))
+    }
+
+    /// The Lamport time of the newest line of `channel` in the direct
+    /// conversation `space` that someone else wrote (0: none in the lines looked
+    /// at). A conversation's ops carry no number, so this is the floor its mark
+    /// reads by. Not our clock: it also counts what WE wrote, and a message the
+    /// other person wrote before seeing ours (offline) carries a lower time, yet
+    /// is unread when it lands (logic review L2; Alex 2026-12-29). Each of their
+    /// devices stamps its ops in rising order, so a later op of a device we hold
+    /// a line of is always above it.
+    fn newest_line_from_others(
+        &self,
+        space: &SpaceId,
+        channel: &ChannelId,
+    ) -> Result<u64, EngineError> {
+        let mut before: Option<(u64, MessageId)> = None;
+        for _ in 0..DIRECT_FLOOR_PAGES {
+            let page = self.store.channel_lines(
+                space,
+                channel,
+                before.as_ref().map(|(l, id)| (*l, id)),
+                DIRECT_FLOOR_PAGE_LINES,
+            )?;
+            if let Some(newest) = page
+                .iter()
+                .filter(|m| m.author != self.me)
+                .map(|m| m.time.logical)
+                .max()
+            {
+                return Ok(newest);
+            }
+            match page.iter().map(|m| (m.time.logical, &m.id)).min() {
+                Some((logical, id)) if page.len() == DIRECT_FLOOR_PAGE_LINES => {
+                    before = Some((logical, id.clone()));
+                }
+                _ => break,
+            }
+        }
+        Ok(0)
     }
 
     /// Add what another device of the person read in `channel` of `space`.

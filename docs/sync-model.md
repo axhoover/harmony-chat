@@ -108,7 +108,7 @@ missed in every configuration where the data comes by another.
 | Reactions | reactor | as chat ops | newest op per (target, emoji, reactor) | sound |
 | Space-state ops: channels, emoji, pins, policy | per permission | as chat ops, always in the bundle | per-kind folds | sound |
 | Lamport time of an op | the author's clock for that space | with the op | per space; an op stamped above `logical_cap(e)` of its sending epoch e is dropped by every member (R7) | **fixed** (L1) |
-| Call ops | author account | as chat ops, never in a bundle | newest op per author; ONE device of an account is in a call of a space (R8) | **fixed** (L5) |
+| Call ops | author account | as chat ops, never in a bundle | newest op per author by `CallOrderKey` = (author's wall clock, logical, id), stamped after every call op of the account the sender holds; ONE device of an account is in a call of a space (R8) | **fixed** (L5, L19) |
 | Role assignments | Manage roles, judged per epoch | commits (space context) | the context of the agreed epoch; an account's roles go in the commit that removes its last leaf (R9) | **fixed** (L3) |
 | Private-channel membership | the private channel's members, under its own roles | commits of the private channel | follows the parent named in its agreed context (R10) | **fixed** (L9) |
 | Profile record | any device of the account, signed | gossip, peer buffer, relay folder, profile pull | max of (version, H(record)) (R6); a device signs a new version only for an edit, and its settings follow the record (R19) | **fixed** (F6, L18) |
@@ -138,7 +138,7 @@ The same op can arrive by seven carriers. A follow-up that is driven from the lo
 | Download a file or custom emoji image | `loop_state/file_wants.rs`: every step's `MessageReceived` (all carriers pass `drain`; the bundle path notes its files before it drops the per-message events), plus a full rescan at start, on `SpaceJoined` / `HistoryShared`, and every 10 minutes | any carrier |
 | Download from the relay file buffer | `pump_depot_media`, scans live messages | any carrier |
 | Fetch a space icon | `pump_space_icons`, from the agreed context | any carrier |
-| Fetch avatar bytes (R19) | `loop_state/avatars.rs`: every 5 s (at once after a `ProfileUpdated` from any step), the picture of every cached profile, ours included, not held; one provider per try (the relay's file buffer, else each learned peer of the account's spaces in turn), 20 s doubling to 10 min | any carrier of the record |
+| Fetch avatar bytes (R19) | `loop_state/avatars.rs`: every 5 s (at once after a `ProfileUpdated` from any step), the picture of every cached profile, ours included, not held; one provider per try (the relay's file buffer, else each learned peer of the account's spaces in turn: a round asks every peer 3 s apart, and only between rounds does the pause grow, 20 s doubling to 10 min); tries, failures and "no peer known" are logged at info; held is re-checked each sweep and our own picture is re-served from disk first | any carrier of the record |
 | Reply with our own beat | `reply_to_new_presence` on gossip; heartbeat | gossip, heartbeat |
 | Join or leave a space the person joined or left on another device | `loop_state/linked_spaces.rs`: the fold of the note to self, at start, every 15 s, and at once when a personal entry lands | any carrier of the note to self |
 | Rejoin the other half of an overlay after a network break | `loop_state/overlay_redial.rs`: while another device of a space has sent no acknowledgement for 2.5 minutes (`Engine::quiet_devices`; presence stays online 11 minutes), ask the overlay to join up to 3 remembered members that are not neighbours, then ask for catch-up; first try after 30 s, then doubling to 10 minutes, ±25 % jitter, reset once everyone is heard | gossip overlay, catch-up |
@@ -230,7 +230,9 @@ adds it here and checks every obligation against it.
 | L15 | Quitting during a call logged no leave, and the app folded call ops in arrival order and evicted people on presence, so devices disagreed on who was in a call and a restart showed nobody (GUI test 2026-12-26) | P4 | R8 (a quit leaves the call; the app shows the model's rooms less members known to be offline) | **fixed** |
 | L16 | The app showed "Sending…" on every device of the author's account, so a post sent from one device stayed "Sending…" forever on the others (GUI test 2026-12-26) | P9 | marks only for ops this device sent (`EngineEvent::SentFromHere`) | **fixed** |
 | L18 | A profile picture was fetched once, when its record first arrived (gossip or catch-up only), from the first learned peer of a shared space: if that one try failed, the record came through the relay folder, or the device restarted without the bytes, the picture never came. A linked phone showed initials for its own account (Alex, 2026-12-28). And every launch signed the device's own settings as a NEW profile version, so a linked device that started later replaced the account's about line and colour with its defaults | P5, P6 | R19 | **fixed** |
+| L19 | Call ops were ordered by Lamport time alone. A device back from being away (a phone reopened) joined a call before catching up, so its join sorted BEFORE the leave its sibling device had logged minutes earlier: every other member showed the account out of the call until the device caught up and joined again (Alex, iPhone + Mac + Windows, 2026-12-29) | P4 | R8 (`CallOrderKey`: wall clock first) | **fixed** in new builds; an older build still orders by Lamport time and shows the old behaviour |
 | L17 | After a network partition healed, two halves of a space that each kept a gossip neighbour never met again (gossip looks for peers only with none left): no message, beat or commit crossed until someone restarted (GUI test 2026-12-26) | P1, P3 | rejoin remembered members when a device's acknowledgements stop, with backoff and jitter (`IrohTransport::rejoin_space_peers`) | **fixed** |
+| L19 | A blob a device had just stored (served or fetched) joined the blob store's keep-set only at the next periodic refresh (up to 10 s), so a store clean-up in between deleted it. A newly set profile picture vanished on the device that set it, the only copy, and no other device could ever fetch it (Alex's Windows device, 2026-12-29) | P5 | R19 (kept the moment it is stored) | **fixed** |
 
 ### Rules in force
 
@@ -303,7 +305,18 @@ adds it here and checks every obligation against it.
   past it waits and stages a self-update, and the next epoch raises the cap
   (`Engine::dispatch_send`). TLA+ module `Clocks`.
 - **R8 One device per call.** A call op names an account; the device whose join is not the
-  account's newest call op hangs up WITHOUT logging a leave (`call_takeover`). A late leave
+  account's newest call op hangs up WITHOUT logging a leave (`call_takeover`). "Newest" is
+  by `harmony_model::CallOrderKey` = (the author's wall clock, logical, id), the same key in
+  the model's fold and the runner (`note_call_op`): one person's devices act one after
+  another in real time, while a device that was away holds a stale Lamport clock until it
+  catches up (L19). The sender stamps a call op just after every call op of its own account
+  it holds when that one is stamped later (`Engine::call_wall_clock`, a sibling up to 5 min
+  ahead), so an op it has seen never sorts after its own; a wrong clock moves only its own
+  account's call ops and the call lines they open or close (a join dated far ahead keeps
+  that account "in" the call past its own later leave until presence shows it offline). A
+  device whose clock runs SLOW and that had not seen its sibling's op still loses to it,
+  as every device did before: the rule helps whenever clocks are closer than the time
+  between the person's two actions. A late leave
   from a device that lost the call is answered by logging our join again. Quitting the app
   leaves its call first (a logged leave, bounded like the goodbye). The app shows a call's
   people as the model's rooms (order-independent) less members known to be offline, plus
@@ -408,7 +421,12 @@ adds it here and checks every obligation against it.
   offline, which lands late with a LOW Lamport time, is unread when it lands (logic review
   L2, `tests/logic_findings.rs`). Seeing a channel absorbs every op this device holds there
   and names every roster device (empty ranges for one we hold nothing of), with the floor
-  at the space clock (`Engine::mark_read`). Marks merge by UNION
+  at the space clock (`Engine::mark_read`). In a direct conversation, whose ops carry no
+  number, the floor is instead the Lamport time of the newest line someone ELSE wrote that
+  we hold: our own clock also counts what we wrote, so a message the other person wrote
+  offline, before seeing ours, would have read as read when it landed (Alex 2026-12-29,
+  `tests/direct.rs`). Each of their devices stamps in rising order, so a later op of a
+  device we hold a line of is above the floor. Marks merge by UNION
   (`ReadMark::merge`), a CRDT, so no device's reading is lost whatever the order; a mark
   keeps at most 64 devices (the least-read go, falling back to the floor) and 8 ranges per
   device (the lowest gaps are filled: an op may read as read, never the reverse). The
@@ -430,8 +448,17 @@ adds it here and checks every obligation against it.
   writes the app's changes (newest per key, every 10 s) and reports each key's winner to
   the app, minus keys it is still writing; once the account has another device and a note
   to self, the app writes every setting the report lacks. A device alone in its account
-  writes nothing. Residuals: a direct conversation's mark stays on the device (its ops are
-  not numbered); a setting changed while the device could not share it is overwritten by
+  writes nothing. A direct conversation's mark travels the same way (only the note to
+  self's own is kept back: nothing in it is ever unread). The app never counts a badge by
+  adding one per arrival: a message from someone else in a channel not in view has the
+  engine count that channel again (`helpers::schedule_badge_recount`, one count per
+  channel per 250 ms), so the live badge is the one a restart shows, and a copy of an op
+  already held or read on another device adds nothing. An op already in the log that
+  arrives again (a resend, a live copy of a bundle op, a direct conversation's request
+  item sent again over the group after the accept, which has no number to tell) is not
+  surfaced again (`inbound.rs`). Residuals: in a direct conversation, a message written
+  offline by the other person's SECOND device, below the newest line of their first, reads
+  as read; a setting changed while the device could not share it is overwritten by
   an older entry from another device. A device that joins the note to self later gets
   each key's NEWEST entry in its bundle (`bundle.rs`), so old read marks never crowd the
   person's spaces out of the budget; an older concurrent read mark left out only reads as
@@ -489,8 +516,21 @@ adds it here and checks every obligation against it.
   cached profile names it, OUR OWN included (it may have been set on another of our
   devices), whatever carried the record: the runner's picture reconciler
   (`loop_state/avatars.rs`) fetches each one we do not hold from one provider per try,
-  with a growing pause (20 s, doubling, at most 10 min): the space relay's file buffer if
-  it holds it, else each learned peer of every space the account is in, in turn. Any
+  the space relay's file buffer if it holds it, else each learned peer of every space the
+  account is in, in turn: a round asks every peer 3 s apart (most members do not hold a
+  given picture, and the owner's own device may be last in the list), and only between
+  rounds does the pause grow (20 s, doubling, at most 10 min). A profile pull from an
+  opened card likewise asks the next peer when one fails, and reports "couldn't refresh"
+  only after every known peer failed. "Held" is checked again every sweep, never
+  remembered, and our own picture is re-served from the bytes saved when it was set
+  (`avatar_dir`) before any peer is asked. Every blob a device stores joins the blob
+  store's keep-set the moment it is stored (`protect_blob`: served, fetched from a peer,
+  or imported from a relay's file buffer, in the task that stored it): the store keeps only tagged or
+  kept blobs, and the periodic keep-set refresh can be 10 s away, so a clean-up in
+  between deleted a newly set picture on the device that set it (Alex's Windows
+  device, 2026-12-29; L19, the `Blobs` module's `KeepAtOnce`). The bytes are made
+  once, on the device that sets the picture (decoded, cropped, re-encoded), and only
+  the reference travels: receivers judge only the reference's size and type. Any
   holder serves it (content-addressed, size-bounded, verified by hash). A picture set on
   a device is put in each of its spaces' relay file buffers, and the buffer counts the
   pictures of a space's members as referenced by it (`Engine::member_avatar_hashes`). A
@@ -510,7 +550,7 @@ unsafe rule must still fail, which shows the model can tell them apart.
 | Module | Property | Configurations (expected outcome) | Bounds |
 |---|---|---|---|
 | `Delivery` | NoLoss (P3, safety form): an op sent is held everywhere or still buffered somewhere | acks per account (fails, F2); implicit per device (fails, F2b); explicit (holds, R2, built) | 2 accounts, 3 devices, 3 ops |
-| `Blobs` | Available (P5, liveness under Φ_blob) | edge-triggered (fails, F1); level-triggered (holds, R1) | 3 devices, 2 files |
+| `Blobs` | Available (P5, liveness under Φ_blob) | edge-triggered (fails, F1); level-triggered (holds, R1); level-triggered but a stored blob kept only from the next keep-set refresh, with clean-ups between (fails, L19) | 3 devices, 2 files |
 | `Commits` | Agreement (P1) for one epoch; Converges (P1 eventually, under fairness) | gossip (fails, F8); mixed: some members cannot reach the relay and follow gossip (fails, the F9 residual); relay folder as sequencer for every member (holds, D2, built); gossip, eventually (fails: a split stays split); gossip with rollback to the fork point (holds, R18, built) | 3 members, 3 commits |
 | `Clocks` | Agreement on accepting an op, and no honest op dropped, against a member who stamps any time | fixed cap (fails, L1); cap relative to the receiver's highest time seen (fails); cap per sending epoch with a commit past a pinned clock (holds, R7) | 2 honest devices, times up to 7, 2 commits |
 

@@ -205,6 +205,11 @@ async fn restart_peer(peer: Peer) -> Peer {
 
 /// Like [`restart_peer`] but with a caller-chosen [`EngineConfig`].
 async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
+    restart_peer_with(peer, config, runner_config()).await
+}
+
+/// Like [`restart_peer_cfg`] with a caller-chosen [`RunnerConfig`] too.
+async fn restart_peer_with(peer: Peer, config: EngineConfig, runner: RunnerConfig) -> Peer {
     let Peer {
         handle,
         join,
@@ -240,7 +245,7 @@ async fn restart_peer_cfg(peer: Peer, config: EngineConfig) -> Peer {
     )
     .await
     .expect("respawn transport");
-    let (handle, join) = Runner::spawn(engine, transport, runner_config());
+    let (handle, join) = Runner::spawn(engine, transport, runner);
 
     Peer {
         handle,
@@ -4560,6 +4565,72 @@ async fn wait_profile_picture(h: &RunnerHandle, who: &IdentityId, what: &str) ->
     .unwrap_or_else(|_| panic!("timed out: {what}"))
 }
 
+/// A device kept its OWN new profile picture only by luck: the picture was put
+/// into the on-disk blob store untagged and joined the store's keep-set only at
+/// the next keep-set refresh (every 10 s), so a store clean-up in between deleted
+/// it. The person saw their picture vanish "after a time" and nobody else could
+/// ever download it (Alex's Windows device, 2026-12-29).
+#[tokio::test]
+async fn a_new_profile_picture_survives_the_blob_store_clean_up() {
+    init_tracing();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let keystore = Keystore::create(dir.path().join("keystore.json"), "alice", PASSWORD)
+        .expect("create keystore");
+    let me = keystore.identity();
+    let store = RedbStore::open(dir.path().join("store.redb")).expect("open store");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine::new");
+    // The on-disk store, cleaned up every 100 ms instead of every minute.
+    let transport = IrohTransport::spawn_with_blob_gc(
+        NetMode::Local,
+        None,
+        Some(dir.path().join("blobs")),
+        std::sync::Arc::new(engine.keystore().attestation_signer().expect("signer")),
+        Duration::from_millis(100),
+    )
+    .await
+    .expect("spawn transport");
+    let (handle, join) = Runner::spawn(engine, transport, runner_config());
+    // Let the first periodic keep-set refresh pass, so the next one is 10 s out.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    timeout(
+        T,
+        handle.set_own_profile(
+            "alice".into(),
+            String::new(),
+            "#6d28d9".into(),
+            Some(RawImage {
+                bytes: make_test_png(120, 90, 7),
+                mime_hint: Some("png".into()),
+                crop: None,
+            }),
+        ),
+    )
+    .await
+    .expect("set timeout")
+    .expect("set ok");
+    // Several clean-ups, all before the periodic keep-set refresh.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let view = timeout(T, handle.profile_view(me.clone()))
+        .await
+        .expect("view timeout")
+        .expect("view ok")
+        .expect("own profile");
+    assert!(
+        view.avatar.is_some(),
+        "our own new picture must still be in the blob store after a clean-up"
+    );
+
+    handle.shutdown().await;
+    timeout(T, join).await.expect("ended").expect("clean");
+}
+
 /// Sync rule R19: a device that holds a member's profile but not its picture
 /// fetches the picture by itself, with no new profile to set it off. The bug: the
 /// picture was fetched once, when the record first arrived, so after a restart
@@ -5936,6 +6007,76 @@ async fn an_invite_made_while_another_change_settles_admits_at_once() {
     shutdown_all(vec![a, b, c]).await;
 }
 
+/// The inviter quits while the invite it just handed out is still QUEUED behind
+/// another commit: after the restart the invite still lands, and a joiner with
+/// its link gets in (the link is not dead forever).
+#[tokio::test]
+async fn an_invite_queued_when_the_inviter_quits_still_works_after_a_restart() {
+    init_tracing();
+    let ch = space();
+    let a = spawn_peer_cfg("alice", engine_config_settle(3_000)).await;
+    let c = spawn_peer("carol").await;
+    let b = spawn_peer("bob").await;
+    let mut c_events = c.handle.events().expect("c events");
+    let mut b_events = b.handle.events().expect("b events");
+    found_and_join(&a, &c, &mut c_events, &ch).await;
+
+    // The first invite's commit is in flight, so the second is only queued.
+    timeout(
+        T,
+        a.handle.create_invite(ch.clone(), InviteOptions::default()),
+    )
+    .await
+    .expect("invite timeout")
+    .expect("first invite ok");
+    let seed = timeout(
+        T,
+        a.handle.create_invite(ch.clone(), InviteOptions::default()),
+    )
+    .await
+    .expect("invite timeout")
+    .expect("invite ok");
+    // Quit at once, before the queued edit could be committed.
+    let a = restart_peer_cfg(a, engine_config_settle(3_000)).await;
+    // As the app does at launch: rejoin the space's overlay.
+    timeout(T, join(&a.handle, &ch, vec![c.handle.local_peer_addr()]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+    let a_addr = a.handle.local_peer_addr();
+
+    let ticket = JoinTicket {
+        invite: Some(seed),
+        name: "Bob".into(),
+        note: String::new(),
+        relay: None,
+        topic_check: None,
+        followed: false,
+    };
+    timeout(
+        T,
+        b.handle.join_space_with(ch.clone(), vec![a_addr], ticket),
+    )
+    .await
+    .expect("join timeout")
+    .expect("join ok");
+    timeout(Duration::from_secs(40), async {
+        loop {
+            match b_events.recv().await {
+                Some(ev) if is_joined(&ev, &ch) => break,
+                Some(EngineEvent::JoinRefused { reason, .. }) => {
+                    panic!("the restarted inviter lost the invite: {reason:?}")
+                }
+                Some(_) => continue,
+                None => panic!("stream closed"),
+            }
+        }
+    })
+    .await
+    .expect("B admitted after the inviter restarted");
+    shutdown_all(vec![a, b, c]).await;
+}
+
 /// A picked picture with no crop (the centred square), as the app sends it.
 fn raw_picture(bytes: Vec<u8>) -> RawImage {
     RawImage {
@@ -5943,4 +6084,121 @@ fn raw_picture(bytes: Vec<u8>) -> RawImage {
         mime_hint: None,
         crop: None,
     }
+}
+
+/// Two members make an invite at the same moment; one invite's commit loses
+/// and goes back in the queue. If that member quits before its next tick
+/// re-commits it, the invite must still land after the restart: the link
+/// was already handed out. (Ticks are slow here, so a quit right after the
+/// commits met usually falls in that window; with the fix the test passes
+/// whichever way the timing goes.)
+#[tokio::test]
+async fn an_invite_whose_commit_lost_survives_a_quit_before_it_is_retried() {
+    init_tracing();
+    let ch = space();
+    let a = spawn_peer("alice").await;
+    let c = spawn_peer("carol").await;
+    let b = spawn_peer("bob").await;
+    let d = spawn_peer("dave").await;
+    let mut c_events = c.handle.events().expect("c events");
+    let mut b_events = b.handle.events().expect("b events");
+    let mut d_events = d.handle.events().expect("d events");
+    found_and_join(&a, &c, &mut c_events, &ch).await;
+
+    // Own commits settle only by meeting their rival, and a requeued edit
+    // is retried only at the next (slow) tick.
+    let still = RunnerConfig {
+        tick_interval: Duration::from_secs(5),
+        ..runner_config()
+    };
+    let slow = engine_config_settle(3_600_000);
+    let a = restart_peer_with(a, slow.clone(), still.clone()).await;
+    let c = restart_peer_with(c, slow, still).await;
+    let (a_addr, c_addr) = (a.handle.local_peer_addr(), c.handle.local_peer_addr());
+    timeout(T, join(&a.handle, &ch, vec![c_addr.clone()]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+    timeout(T, join(&c.handle, &ch, vec![a_addr.clone()]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+    // The two are connected again before the invites (a post gets through).
+    let mut c_events = c.handle.events().expect("c events");
+    timeout(T, a.handle.send_op(ch.clone(), post("back"), None))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_for(&mut c_events, "C heard A after the restart", |e| {
+        is_text(e, "back")
+    })
+    .await;
+
+    let (seed_a, seed_c) = tokio::join!(
+        a.handle.create_invite(ch.clone(), InviteOptions::default()),
+        c.handle.create_invite(ch.clone(), InviteOptions::default()),
+    );
+    let (seed_a, seed_c) = (seed_a.expect("a invite"), seed_c.expect("c invite"));
+    // Let the two commits meet: one wins on both sides, the other is requeued
+    // (and, with no tick, not committed again).
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let ca = a.handle.space_context(ch.clone()).await.expect("a context");
+            let cc = c.handle.space_context(ch.clone()).await.expect("c context");
+            if ca.is_some() && ca == cc && ca.as_ref().is_some_and(|x| x.invites.len() == 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the two invite commits met and one won");
+
+    // Both quit and come back with ordinary timers.
+    let a = restart_peer_cfg(a, engine_config_settle(500)).await;
+    let c = restart_peer_cfg(c, engine_config_settle(500)).await;
+    let (a_addr, c_addr) = (a.handle.local_peer_addr(), c.handle.local_peer_addr());
+    timeout(T, join(&a.handle, &ch, vec![c_addr.clone()]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+    timeout(T, join(&c.handle, &ch, vec![a_addr.clone()]))
+        .await
+        .expect("rejoin timeout")
+        .expect("rejoin ok");
+
+    for (joiner, events, seed, contact) in [
+        (&b, &mut b_events, seed_a, a_addr),
+        (&d, &mut d_events, seed_c, c_addr),
+    ] {
+        let ticket = JoinTicket {
+            invite: Some(seed),
+            name: "joiner".into(),
+            note: String::new(),
+            relay: None,
+            topic_check: None,
+            followed: false,
+        };
+        timeout(
+            T,
+            joiner
+                .handle
+                .join_space_with(ch.clone(), vec![contact], ticket),
+        )
+        .await
+        .expect("join timeout")
+        .expect("join ok");
+        timeout(Duration::from_secs(120), async {
+            loop {
+                match events.recv().await {
+                    Some(ev) if is_joined(&ev, &ch) => break,
+                    Some(_) => continue,
+                    None => panic!("stream closed"),
+                }
+            }
+        })
+        .await
+        .expect("both invites still let their joiner in");
+    }
+    shutdown_all(vec![a, b, c, d]).await;
 }

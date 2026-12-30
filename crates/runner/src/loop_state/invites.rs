@@ -252,6 +252,7 @@ impl LoopState {
     pub(crate) fn resume_membership<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
         let now = Instant::now();
         self.load_join_tickets(engine);
+        self.load_context_edits(engine);
         for space in engine.joining_spaces() {
             // A direct conversation's join rides envelopes (the engine re-sends
             // it), not invite contacts or a join folder.

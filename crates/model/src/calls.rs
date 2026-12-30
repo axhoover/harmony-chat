@@ -1,7 +1,7 @@
 //! Call presence, folded from a space's [`Content::Call`] ops.
 //!
 //! Every channel can hold its own call (a room). Walking the valid ops in
-//! [`OrderKey`](crate::OrderKey) order, a join puts its author in the room its event
+//! [`CallOrderKey`](crate::CallOrderKey) order (wall clock first, see there), a join puts its author in the room its event
 //! names and a leave takes them out of it. Only two transitions earn a line in that
 //! channel's feed: the join that OPENS the room's call (nobody was in it) and the
 //! leave that CLOSES it (the last member left). Interior joins and leaves stay silent.
@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use harmony_core_types::{CallEvent, ChannelId, Content, IdentityId, Message, MessageId};
 
-use crate::ordered_valid;
+use crate::{call_order_key, ordered_valid};
 
 /// A call transition that shows as a line in the feed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,18 +51,21 @@ impl CallFold {
 /// for every client's view whatever a modified sender logs.
 pub fn fold_calls(ops: &[Message]) -> CallFold {
     let channels = crate::channels::fold_channels(ops);
+    let mut calls: Vec<&Message> = ordered_valid(ops)
+        .into_iter()
+        .filter(|op| matches!(op.content, Content::Call(_)))
+        .collect();
+    calls.sort_by_key(|op| call_order_key(op));
     fold_call_events(
         &channels,
-        ordered_valid(ops)
-            .into_iter()
-            .filter_map(|op| match &op.content {
-                Content::Call(event) => Some((&op.id, &op.author, *event)),
-                _ => None,
-            }),
+        calls.into_iter().filter_map(|op| match &op.content {
+            Content::Call(event) => Some((&op.id, &op.author, *event)),
+            _ => None,
+        }),
     )
 }
 
-/// Walk valid call events, already in [`OrderKey`](crate::OrderKey) order, into the
+/// Walk valid call events, already in [`CallOrderKey`](crate::CallOrderKey) order, into the
 /// call state. Shared by the batch fold and the incremental model.
 ///
 /// A member is in at most one room: a join elsewhere moves them (silently leaving
