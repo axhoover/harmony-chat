@@ -244,15 +244,16 @@ pub(crate) const MENTION_INBOX_CAP: usize = 50;
 
 /// Collect recent @-mentions-of-`me` across ALL spaces into one flat, newest-first
 /// list for the mentions inbox. A message qualifies when it mentions `me`
-/// ([`harmony_model::mentions`])
-/// and is NOT authored by `me`. Each row's `unread` flag is true when its logical clock
-/// is ABOVE its channel's last-read watermark in `last_read` (the #74 marker), so
-/// viewing a channel clears its inbox highlights too. Sorted newest-first by
+/// ([`harmony_model::mentions`]) and is NOT authored by `me`. A row is `unread` when
+/// it is among its channel's newest mentions that the channel's mention BADGE
+/// counts (`badges`, which the engine counts from its read mark, rule R17): so a
+/// mention read on another of the person's devices is not highlighted here (Alex
+/// 2026-12-29), and viewing a channel clears its highlights. Sorted newest-first by
 /// `(logical, MessageId)` — a deterministic tie-break so the order is stable — and
 /// capped at `cap`. PURE; `snippet_of` renders a one-line content preview.
 pub(crate) fn collect_mentions(
     messages: &HashMap<SpaceId, Vec<Message>>,
-    last_read: &BTreeMap<String, u64>,
+    badges: &HashMap<SpaceId, HashMap<ChannelId, u32>>,
     me: &IdentityId,
     cap: usize,
     snippet_of: impl Fn(&Content) -> String,
@@ -264,7 +265,6 @@ pub(crate) fn collect_mentions(
                 continue;
             };
             if &m.author != me && harmony_model::mentions(m, me) {
-                let marker = read_marker(last_read, space, &channel);
                 out.push(MentionEntry {
                     space: space.clone(),
                     channel,
@@ -272,7 +272,7 @@ pub(crate) fn collect_mentions(
                     author: m.author.clone(),
                     snippet: snippet_of(&m.content),
                     logical: m.time.logical,
-                    unread: m.time.logical > marker,
+                    unread: false,
                 });
             }
         }
@@ -284,6 +284,23 @@ pub(crate) fn collect_mentions(
             .cmp(&a.logical)
             .then_with(|| b.message_id.0.cmp(&a.message_id.0))
     });
+    // Each channel's newest `badge` mentions are the unread ones.
+    let mut left: HashMap<(SpaceId, ChannelId), u32> = HashMap::new();
+    for entry in &mut out {
+        let n = left
+            .entry((entry.space.clone(), entry.channel))
+            .or_insert_with(|| {
+                badges
+                    .get(&entry.space)
+                    .and_then(|per| per.get(&entry.channel))
+                    .copied()
+                    .unwrap_or(0)
+            });
+        if *n > 0 {
+            entry.unread = true;
+            *n -= 1;
+        }
+    }
     out.truncate(cap);
     out
 }
@@ -1474,21 +1491,27 @@ mod tests {
         messages.insert(
             SpaceId::from_label("general"),
             vec![
-                mention_of(1, 1, OTHER, &[ME]), // read (marker 2)
-                mention_of(5, 2, OTHER, &[ME]), // unread (5 > 2)
+                mention_of(1, 1, OTHER, &[ME]), // read (the badge counts one)
+                mention_of(5, 2, OTHER, &[ME]), // unread (the newest)
                 text(3, 3, OTHER),              // not a mention
                 mention_of(4, 4, ME, &[OTHER]), // our own -> excluded
             ],
         );
         messages.insert(
             SpaceId::from_label("random"),
-            vec![mention_of(9, 5, OTHER, &[ME])], // unread (no marker -> 0)
+            vec![mention_of(9, 5, OTHER, &[ME])], // unread
         );
-        let mut last_read: BTreeMap<String, u64> = BTreeMap::new();
-        last_read.insert(
-            read_key(&SpaceId::from_label("general"), &ChannelId::GENERAL),
-            2,
-        );
+        // The engine's mention badges: one unread in #general of each space.
+        let last_read: HashMap<SpaceId, HashMap<ChannelId, u32>> = HashMap::from([
+            (
+                SpaceId::from_label("general"),
+                HashMap::from([(ChannelId::GENERAL, 1)]),
+            ),
+            (
+                SpaceId::from_label("random"),
+                HashMap::from([(ChannelId::GENERAL, 1)]),
+            ),
+        ]);
 
         let got = collect_mentions(&messages, &last_read, &me, MENTION_INBOX_CAP, |_| {
             "snip".to_string()
@@ -1499,10 +1522,10 @@ mod tests {
         // Space comes from the map key, the snippet from the closure.
         assert_eq!(got[0].space, SpaceId::from_label("random"));
         assert_eq!(got[0].snippet, "snip");
-        // Unread flags vs each space's marker.
-        assert!(got[0].unread); // random logical 9 > 0
-        assert!(got[1].unread); // general logical 5 > 2
-        assert!(!got[2].unread); // general logical 1 <= 2 (already read)
+        // Unread flags: each channel's newest mentions its badge counts.
+        assert!(got[0].unread);
+        assert!(got[1].unread);
+        assert!(!got[2].unread, "older than the badge's one");
 
         // The cap bounds the result, keeping the newest.
         let capped = collect_mentions(&messages, &last_read, &me, 2, |_| "x".to_string());
@@ -1522,7 +1545,7 @@ mod tests {
     }
 
     #[test]
-    fn mentions_in_another_channel_use_that_channels_marker() {
+    fn mentions_in_another_channel_use_that_channels_badge() {
         let me = IdentityId(ME);
         let space = SpaceId::from_label("s");
         let design = ChannelId([7; 32]);
@@ -1531,15 +1554,15 @@ mod tests {
             post.channel = design;
         }
         let messages = HashMap::from([(space.clone(), vec![in_design])]);
-        // Reading #general past it does not mark the #design mention read...
-        let mut last_read = BTreeMap::from([(read_key(&space, &ChannelId::GENERAL), 10)]);
-        let got = collect_mentions(&messages, &last_read, &me, 50, |_| String::new());
+        // A badge on #general does not mark the #design mention unread...
+        let mut badges = HashMap::from([(space.clone(), HashMap::from([(ChannelId::GENERAL, 4)]))]);
+        let got = collect_mentions(&messages, &badges, &me, 50, |_| String::new());
         assert_eq!(got[0].channel, design);
+        assert!(!got[0].unread, "read (on any device): no badge on #design");
+        // ...#design's own badge does.
+        badges.insert(space.clone(), HashMap::from([(design, 1)]));
+        let got = collect_mentions(&messages, &badges, &me, 50, |_| String::new());
         assert!(got[0].unread);
-        // ...reading #design does.
-        last_read.insert(read_key(&space, &design), 3);
-        let got = collect_mentions(&messages, &last_read, &me, 50, |_| String::new());
-        assert!(!got[0].unread);
     }
 
     #[test]
