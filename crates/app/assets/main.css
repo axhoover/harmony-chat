@@ -7315,3 +7315,72 @@ html .feed {
 .msg-line > .msg-text:has(~ .file-link, ~ .file-video, ~ .file-card, ~ .invite-embed, ~ .thread-chip) {
   flex-basis: 100%;
 }
+
+/* Picture crop step (space and profile pictures): a square frame the picture
+   is dragged and zoomed inside; only the framed square is saved. */
+.crop-scrim {
+  z-index: 60;
+}
+
+.picture-crop {
+  width: 340px;
+  align-items: stretch;
+}
+
+.crop-frame {
+  position: relative;
+  width: 256px;
+  height: 256px;
+  align-self: center;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--surface-2);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.crop-frame:active {
+  cursor: grabbing;
+}
+
+.crop-image {
+  position: absolute;
+  max-width: none;
+  max-height: none;
+  pointer-events: none;
+}
+
+/* Shades what falls outside the picture's shape (rounded square for a space,
+   circle for a profile) without hiding it. */
+.crop-mask {
+  position: absolute;
+  inset: 0;
+  border-radius: 22%;
+  box-shadow: 0 0 0 200px rgba(0, 0, 0, 0.45);
+  outline: 2px solid rgba(255, 255, 255, 0.8);
+  outline-offset: -2px;
+  pointer-events: none;
+}
+
+.crop-mask.round {
+  border-radius: 50%;
+}
+
+.crop-zoom {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.crop-zoom input {
+  flex: 1;
+}
+
+.crop-drag-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  cursor: grabbing;
+  touch-action: none;
+}
