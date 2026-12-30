@@ -152,6 +152,11 @@ impl LoopState {
         foreground: bool,
     ) {
         self.signals.off_screen = !foreground;
+        if !foreground {
+            // A phone may be stopped by its OS while off the screen, with no
+            // shutdown: write what still waits for a throttle now (R17).
+            self.flush_personal_now(engine).await;
+        }
         if foreground {
             self.signals.in_background = false;
             for space in engine.active_spaces() {

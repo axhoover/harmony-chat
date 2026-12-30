@@ -5877,3 +5877,163 @@ fn raw_picture(bytes: Vec<u8>) -> RawImage {
         crop: None,
     }
 }
+
+/// Link a phone to `laptop`'s account and have it join `ch` (as the app does
+/// after linking). Returns the phone, its events, and the folder it lives in.
+async fn link_phone(laptop: &Peer, ch: &SpaceId) -> (RunnerHandle, StateEvents, TempDir) {
+    use harmony_runner::link::{open_link, NewDeviceLink};
+    let phone_link = NewDeviceLink::start(NetMode::Local, "phone".into())
+        .await
+        .expect("start link");
+    let code = phone_link.code();
+    let phone_side = tokio::spawn(phone_link.connected());
+    let request = timeout(T, open_link(NetMode::Local, &code))
+        .await
+        .expect("dial timeout")
+        .expect("dial ok");
+    let linking = phone_side.await.expect("join").expect("phone connected");
+    let receiving = tokio::spawn(linking.receive());
+    timeout(T, request.approve(&laptop.handle, Vec::new()))
+        .await
+        .expect("approve timeout")
+        .expect("approve ok");
+    let linked = receiving.await.expect("join").expect("received");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (keystore, state) = linked
+        .finish(dir.path().join("keystore.json"), PASSWORD)
+        .expect("finish keystore");
+    let mut store = RedbStore::open(dir.path().join("store.redb")).expect("store");
+    state.import_history(&mut store).expect("import");
+    let engine = Engine::new(
+        keystore,
+        store,
+        engine_config(),
+        fresh_relay_instance().expect("rng"),
+    )
+    .expect("engine");
+    let transport = IrohTransport::spawn(
+        NetMode::Local,
+        None,
+        Arc::new(engine.keystore().attestation_signer().expect("signer")),
+    )
+    .await
+    .expect("transport");
+    let (phone, _phone_join) = Runner::spawn(engine, transport, runner_config());
+    let mut phone_events = phone.events().expect("phone events");
+    let followed = JoinTicket {
+        followed: true,
+        ..JoinTicket::default()
+    };
+    timeout(
+        T,
+        phone.join_space_with(ch.clone(), vec![state.bootstrap.clone()], followed),
+    )
+    .await
+    .expect("join timeout")
+    .expect("join ok");
+    wait_for(&mut phone_events, "phone joined", |e| is_joined(e, ch)).await;
+    (phone, phone_events, dir)
+}
+
+fn volume_entry(who: &IdentityId, permille: u16) -> harmony_core_types::PersonalEntry {
+    harmony_core_types::PersonalEntry {
+        key: harmony_core_types::PersonalKey::Volume(who.clone()),
+        value: Some(harmony_core_types::PersonalValue::Volume(permille)),
+    }
+}
+
+/// Wait up to `secs` for a settings report holding `want`.
+async fn wait_setting(
+    events: &mut StateEvents,
+    secs: u64,
+    want: &harmony_core_types::PersonalEntry,
+) -> bool {
+    timeout(Duration::from_secs(secs), async {
+        loop {
+            match events.recv().await {
+                Some(EngineEvent::PersonalSettings { entries, .. }) if entries.contains(want) => {
+                    return
+                }
+                Some(_) => continue,
+                None => panic!("events closed"),
+            }
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// Sync rule R17: a setting changed on one device reaches the person's other
+/// device even when nothing else ever made the account's note to self (only a
+/// space joined or left after linking used to start it, so a person who just
+/// linked a phone had settings and read marks that never synced).
+#[tokio::test]
+async fn a_setting_reaches_the_linked_device_with_no_space_made_since_linking() {
+    init_tracing();
+    let laptop = spawn_peer("alice").await;
+    let ch = space();
+    timeout(T, found(&laptop.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    let (phone, mut phone_events, _dir) = link_phone(&laptop, &ch).await;
+    let bob = IdentityId([0xB0; 32]);
+    laptop
+        .handle
+        .set_personal(volume_entry(&bob, 800))
+        .await
+        .expect("set");
+    assert!(
+        wait_setting(&mut phone_events, 90, &volume_entry(&bob, 800)).await,
+        "the phone never got the laptop's setting"
+    );
+    laptop.handle.shutdown().await;
+    phone.shutdown().await;
+}
+
+/// Sync rule R17 and quitting: a setting changed right before the app quits
+/// must not be undone at the next launch. A change waits up to
+/// `SETTINGS_FLUSH_MS` before it is written into the note to self; quitting in
+/// that wait lost it, and at the next launch the runner reported the OLDER
+/// entry for that key, which the app applies over its own (newer) setting.
+#[tokio::test]
+async fn a_setting_changed_just_before_quitting_is_not_undone_at_the_next_launch() {
+    init_tracing();
+    let laptop = spawn_peer("alice").await;
+    let ch = space();
+    timeout(T, found(&laptop.handle, &ch))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    let (phone, _phone_events, _dir) = link_phone(&laptop, &ch).await;
+    // A space made after linking starts the note to self either way.
+    timeout(T, found(&laptop.handle, &SpaceId::from_label("made later")))
+        .await
+        .expect("create timeout")
+        .expect("create ok");
+    let bob = IdentityId([0xB0; 32]);
+    let mut laptop_events = laptop.handle.events().expect("laptop events");
+    laptop
+        .handle
+        .set_personal(volume_entry(&bob, 800))
+        .await
+        .expect("set");
+    assert!(
+        wait_setting(&mut laptop_events, 90, &volume_entry(&bob, 800)).await,
+        "the first setting was never written"
+    );
+    // Changed again, and the app quits at once.
+    laptop
+        .handle
+        .set_personal(volume_entry(&bob, 300))
+        .await
+        .expect("set");
+    let laptop = restart_peer(laptop).await;
+    let mut laptop_events = laptop.handle.events().expect("laptop events");
+    assert!(
+        wait_setting(&mut laptop_events, 40, &volume_entry(&bob, 300)).await,
+        "the setting made just before quitting was undone at the next launch"
+    );
+    laptop.handle.shutdown().await;
+    phone.shutdown().await;
+}

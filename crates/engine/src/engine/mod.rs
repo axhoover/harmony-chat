@@ -1342,6 +1342,13 @@ impl<S: EngineStore> Engine<S> {
                 keep.insert(icon.hash);
             }
         }
+        // A direct conversation whose request is not accepted yet is no group
+        // (not active) but logs our messages, and their files must outlive the wait.
+        for conversation in self.direct.keys() {
+            if let Ok(hashes) = self.store.blob_hashes(conversation) {
+                keep.extend(hashes);
+            }
+        }
         for profile in self.store.list_profiles().unwrap_or_default() {
             if let Some(avatar) = profile.avatar {
                 keep.insert(avatar.hash);
