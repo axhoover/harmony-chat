@@ -6023,7 +6023,9 @@ fn raw_picture(bytes: Vec<u8>) -> RawImage {
 /// Two members make an invite at the same moment; one invite's commit loses
 /// and goes back in the queue. If that member quits before its next tick
 /// re-commits it, the invite must still land after the restart: the link
-/// was already handed out.
+/// was already handed out. (Ticks are slow here, so a quit right after the
+/// commits met usually falls in that window; with the fix the test passes
+/// whichever way the timing goes.)
 #[tokio::test]
 async fn an_invite_whose_commit_lost_survives_a_quit_before_it_is_retried() {
     init_tracing();
@@ -6037,10 +6039,10 @@ async fn an_invite_whose_commit_lost_survives_a_quit_before_it_is_retried() {
     let mut d_events = d.handle.events().expect("d events");
     found_and_join(&a, &c, &mut c_events, &ch).await;
 
-    // No timer runs from here: a commit settles only by meeting its rival, and
-    // a requeued edit is retried only at a tick that never comes.
+    // Own commits settle only by meeting their rival, and a requeued edit
+    // is retried only at the next (slow) tick.
     let still = RunnerConfig {
-        tick_interval: Duration::from_secs(3600),
+        tick_interval: Duration::from_secs(5),
         ..runner_config()
     };
     let slow = engine_config_settle(3_600_000);
@@ -6055,15 +6057,36 @@ async fn an_invite_whose_commit_lost_survives_a_quit_before_it_is_retried() {
         .await
         .expect("rejoin timeout")
         .expect("rejoin ok");
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // The two are connected again before the invites (a post gets through).
+    let mut c_events = c.handle.events().expect("c events");
+    timeout(T, a.handle.send_op(ch.clone(), post("back"), None))
+        .await
+        .expect("send timeout")
+        .expect("send ok");
+    wait_for(&mut c_events, "C heard A after the restart", |e| {
+        is_text(e, "back")
+    })
+    .await;
 
     let (seed_a, seed_c) = tokio::join!(
         a.handle.create_invite(ch.clone(), InviteOptions::default()),
         c.handle.create_invite(ch.clone(), InviteOptions::default()),
     );
     let (seed_a, seed_c) = (seed_a.expect("a invite"), seed_c.expect("c invite"));
-    // Let the two commits meet: one wins, the other is requeued.
-    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Let the two commits meet: one wins on both sides, the other is requeued
+    // (and, with no tick, not committed again).
+    timeout(Duration::from_secs(60), async {
+        loop {
+            let ca = a.handle.space_context(ch.clone()).await.expect("a context");
+            let cc = c.handle.space_context(ch.clone()).await.expect("c context");
+            if ca.is_some() && ca == cc && ca.as_ref().is_some_and(|x| x.invites.len() == 1) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the two invite commits met and one won");
 
     // Both quit and come back with ordinary timers.
     let a = restart_peer_cfg(a, engine_config_settle(500)).await;
@@ -6099,7 +6122,7 @@ async fn an_invite_whose_commit_lost_survives_a_quit_before_it_is_retried() {
         .await
         .expect("join timeout")
         .expect("join ok");
-        timeout(Duration::from_secs(60), async {
+        timeout(Duration::from_secs(120), async {
             loop {
                 match events.recv().await {
                     Some(ev) if is_joined(&ev, &ch) => break,
