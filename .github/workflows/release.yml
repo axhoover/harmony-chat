@@ -128,9 +128,12 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           TAG: v${{ steps.version.outputs.version }}
         run: |
-          # Remove drafts left behind by failed runs for the same version.
+          # Remove drafts left behind by failed runs for the same version. A draft edited
+          # without its tag shows as "untagged-…" (GitHub drops a draft's not-yet-created
+          # tag on such an edit), so a draft is also matched by its name.
           gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            | jq --raw-output --arg tag "$TAG" '.[] | select(.tag_name == $tag and .draft) | .id' \
+            | jq --raw-output --arg tag "$TAG" --arg name "Harmony ${VERSION}" \
+                '.[] | select(.draft and (.tag_name == $tag or .name == $name)) | .id' \
             | while IFS= read -r id; do
                 gh api --method DELETE "repos/${GITHUB_REPOSITORY}/releases/${id}"
               done
@@ -337,6 +340,18 @@ jobs:
           app="${mapfile_compat[0]}"
           echo "Bundle: ${app}"
 
+          # `dx bundle` (0.7) writes its own Info.plist and ignores [macos.plist] in
+          # Dioxus.toml, so its keys are copied in here, BEFORE the bundle is sealed below
+          # (the edit breaks dx's seal, which the ad-hoc branch then redoes). Without
+          # NSMicrophoneUsageDescription macOS never asks and every call gets silence.
+          plist="${app}/Contents/Info.plist"
+          mic_text="$(sed -n '/^\[macos\.plist\]/,/^\[/ s/^NSMicrophoneUsageDescription *= *"\(.*\)"$/\1/p' crates/app/Dioxus.toml)"
+          if [[ -z "$mic_text" ]]; then
+            echo "::error::No NSMicrophoneUsageDescription under [macos.plist] in crates/app/Dioxus.toml."
+            exit 1
+          fi
+          plutil -replace NSMicrophoneUsageDescription -string "$mic_text" "$plist"
+
           if [[ -n "${MACOS_SIGNING_P12}" ]]; then
             # The stable self-signed identity, from a throwaway keychain that is deleted
             # again whatever happens. Referenced by its SHA-1 so an untrusted (self-signed)
@@ -377,7 +392,6 @@ jobs:
             fi
           fi
 
-          plist="${app}/Contents/Info.plist"
           identifier="$(plutil -extract CFBundleIdentifier raw -o - "$plist")"
           bundle_version="$(plutil -extract CFBundleShortVersionString raw -o - "$plist")"
           expected_identifier="$(sed -n 's/^pub const BUNDLE_IDENTIFIER: &str = "\(.*\)";$/\1/p' crates/updater/src/install.rs)"
@@ -489,8 +503,11 @@ jobs:
             body_args=(-F "body=@${RUNNER_TEMP}/body.md")
           fi
 
+          # The tag is named again on purpose: a draft's tag does not exist yet, and an edit
+          # that leaves it out can turn it into "untagged-…".
           gh api --method PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
             "${body_args[@]}" \
+            -f tag_name="v${VERSION}" \
             -F draft=false \
             -F prerelease=false \
             -f make_latest=true > /dev/null
