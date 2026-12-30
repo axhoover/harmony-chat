@@ -43,6 +43,48 @@ impl<S: EngineStore> Engine<S> {
         })
     }
 
+    /// The wall clock to stamp on a person's own entry ([`Content::Personal`]) of
+    /// ours: `now_ms`, or just past the newest entry for the same key in any note
+    /// to self of our account we hold, when that one is stamped at or after
+    /// `now_ms`. Entries are ordered by wall clock first
+    /// (`harmony_model::PersonalOrderKey`, the newest change wins), so this keeps
+    /// every entry we have seen before ours, like a hybrid logical clock: a change
+    /// made after seeing another wins over it whatever the two devices' clocks
+    /// say. Unlike call ops this follows a held entry however far ahead it is
+    /// dated: only the person's own devices write these, and an entry dated far
+    /// in the future by a wrong clock must still be overridable. Read marks merge
+    /// by union and keep `now_ms` (they carry a lifetime counted from it).
+    fn personal_wall_clock(&self, content: &Content, now_ms: u64) -> Result<u64, EngineError> {
+        let Content::Personal(entry) = content else {
+            return Ok(now_ms);
+        };
+        if matches!(entry.key, harmony_core_types::PersonalKey::ReadMark { .. }) {
+            return Ok(now_ms);
+        }
+        let mut newest: Option<u64> = None;
+        for summary in self.direct_conversations() {
+            if summary.peer != self.me {
+                continue;
+            }
+            for op in self.store.space_meta(&summary.conversation)? {
+                if op.author != self.me {
+                    continue;
+                }
+                if let Content::Personal(held) = &op.content {
+                    if held.key == entry.key {
+                        newest = Some(
+                            newest.map_or(op.time.wall_clock_ms, |n| n.max(op.time.wall_clock_ms)),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(match newest {
+            Some(at) if at >= now_ms => at.saturating_add(1),
+            _ => now_ms,
+        })
+    }
+
     /// Send one logged op ([`Content`]) to `space`: validate it, tick Lamport,
     /// build its content-addressed [`Message`] stamped with `lifetime_ms` (`None` =
     /// keep forever), LOCAL-ECHO it into our own log, and broadcast it (or defer it
@@ -391,6 +433,7 @@ impl<S: EngineStore> Engine<S> {
         }
         let wall_clock_ms = match &content {
             Content::Call(_) => self.call_wall_clock(space, now_ms)?,
+            Content::Personal(_) => self.personal_wall_clock(&content, now_ms)?,
             _ => now_ms,
         };
         let logical = self.tick_clock(space);

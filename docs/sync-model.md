@@ -121,11 +121,11 @@ missed in every configuration where the data comes by another.
 | Peer buffer acknowledgements | each device, explicitly (`Signal::Ack`: per originating device, the op numbers it holds, and its epoch) | signal lane | per device, newest `sent_ms`; a frame goes once every roster device that needs it holds it (R2) | **fixed** per device (F2) and explicit (F2b) |
 | Relay acknowledgements | each device | relay folder ack files | per device | sound |
 | Join requests, Welcome mailbox | joiner, admitter | direct, relay join folder | durable retry until delivered or 7 days | DEFERRED #8 |
-| The person's spaces (joined or left) | the person, from any of their devices | note-to-self ops (`Content::Personal`): its DM routes, relay, bundle | per space, the greatest key(o) wins (R12) | **fixed** (L11) |
+| The person's spaces (joined or left) | the person, from any of their devices | note-to-self ops (`Content::Personal`): its DM routes, relay, bundle | per space, the newest entry wins by `PersonalOrderKey` = (author's wall clock, logical, id), stamped after every entry for the key the sender holds (R12, R17) | **fixed** (L11, L22) |
 | Where to dial a device for a call (media reach) | each device in a call | signal lane | per device, newest `sent_ms`; forgotten after 35 s (R13) | **fixed** (L12) |
 | A space's deletion, after every member forgot the space | the owner, signed | the deleting commit's context, then tombstones via deletion queries | final; applied only from the owner the asker knows (R14) | **fixed** (L10) |
 | Read marks | the person, from any of their devices | note-to-self ops (`PersonalKey::ReadMark`, 30-day lifetime) | union per channel: the op numbers read per author device, plus a Lamport floor for ops with no number (R17) | **fixed** (F7, L2) |
-| Verified marks, declined private channels, volumes, notification levels | the person | note-to-self ops (`PersonalKey::{Verified, PrivateLeft, Volume, Notify}`) | per key, the greatest key(o) wins; a verified mark holds only under the root it names (R17) | **fixed** (F7) |
+| Verified marks, declined private channels, volumes, notification levels | the person | note-to-self ops (`PersonalKey::{Verified, PrivateLeft, Volume, Notify}`) | per key, the newest entry wins by `PersonalOrderKey` (as above); a verified mark holds only under the root it names (R17) | **fixed** (F7, L22) |
 | Delivery marks | local | acknowledgements | Saved (not handed on yet), Handed on (a neighbour or the relay took it), Received (another device acknowledged it); Received overrides a "not sent" (D5) | **fixed** (F5) |
 
 ## 4. Which carrier triggers which follow-up
@@ -234,6 +234,7 @@ adds it here and checks every obligation against it.
 | L19 | Call ops were ordered by Lamport time alone. A device back from being away (a phone reopened) joined a call before catching up, so its join sorted BEFORE the leave its sibling device had logged minutes earlier: every other member showed the account out of the call until the device caught up and joined again (Alex, iPhone + Mac + Windows, 2026-12-29) | P4 | R8 (`CallOrderKey`: wall clock first) | **fixed** in new builds; an older build still orders by Lamport time and shows the old behaviour |
 | L17 | After a network partition healed, two halves of a space that each kept a gossip neighbour never met again (gossip looks for peers only with none left): no message, beat or commit crossed until someone restarted (GUI test 2026-12-26) | P1, P3 | rejoin remembered members when a device's acknowledgements stop, with backoff and jitter (`IrohTransport::rejoin_space_peers`) | **fixed** |
 | L19 | A blob a device had just stored (served or fetched) joined the blob store's keep-set only at the next periodic refresh (up to 10 s), so a store clean-up in between deleted it. A newly set profile picture vanished on the device that set it, the only copy, and no other device could ever fetch it (Alex's Windows device, 2026-12-29) | P5 | R19 (kept the moment it is stored) | **fixed** |
+| L22 | A person's settings and spaces (note-to-self entries) were ordered by Lamport time alone. A device that was away (a phone reopened) changed a setting before catching up, so its change sorted BEFORE an older one its sibling had made: every device kept the older value (found reading code against the model while checking PR 106, 2026-12-30) | P8 | R17 (`PersonalOrderKey`: wall clock first, stamped after held entries) | **fixed** in new builds; an older build still orders by Lamport time |
 
 ### Rules in force
 
@@ -346,8 +347,9 @@ adds it here and checks every obligation against it.
   forgotten deleted space, a private channel following its parent). The engine accepts such
   an entry only in a note to self whose context names the author alone (send, inbound,
   bundle); it travels in that conversation's newcomer bundle, so a device added later gets
-  every entry. Per space the entry with the greatest key(o) wins (`fold_personal`, in the
-  permutation test). `loop_state/linked_spaces.rs` closes the gap: an entry says joined and
+  every entry. Per space the NEWEST entry wins, by `harmony_model::PersonalOrderKey` (the
+  author's wall clock, then key(o); `fold_personal`, in the permutation test; see R17 for
+  why and how the sender stamps it). `loop_state/linked_spaces.rs` closes the gap: an entry says joined and
   this device is neither in the space nor joining it, so it joins with no invite (a new
   device of a member account needs none), as a FOLLOWED join that records nothing on
   completion; an entry says left and this device is in the space, so it leaves quietly. A
@@ -445,7 +447,21 @@ adds it here and checks every obligation against it.
   it was, so the device that sees one always writes the mark off and forgets the entry it
   was told; a mark kept without its head is never shared; security review of this change,
   2026-12-26), `Volume(account)` (thousandths, ≤ 2000),
-  `Notify(None | space)` and `PrivateLeft(space)`. The runner (`loop_state/settings.rs`)
+  `Notify(None | space)` and `PrivateLeft(space)`. "Newest" is by
+  `harmony_model::PersonalOrderKey` = (the author's wall clock, logical, id), for these and
+  for R12's spaces (Alex, 2026-12-30: the newest change wins; L22). Only the person's own
+  devices write them, one after another in real time, while a device that was away holds a
+  stale Lamport clock until it catches up, so Lamport order let a sibling's OLDER change
+  win. The sender stamps an entry just after every entry for the same key it holds when
+  that one is dated at or after its own clock (`Engine::personal_wall_clock`, a hybrid
+  logical clock per key), with NO bound, so a change made after seeing another always wins
+  over it, even over one a wrong clock dated far in the future. Read marks keep their own
+  time (union merge; their lifetime counts from it). Residuals: between two changes neither
+  device had seen, a device whose clock runs slow (or one dated far ahead by a wrong
+  clock) still decides by its clock, so the rule picks the newest change whenever the clocks
+  are closer than the time between the two changes; an entry is stamped when written (up
+  to 10 s after the change); a build from before L22 still orders by Lamport time, so two
+  devices on different builds can show different values until both update. The runner (`loop_state/settings.rs`)
   writes the app's changes (newest per key, every 10 s) and reports each key's winner to
   the app, minus keys it is still writing; once the account has another device and a note
   to self, the app writes every setting the report lacks. A device alone in its account

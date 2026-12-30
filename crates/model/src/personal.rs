@@ -1,11 +1,18 @@
 //! A person's own entries (`Content::Personal`), shared by all their devices
 //! through their note to self (docs/sync-model.md, R12).
 //!
-//! Per key, the entry with the greatest [`OrderKey`] wins, as in every other fold:
-//! not wall time, so a device whose clock is off cannot win, and a leave made
-//! after seeing a join (a later Lamport time) wins causally. Only entries the
-//! account itself wrote count (the engine accepts them only in that account's own
-//! note to self; the fold checks the author again).
+//! Per key, the entry with the greatest [`PersonalOrderKey`] wins: the author's
+//! wall clock first, then the [`OrderKey`](crate::OrderKey) (Alex, 2026-12-30: the newest change
+//! wins). Only the person's own devices write these, one after another in real
+//! time, while a device that was away (a phone reopened) holds a stale Lamport
+//! clock until it catches up, so ordering by Lamport time alone let an older
+//! change from a sibling beat its newer one (sync model L22). Causality still
+//! holds: the engine stamps an entry just after every entry for the same key it
+//! holds (`Engine::send_op`, like a hybrid logical clock), so a change made after
+//! seeing another always wins over it, even if that one was dated far in the
+//! future by a wrong clock. Only entries the account itself wrote count (the
+//! engine accepts them only in that account's own note to self; the fold checks
+//! the author again).
 //!
 //! Read marks (R17) are the exception: every entry counts, merged by union
 //! ([`ReadMark::merge`]), so what any of the person's devices read is read
@@ -18,13 +25,22 @@ use harmony_core_types::{
     SpaceFollow, SpaceId,
 };
 
-use crate::{order_key, ordered_valid, OrderKey};
+use crate::ordered_valid;
+
+/// The order of a person's own entries: (the author's wall clock, logical, id).
+/// Total and the same on every device, so the fold stays order-independent.
+pub type PersonalOrderKey = (u64, u64, [u8; 32]);
+
+/// The [`PersonalOrderKey`] of `op`.
+pub fn personal_order_key(op: &Message) -> PersonalOrderKey {
+    (op.time.wall_clock_ms, op.time.logical, op.id.0)
+}
 
 /// The winning entry per key.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PersonalState {
     /// Per key: the winning entry's order key and value (`None` = cleared).
-    pub entries: BTreeMap<PersonalKey, (OrderKey, Option<PersonalValue>)>,
+    pub entries: BTreeMap<PersonalKey, (PersonalOrderKey, Option<PersonalValue>)>,
     /// Per channel of a space, the union of every read mark written.
     pub read_marks: BTreeMap<(SpaceId, ChannelId), ReadMark>,
 }
@@ -109,10 +125,15 @@ pub fn fold_personal(ops: &[Message], owner: &IdentityId) -> PersonalState {
                 .merge(mark);
             continue;
         }
-        // Ordered ascending, so a later op always replaces an earlier one.
-        state
-            .entries
-            .insert(entry.key.clone(), (order_key(op), entry.value.clone()));
+        let key = personal_order_key(op);
+        match state.entries.get(&entry.key) {
+            Some((held, _)) if *held >= key => {}
+            _ => {
+                state
+                    .entries
+                    .insert(entry.key.clone(), (key, entry.value.clone()));
+            }
+        }
     }
     state
 }

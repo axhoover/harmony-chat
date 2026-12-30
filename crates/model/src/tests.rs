@@ -1118,8 +1118,13 @@ fn mixed_log() -> Vec<Message> {
     ]
 }
 
+/// A personal entry. Unlike most folds, `fold_personal` orders by the author's
+/// wall clock first (`PersonalOrderKey`), so these get a wall clock that rises
+/// with `logical`, as an honest device's would.
 fn setting(tag: u8, author: u8, logical: u64, entry: harmony_core_types::PersonalEntry) -> Message {
-    op(tag, author, logical, Content::Personal(entry))
+    let mut op = op(tag, author, logical, Content::Personal(entry));
+    op.time.wall_clock_ms = 1_000 + logical * 10;
+    op
 }
 
 fn volume_of(account: u8, permille: u16) -> harmony_core_types::PersonalEntry {
@@ -1130,11 +1135,11 @@ fn volume_of(account: u8, permille: u16) -> harmony_core_types::PersonalEntry {
 }
 
 fn follow(tag: u8, author: u8, logical: u64, space: u8, joined: bool) -> Message {
-    op(
+    setting(
         tag,
         author,
         logical,
-        Content::Personal(harmony_core_types::PersonalEntry {
+        harmony_core_types::PersonalEntry {
             key: harmony_core_types::PersonalKey::Space(SpaceId([space; 32])),
             value: Some(harmony_core_types::PersonalValue::Space(
                 harmony_core_types::SpaceFollow {
@@ -1144,7 +1149,7 @@ fn follow(tag: u8, author: u8, logical: u64, space: u8, joined: bool) -> Message
                     topic_check: None,
                 },
             )),
-        }),
+        },
     )
 }
 
@@ -1729,4 +1734,60 @@ fn history_sharing_is_on_until_any_member_switches_it_off_for_good() {
     assert_eq!(model.policy.history_stopped_by, Some(who(CAROL)));
     model.erase(&id(3));
     assert!(model.policy.share_history);
+}
+
+// === Personal entries: newest change wins (R17) ===
+
+/// Alex, 2026-12-30: a phone that was offline holds a stale Lamport clock, so a
+/// volume it set AFTER the laptop's change (in real time) was ordered before it,
+/// and the laptop's older value won on every device. The newest change must win,
+/// in any arrival order.
+#[test]
+fn a_setting_changed_on_a_device_that_was_away_beats_an_older_one() {
+    let mut laptop = setting(1, ALICE, 50, volume_of(BOB, 500));
+    laptop.time.wall_clock_ms = 100_000;
+    let mut phone = setting(2, ALICE, 20, volume_of(BOB, 1_500));
+    phone.time.wall_clock_ms = 200_000;
+    let me = who(ALICE);
+    for list in [vec![laptop.clone(), phone.clone()], vec![phone, laptop]] {
+        assert_eq!(
+            fold_personal(&list, &me).settings(),
+            vec![volume_of(BOB, 1_500)],
+            "the phone's newer volume wins"
+        );
+    }
+}
+
+/// The same for the person's spaces (R12): leaving a space on a device that was
+/// away must not be undone by an older "joined" from a sibling.
+#[test]
+fn a_space_left_on_a_device_that_was_away_stays_left() {
+    let mut laptop = follow(1, ALICE, 50, 7, true);
+    laptop.time.wall_clock_ms = 100_000;
+    let mut phone = follow(2, ALICE, 20, 7, false);
+    phone.time.wall_clock_ms = 200_000;
+    let state = fold_personal(&[laptop, phone], &who(ALICE));
+    assert_eq!(state.left_spaces(), vec![SpaceId([7; 32])]);
+    assert!(state.joined_spaces().is_empty());
+}
+
+/// Clocks that disagree: with equal wall clocks the Lamport time decides, then
+/// the id, so the order is total and the same on every device.
+#[test]
+fn equal_wall_clocks_fall_back_to_lamport_then_id() {
+    let mut a = setting(1, ALICE, 5, volume_of(BOB, 500));
+    let mut b = setting(2, ALICE, 6, volume_of(BOB, 900));
+    a.time.wall_clock_ms = 7_000;
+    b.time.wall_clock_ms = 7_000;
+    let me = who(ALICE);
+    assert_eq!(
+        fold_personal(&[b.clone(), a.clone()], &me).settings(),
+        vec![volume_of(BOB, 900)]
+    );
+    let mut c = setting(3, ALICE, 6, volume_of(BOB, 300));
+    c.time.wall_clock_ms = 7_000;
+    assert_eq!(
+        fold_personal(&[c.clone(), b.clone()], &me),
+        fold_personal(&[b, c], &me)
+    );
 }
