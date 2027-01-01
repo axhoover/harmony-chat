@@ -1,6 +1,7 @@
 //! Voice calls: call lifecycle, media connections, capture, decode + mix playback, active-speaker VAD, the call ping, and the SFrame nonce-safety counter reserve.
 
 use super::*;
+use harmony_model::{call_order_key, CallOrderKey};
 
 /// Voice calls: active spaces, media peers, the nonce-safety counter reserve, audio I/O, the mixer and VAD, and call stats.
 pub(crate) struct CallState {
@@ -13,7 +14,7 @@ pub(crate) struct CallState {
     /// The order key `(logical, id)` of the join THIS device logged for its call,
     /// per space. Our account's newest call op tells whether another of our
     /// devices took the call over since ([`call_takeover`]).
-    pub(crate) my_join: HashMap<SpaceId, (u64, MessageId)>,
+    pub(crate) my_join: HashMap<SpaceId, CallOrderKey>,
     /// Which room each member of a space is in, from the newest logged
     /// [`Content::Call`] op of each author (see [`note_call_op`]): the op's order
     /// key, and `Some(room)` after a join or `None` after a leave. Media from a
@@ -224,13 +225,15 @@ pub(crate) struct CallFollowUps {
     pub(crate) taken_over: Vec<SpaceId>,
 }
 
-/// A member's newest call op: its order key `(logical, id)` and the room it left
-/// them in (`None` after a leave).
-pub(crate) type PeerRoom = (u64, MessageId, Option<ChannelId>);
+/// A member's newest call op: its [`CallOrderKey`] (wall clock, logical, id; the
+/// order `harmony_model::fold_calls` uses) and the room it left them in (`None`
+/// after a leave).
+pub(crate) type PeerRoom = (CallOrderKey, Option<ChannelId>);
 
 /// Fold one logged op into `rooms` if it is a valid [`Content::Call`]: per author
-/// the op with the greatest `(logical, id)` wins, so the result does not depend on
-/// arrival order. PURE.
+/// the op with the greatest [`CallOrderKey`] wins (the order of
+/// `harmony_model::fold_calls`), so the result does not depend on arrival order.
+/// PURE.
 ///
 /// TRUST: feed it only ops that arrived under MLS from their author (the live
 /// stream, our own sends, the store). The engine keeps call ops out of a
@@ -248,12 +251,11 @@ pub(crate) fn note_call_op(rooms: &mut HashMap<IdentityId, PeerRoom>, op: &Messa
     if op.content.validate().is_err() {
         return;
     }
-    let newer = rooms
-        .get(&op.author)
-        .is_none_or(|(logical, id, _)| (op.time.logical, &op.id.0) > (*logical, &id.0));
+    let key = call_order_key(op);
+    let newer = rooms.get(&op.author).is_none_or(|(held, _)| key > *held);
     if newer {
         let room = event.is_join().then(|| event.channel());
-        rooms.insert(op.author.clone(), (op.time.logical, op.id.clone(), room));
+        rooms.insert(op.author.clone(), (key, room));
     }
 }
 
@@ -268,7 +270,7 @@ pub(crate) fn in_other_room(
 ) -> bool {
     rooms
         .and_then(|rooms| rooms.get(sender))
-        .and_then(|(_, _, room)| *room)
+        .and_then(|(_, room)| *room)
         .is_some_and(|room| room != mine)
 }
 
@@ -291,9 +293,9 @@ pub(crate) enum CallTakeover {
     Reannounce,
 }
 
-pub(crate) fn call_takeover(newest: Option<&PeerRoom>, mine: &(u64, MessageId)) -> CallTakeover {
+pub(crate) fn call_takeover(newest: Option<&PeerRoom>, mine: &CallOrderKey) -> CallTakeover {
     match newest {
-        Some((logical, id, room)) if (*logical, &id.0) > (mine.0, &mine.1 .0) => {
+        Some((key, room)) if key > mine => {
             if room.is_some() {
                 CallTakeover::TakenOver
             } else {
@@ -678,7 +680,7 @@ impl LoopState {
                         EngineEvent::MessageReceived(m)
                             if m.space == *space && matches!(m.content, Content::Call(_)) =>
                         {
-                            Some((m.time.logical, m.id.clone()))
+                            Some(call_order_key(m))
                         }
                         _ => None,
                     }) {
@@ -1597,8 +1599,12 @@ mod takeover_tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
 
-    fn key(n: u8, logical: u64) -> (u64, MessageId) {
-        (logical, MessageId([n; 32]))
+    fn key(n: u8, logical: u64) -> CallOrderKey {
+        (1_000, logical, [n; 32])
+    }
+
+    fn op(n: u8, wall: u64, logical: u64, room: Option<ChannelId>) -> PeerRoom {
+        ((wall, logical, [n; 32]), room)
     }
 
     #[test]
@@ -1606,21 +1612,21 @@ mod takeover_tests {
         let room = ChannelId([4; 32]);
         let mine = key(1, 10);
         // Our own join is the newest: the call is ours.
-        let ours: PeerRoom = (10, MessageId([1; 32]), Some(room));
+        let ours: PeerRoom = op(1, 1_000, 10, Some(room));
         assert_eq!(call_takeover(Some(&ours), &mine), CallTakeover::Ours);
         // Another device joined the SAME room later: hang up here.
-        let same: PeerRoom = (12, MessageId([2; 32]), Some(room));
+        let same: PeerRoom = op(2, 1_000, 12, Some(room));
         assert_eq!(call_takeover(Some(&same), &mine), CallTakeover::TakenOver);
         // ... or another room.
-        let other: PeerRoom = (12, MessageId([2; 32]), Some(ChannelId([5; 32])));
+        let other: PeerRoom = op(2, 1_000, 12, Some(ChannelId([5; 32])));
         assert_eq!(call_takeover(Some(&other), &mine), CallTakeover::TakenOver);
         // An OLDER op of another device changes nothing.
-        let older: PeerRoom = (9, MessageId([2; 32]), Some(room));
+        let older: PeerRoom = op(2, 1_000, 9, Some(room));
         assert_eq!(call_takeover(Some(&older), &mine), CallTakeover::Ours);
         // Same logical time: the greater id wins, exactly as the fold orders ops.
-        let tie_low: PeerRoom = (10, MessageId([0; 32]), Some(room));
+        let tie_low: PeerRoom = op(0, 1_000, 10, Some(room));
         assert_eq!(call_takeover(Some(&tie_low), &mine), CallTakeover::Ours);
-        let tie_high: PeerRoom = (10, MessageId([9; 32]), Some(room));
+        let tie_high: PeerRoom = op(9, 1_000, 10, Some(room));
         assert_eq!(
             call_takeover(Some(&tie_high), &mine),
             CallTakeover::TakenOver
@@ -1630,11 +1636,53 @@ mod takeover_tests {
     #[test]
     fn a_late_leave_from_a_device_that_lost_the_call_is_answered_with_our_join() {
         let mine = key(1, 10);
-        let late_leave: PeerRoom = (11, MessageId([2; 32]), None);
+        let late_leave: PeerRoom = op(2, 1_000, 11, None);
         assert_eq!(
             call_takeover(Some(&late_leave), &mine),
             CallTakeover::Reannounce
         );
         assert_eq!(call_takeover(None, &mine), CallTakeover::Ours);
+    }
+
+    #[test]
+    fn a_device_back_from_being_away_keeps_the_call_it_joined_after_its_sibling_left() {
+        // The laptop logged a join and a leave earlier (high Lamport times); the
+        // phone had not seen them when it joined, so its join has a LOWER Lamport
+        // time but a later wall clock. The phone's call is the person's newest
+        // act: the laptop's old ops must neither hang it up nor hide it (Alex,
+        // 2026-12-29: the phone did not show in the call on Windows).
+        let mine: CallOrderKey = (5_000, 3, [1; 32]);
+        let laptop_left = op(2, 4_000, 40, None);
+        assert_eq!(call_takeover(Some(&laptop_left), &mine), CallTakeover::Ours);
+        let laptop_joined_earlier = op(2, 4_000, 40, Some(ChannelId([4; 32])));
+        assert_eq!(
+            call_takeover(Some(&laptop_joined_earlier), &mine),
+            CallTakeover::Ours,
+            "an older join by a device that was in the call before must not hang us up"
+        );
+        // And the rooms seen by everyone keep the phone's join over the laptop's
+        // older leave, whatever order they arrive in.
+        let room = ChannelId([4; 32]);
+        let alice = IdentityId([7; 32]);
+        let at = |n: u8, wall: u64, logical: u64, event: CallEvent| Message {
+            id: MessageId([n; 32]),
+            space: SpaceId([9; 32]),
+            author: alice.clone(),
+            time: harmony_core_types::SendTime {
+                logical,
+                wall_clock_ms: wall,
+            },
+            content: Content::Call(event),
+            lifetime_ms: None,
+        };
+        let leave = at(2, 4_000, 40, CallEvent::Leave(room));
+        let join = at(1, 5_000, 3, CallEvent::Join(room));
+        for order in [[&leave, &join], [&join, &leave]] {
+            let mut rooms = HashMap::new();
+            for op in order {
+                note_call_op(&mut rooms, op);
+            }
+            assert_eq!(rooms.get(&alice).and_then(|(_, r)| *r), Some(room));
+        }
     }
 }

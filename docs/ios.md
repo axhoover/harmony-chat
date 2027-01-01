@@ -128,8 +128,12 @@ Run it with the Mac app open and signed in to the same account.
 3. **Layout:** nothing sits under the notch, the status bar or the home bar. The ☰ button
    opens the spaces and channels; picking a channel closes the drawer. Rotate the phone:
    still nothing cut off.
-4. **Typing:** tap the composer. The keyboard opens and the composer stays visible just
-   above it. Send a message; it shows on the Mac at once.
+4. **Typing:** at the bottom of a long channel, tap the composer. The keyboard opens, the
+   composer stays visible just above it and the newest message stays visible just above
+   the composer. Type "teh " and a lowercase first word: autocorrect fixes the word, the
+   first letter is a capital, and the suggestion bar shows words. The Return key reads
+   "send" and sends. Send a message; it shows on the Mac at once. The recovery phrase box
+   (Recover with phrase) stays uncorrected and lowercase.
 5. **Copy:** copy a message's text or an invite link on the phone and paste it on the Mac.
 6. **Presence:** go to the Home Screen on the phone. Within a few seconds the Mac shows
    you offline; open Harmony again and you are online again.

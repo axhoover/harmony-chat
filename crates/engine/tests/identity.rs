@@ -658,3 +658,141 @@ fn only_the_sending_device_marks_a_message_as_sent_from_here() {
         "the laptop would show the phone's post as still sending"
     );
 }
+
+#[test]
+/// Alex, 2026-12-29: the phone joined a call before it had caught up on what the
+/// laptop (same account) did earlier, so its join carried a LOWER Lamport time
+/// than the laptop's earlier leave, and Windows showed the account out of the
+/// call until the phone caught up and joined again. Call ops are ordered by the
+/// author's wall clock first, so the person's newest act counts.
+fn a_phone_that_was_away_shows_in_the_call_it_joins_after_its_laptop_left() {
+    use harmony_core_types::{CallEvent, ChannelChange, ChannelId};
+    let ch = space();
+    let (mut laptop, mut phone, mut bob) = alice_two_devices_and_bob();
+    let create = laptop
+        .engine
+        .send_op(
+            &ch,
+            Content::Channel(ChannelChange::CreateVoice {
+                name: "General".into(),
+            }),
+            None,
+            30_000,
+        )
+        .unwrap();
+    deliver(&create, &mut bob, &laptop.id, 30_000);
+    deliver(&create, &mut phone, &laptop.id, 30_000);
+    let voice = ChannelId::created_by(&sent_message(&create).id);
+
+    // The phone is away. Laptop and Bob call and chat; the laptop leaves.
+    let mut t = 31_000;
+    let j = laptop
+        .engine
+        .send_op(&ch, Content::Call(CallEvent::Join(voice)), None, t)
+        .unwrap();
+    deliver(&j, &mut bob, &laptop.id, t);
+    for _ in 0..5 {
+        t += 100;
+        let p = bob
+            .engine
+            .send_op(&ch, Content::Post(Post::text("hi")), None, t)
+            .unwrap();
+        deliver(&p, &mut laptop, &bob.id, t);
+    }
+    t += 100;
+    let l = laptop
+        .engine
+        .send_op(&ch, Content::Call(CallEvent::Leave(voice)), None, t)
+        .unwrap();
+    deliver(&l, &mut bob, &laptop.id, t);
+
+    // The phone comes back and joins the call before catching up.
+    t += 100;
+    let pj = phone
+        .engine
+        .send_op(&ch, Content::Call(CallEvent::Join(voice)), None, t)
+        .unwrap();
+    deliver(&pj, &mut bob, &phone.id, t);
+
+    let rooms = harmony_model::fold_calls(&bob.engine.history(&ch).unwrap()).rooms;
+    assert_eq!(
+        rooms.get(&laptop.id),
+        Some(&voice),
+        "Bob sees Alice (on her phone) in the call"
+    );
+
+    // The phone catches up later: it agrees, and so does the laptop.
+    deliver(&j, &mut phone, &laptop.id, t);
+    deliver(&l, &mut phone, &laptop.id, t);
+    deliver(&pj, &mut laptop, &phone.id, t);
+    for dev in [&phone, &laptop] {
+        let rooms = harmony_model::fold_calls(&dev.engine.history(&ch).unwrap()).rooms;
+        assert_eq!(rooms.get(&laptop.id), Some(&voice));
+    }
+}
+
+#[test]
+fn a_call_op_is_stamped_after_every_call_op_of_its_account_it_has_seen() {
+    use harmony_core_types::{CallEvent, ChannelChange, ChannelId};
+    let ch = space();
+    let (mut laptop, mut phone, mut bob) = alice_two_devices_and_bob();
+    let create = laptop
+        .engine
+        .send_op(
+            &ch,
+            Content::Channel(ChannelChange::CreateVoice {
+                name: "General".into(),
+            }),
+            None,
+            30_000,
+        )
+        .unwrap();
+    deliver(&create, &mut bob, &laptop.id, 30_000);
+    deliver(&create, &mut phone, &laptop.id, 30_000);
+    let voice = ChannelId::created_by(&sent_message(&create).id);
+
+    // The laptop's clock runs 2 s ahead of the phone's. The phone sees its join,
+    // then joins itself one second later by its own clock: it takes the call.
+    let j = laptop
+        .engine
+        .send_op(&ch, Content::Call(CallEvent::Join(voice)), None, 42_000)
+        .unwrap();
+    deliver(&j, &mut phone, &laptop.id, 40_000);
+    let pj = phone
+        .engine
+        .send_op(&ch, Content::Call(CallEvent::Join(voice)), None, 41_000)
+        .unwrap();
+    let laptop_join = sent_message(&j);
+    let phone_join = sent_message(&pj);
+    assert!(
+        harmony_model::call_order_key(&phone_join) > harmony_model::call_order_key(&laptop_join)
+    );
+    assert_eq!(phone_join.time.wall_clock_ms, 42_001);
+
+    // A sibling stamped far in the future is not followed (its clock is wrong).
+    let far = laptop
+        .engine
+        .send_op(
+            &ch,
+            Content::Call(CallEvent::Leave(voice)),
+            None,
+            10_000_000,
+        )
+        .unwrap();
+    deliver(&far, &mut phone, &laptop.id, 50_000);
+    let next = phone
+        .engine
+        .send_op(&ch, Content::Call(CallEvent::Leave(voice)), None, 50_000)
+        .unwrap();
+    assert_eq!(sent_message(&next).time.wall_clock_ms, 50_000);
+}
+
+fn sent_message(step: &EngineStep) -> harmony_core_types::Message {
+    step.events
+        .iter()
+        .find_map(|e| match e {
+            EngineEvent::MessageReceived(m) => Some(m.clone()),
+            _ => None,
+        })
+        .expect("a local echo")
+}

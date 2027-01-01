@@ -195,6 +195,26 @@ impl IrohTransport {
         blobs_dir: Option<std::path::PathBuf>,
         attestation_signer: DynSigner,
     ) -> Result<Self, TransportError> {
+        Self::spawn_with_blob_gc(
+            mode,
+            secret_key,
+            blobs_dir,
+            attestation_signer,
+            BLOB_GC_INTERVAL,
+        )
+        .await
+    }
+
+    /// Like [`Self::spawn_with_blobs`], with the on-disk store's GC run every
+    /// `gc_interval` instead of [`BLOB_GC_INTERVAL`]. Tests use a short one to
+    /// show that a blob the host still needs is in the keep-set before any GC.
+    pub async fn spawn_with_blob_gc(
+        mode: NetMode,
+        secret_key: Option<[u8; 32]>,
+        blobs_dir: Option<std::path::PathBuf>,
+        attestation_signer: DynSigner,
+        gc_interval: Duration,
+    ) -> Result<Self, TransportError> {
         let secret_key_provided = secret_key.is_some();
         let secret_key = match secret_key {
             Some(bytes) => SecretKey::from_bytes(&bytes),
@@ -252,7 +272,7 @@ impl IrohTransport {
                 });
                 let mut options = Options::new(&dir);
                 options.gc = Some(GcConfig {
-                    interval: BLOB_GC_INTERVAL,
+                    interval: gc_interval,
                     add_protected: Some(add_protected),
                 });
                 let store = FsStore::load_with_opts(dir.join("blobs.db"), options)

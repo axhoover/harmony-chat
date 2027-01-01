@@ -624,11 +624,16 @@ impl<S: EngineStore> Engine<S> {
                     // the device's earlier ops when any member serves them, and
                     // serve this one in turn.
                     self.record_op_link(space, sender_device_id, number, message, epoch)?;
-                    let new =
-                        self.note_op_received(space, sender_device_id, number.seq, now_ms, step)?;
-                    // A resend of an op we already hold (its author did not see
-                    // our acknowledgement yet): nothing more to do.
-                    if !new && self.store.get(space, &message.id)?.is_some() {
+                    self.note_op_received(space, sender_device_id, number.seq, now_ms, step)?;
+                }
+                // An op we already hold, arriving again: a resend of an op whose
+                // author did not see our acknowledgement yet, a live copy of an op
+                // a newcomer bundle brought, or a direct conversation's request
+                // item, which comes inside the request and again over the group
+                // after the accept with no number to tell (Alex 2026-12-29: each
+                // copy bumped the unread badge). Nothing more to do with it.
+                if let AppPayload::Chat(message) = &payload {
+                    if self.store.get(space, &message.id)?.is_some() {
                         return Ok(());
                     }
                 }

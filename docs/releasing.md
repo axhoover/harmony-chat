@@ -67,6 +67,26 @@ To check a published release by hand: download its assets into a folder and run
 `cargo xtask release-verify <folder>` (the manifest and every asset it lists), or
 `sha256sum --check SHA256SUMS`.
 
+## Release notes
+
+A release's description is written from a file in the repository, so nobody pastes notes
+into GitHub. Add `docs/release-notes/v<version>.md` (for example `v0.3.4.md`) in a normal
+pull request: plain Markdown, no title (the release is already named "Harmony <version>").
+`scripts/release-body.sh` puts the fixed download and first-launch text above it.
+
+- Merged BEFORE the release workflow runs: the draft is created with the notes.
+- Merged WHILE the builds run: the `publish` job reads the file from `main` just before it
+  un-drafts the release, so the release goes out with the notes.
+- Merged AFTER the release is out, or changed later: the `release-notes` workflow
+  (`.github/workflows/release-notes.yml`) rewrites the description of every release that
+  has a notes file, as soon as the change lands on `main`. It can also be run by hand
+  (Actions → release-notes → Run workflow).
+- No file: the description is the fixed text plus GitHub's list of merged pull requests.
+
+The file on `main` is the source of truth: a description edited by hand on GitHub is
+replaced whenever the `release-notes` workflow runs. Descriptions are only text for
+people; the app never reads them (it reads `harmony-update.json`).
+
 ## What a release contains
 
 | Asset | For |

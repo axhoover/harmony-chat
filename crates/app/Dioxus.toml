@@ -39,3 +39,11 @@ background_modes = ["audio"]
 NSLocalNetworkUsageDescription = "Harmony connects directly to people on the same network as you, so your messages and calls don't take a detour."
 NSMicrophoneUsageDescription = "Harmony uses the microphone when you join a voice channel."
 NSCameraUsageDescription = "Harmony uses the camera when you take a photo to send."
+
+# Extra Info.plist keys of the Mac app. Without NSMicrophoneUsageDescription macOS never
+# asks the person and hands a call SILENCE from every microphone (2026-12-29: "the default
+# mic on the mac also isn't working"); a run from Terminal borrowed Terminal's permission,
+# which hid it. `dx bundle` 0.7 ignores this table when it writes the bundle's Info.plist,
+# so the release workflow copies the key in itself and refuses a Mac bundle that lacks it.
+[macos.plist]
+NSMicrophoneUsageDescription = "Harmony uses the microphone when you join a voice channel."
