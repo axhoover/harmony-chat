@@ -8,10 +8,10 @@
 //! each segment into a small id-keyed [`ScreenStore`] and fires a TINY eval
 //! (`window.harmonyScreen.push(senderHex, id)`); the JS manager then `fetch`es the bytes
 //! over the `harmony-screen` asset protocol and `appendBuffer`s them to that sender's
-//! `<video>` `SourceBuffer` (in `mode = "sequence"`). It appends the init ONCE off the first
-//! keyframe it sees and the media of every frame thereafter — a later keyframe after a gap
-//! re-initializes nothing (its IDR slice decodes against the cached SPS/PPS) but re-syncs
-//! the picture. media-core delivers screen frames IN ORDER (drop-to-keyframe on a gap), so
+//! `<video>` `SourceBuffer` (in `mode = "sequence"`), strictly in order. It appends the init
+//! off the first keyframe it sees, again only when a keyframe's init CHANGES (the source was
+//! resized, new SPS/PPS), and the media of every frame — a later keyframe after a gap
+//! re-initializes nothing but re-syncs the picture. media-core delivers screen frames IN ORDER (drop-to-keyframe on a gap), so
 //! the JS receives a decodable sequence. The webview decodes the H.264; nothing in Rust does.
 //!
 //! The whole render path was validated against the real WKWebView by the milestone's
@@ -140,18 +140,24 @@ pub(crate) fn serve(store: &ScreenStore, request: &AssetRequest, responder: Requ
 /// in the script below; it was validated as `isTypeSupported` AND decodable for this exact
 /// encoder/muxer output by the milestone's gate-zero spike against the real WKWebView.
 /// `push(hex, id)` finds that sender's `<video id="harmony-screen-<hex>">`, lazily attaches a
-/// MediaSource + sequence-mode SourceBuffer, fetches segment `id` over the custom protocol,
-/// and appends it. It detects a KEYFRAME segment STRUCTURALLY (an `ftyp+moov` init prefix
-/// before the `moof`) rather than from a flag: it appends the init once off the first
-/// keyframe and the media-only tail thereafter, so an inter-frame stream (keyframe segments
-/// interleaved with P-frame fragments) and a later recovery keyframe both play without
-/// re-initializing the timeline. Re-attaches if Dioxus recreated the element. Idempotent.
+/// MediaSource + sequence-mode SourceBuffer, starts fetching segment `id` over the custom
+/// protocol at once, and appends the segments STRICTLY in push order, one append at a time
+/// (an inter-frame stream decodes only if no frame is dropped or reordered; two overlapping
+/// appends used to drop one, which smeared the picture until the next keyframe). A lost
+/// frame makes it wait for the next keyframe. It detects a KEYFRAME segment STRUCTURALLY (an
+/// `ftyp+moov` init prefix before the `moof`) rather than from a flag, and appends the init
+/// only when it changes (the first keyframe, a new size, new SPS/PPS), so recovery keyframes
+/// play without re-initializing the timeline. Re-attaches if Dioxus recreated the element.
+/// Idempotent.
 pub(crate) const SCREEN_MANAGER_JS: &str = r#"
 (() => {
   if (window.harmonyScreen) return;
   const MIME = 'video/mp4; codecs="avc1.42C01E"';
-  const QMAX = 8; // bound per-sender append backlog (latest-wins)
-  const mgr = {}; // hex -> { el, ms, sb, queue, initialized }
+  // Segments a sender may have waiting to be appended before the backlog is dropped. A
+  // healthy pipeline holds one or two; a decoder this far behind starts again at the next
+  // keyframe instead of growing its delay.
+  const QMAX = 12;
+  const mgr = {}; // hex -> per-sender state (see ensure)
 
   // Offset of the first media box (moof/styp) in a segment, i.e. where the init
   // (ftyp+moov) ends. 0 if the segment is already media-only / no moof found.
@@ -168,12 +174,21 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
     return 0;
   }
 
+  function sameBytes(a, b) {
+    if (!a || !b || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
   function ensure(hex) {
     const el = document.getElementById("harmony-screen-" + hex);
     if (!el) return null;
     let st = mgr[hex];
     if (st && st.el === el && st.ms && st.ms.readyState !== "closed") return st;
-    st = { el, ms: null, sb: null, queue: [], initialized: false, lastId: 0 };
+    // queue: segments in arrival order, each { id, bytes } where bytes is undefined while
+    // its fetch runs and null if it failed. init: the init (ftyp+moov) the SourceBuffer was
+    // last given. needKey: a frame was lost, so media waits for the next keyframe.
+    st = { el, ms: null, sb: null, queue: [], init: null, needKey: true, lastId: 0 };
     mgr[hex] = st;
     // (Fullscreen is driven by the app via a CSS overlay + OS window — not the JS Fullscreen
     // API, which WKWebView blocks.)
@@ -217,35 +232,45 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
     } catch (e) {}
   }
 
+  // What to append for one fetched segment, or null to skip it. A P-frame only decodes
+  // against EVERY frame before it back to its keyframe, so the stream is appended strictly
+  // in order and a lost frame (failed fetch, dropped backlog, refused append) skips media
+  // until the next keyframe: a short freeze instead of a smeared, torn picture. A keyframe
+  // segment carries the init (ftyp+moov+moof+mdat); the init is appended only when it
+  // CHANGES (first keyframe, a new size, new SPS/PPS), since re-appending the same init
+  // restarts the timeline (a visible flash); otherwise only its media is appended.
+  function prepare(st, bytes) {
+    const off = mediaStart(bytes);
+    if (off > 0) {
+      const init = bytes.subarray(0, off);
+      st.needKey = false;
+      if (sameBytes(init, st.init)) return bytes.subarray(off);
+      st.init = init.slice();
+      return bytes;
+    }
+    if (st.needKey || !st.init) return null;
+    return bytes;
+  }
+
+  // Append the queue's head once its bytes are in and the SourceBuffer is free. Exactly one
+  // append is in flight per sender; `updateend` calls back here for the next one.
   function pump(st) {
-    if (!st.sb || st.sb.updating || st.queue.length === 0) return;
-    const id = st.queue.shift();
-    fetch("/harmony-screen/frame/" + id)
-      .then((r) => (r.ok ? r.arrayBuffer() : null))
-      .then((buf) => {
-        if (!buf) { pump(st); return; }
-        // Inter-frame stream (M2): a KEYFRAME segment carries the init (ftyp+moov+moof+mdat);
-        // a P-frame is a media fragment (moof+mdat). Append the init ONCE (off the first
-        // keyframe); for every later frame — including recovery keyframes — strip any init
-        // and append only the media (moof+mdat). Re-appending the init re-initializes the
-        // SourceBuffer and, in sequence mode, resets its timeline (jump/flash/backtrack); the
-        // IDR slice re-syncs the picture against the already-appended SPS/PPS. A media-only
-        // P-frame seen before the first keyframe cannot decode (no reference) -> skip it.
-        let bytes = new Uint8Array(buf);
-        const ms_off = mediaStart(bytes);
-        const hasInit = ms_off > 0;
-        if (st.initialized) {
-          if (hasInit) bytes = bytes.subarray(ms_off); // strip the redundant init
-        } else if (hasInit) {
-          st.initialized = true; // first append carries the init
-        } else {
-          pump(st); // media-only but not yet initialized -> cannot decode; skip
-          return;
-        }
-        try { st.sb.appendBuffer(bytes); } catch (e) { pump(st); return; }
-        const p = st.el.play(); if (p && p.catch) p.catch(() => {});
-      })
-      .catch(() => pump(st));
+    while (st.sb && !st.sb.updating && st.queue.length > 0) {
+      const head = st.queue[0];
+      if (head.bytes === undefined) return; // still fetching; its arrival pumps again
+      st.queue.shift();
+      if (head.bytes === null) { st.needKey = true; continue; }
+      const bytes = prepare(st, head.bytes);
+      if (!bytes) continue;
+      try {
+        st.sb.appendBuffer(bytes);
+      } catch (e) {
+        st.needKey = true;
+        continue;
+      }
+      const p = st.el.play(); if (p && p.catch) p.catch(() => {});
+      return;
+    }
   }
 
   window.harmonyScreen = {
@@ -257,9 +282,19 @@ pub(crate) const SCREEN_MANAGER_JS: &str = r#"
       // against an out-of-order push (the per-frame pushes are awaited in order upstream).
       if (id <= st.lastId) return;
       st.lastId = id;
-      st.queue.push(id);
-      if (st.queue.length > QMAX) st.queue.splice(0, st.queue.length - QMAX);
-      pump(st);
+      // Fetch at once (fetches overlap, so a slow one adds no delay to the next), but
+      // append in push order: the entry keeps its place in the queue until its bytes land.
+      const entry = { id, bytes: undefined };
+      st.queue.push(entry);
+      if (st.queue.length > QMAX) {
+        st.queue.splice(0, st.queue.length - QMAX);
+        st.needKey = true;
+      }
+      fetch("/harmony-screen/frame/" + id)
+        .then((r) => (r.ok ? r.arrayBuffer() : null))
+        .then((buf) => { entry.bytes = buf ? new Uint8Array(buf) : null; })
+        .catch(() => { entry.bytes = null; })
+        .then(() => pump(st));
     },
   };
 })();
@@ -319,5 +354,62 @@ mod tests {
         ));
         // A backwards clock stays inside the grace rather than underflowing.
         assert!(frame_within_stop_grace(Some(5_000), 4_000));
+    }
+
+    /// Run `SCREEN_MANAGER_JS` under Node against the fake webview in
+    /// `screen_manager_test.js` (one scenario per call). Node is on every CI runner; a
+    /// machine without it skips these checks with a note rather than failing.
+    fn run_manager_scenario(scenario: &str) {
+        let dir = std::env::temp_dir().join(format!(
+            "harmony-screen-js-{}-{scenario}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let manager = dir.join("manager.js");
+        std::fs::write(&manager, SCREEN_MANAGER_JS).expect("write manager");
+        let harness = concat!(env!("CARGO_MANIFEST_DIR"), "/src/screen_manager_test.js");
+        let out = match std::process::Command::new("node")
+            .arg(harness)
+            .arg(&manager)
+            .arg(scenario)
+            .output()
+        {
+            Ok(out) => out,
+            Err(e) => {
+                eprintln!("skipping {scenario}: node is not available ({e})");
+                return;
+            }
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            out.status.success(),
+            "{scenario}: {}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// The tearing Alex saw (2026-12-29): a frame arriving while the previous frame's fetch
+    /// was still running started a second append; one of them was refused and its P-frame
+    /// dropped, so every later frame decoded against the wrong picture until the next
+    /// keyframe. Every frame must reach the decoder, in order.
+    #[test]
+    fn screen_share_never_drops_or_reorders_frames_when_fetches_overlap() {
+        run_manager_scenario("overlapping_fetches");
+        run_manager_scenario("out_of_order");
+    }
+
+    /// A frame that is lost anyway (a failed fetch) freezes the picture until the next
+    /// keyframe instead of smearing it: the frames after the gap are not appended.
+    #[test]
+    fn screen_share_waits_for_a_keyframe_after_a_lost_frame() {
+        run_manager_scenario("lost_frame");
+    }
+
+    /// A keyframe whose init differs (the shared window was resized) re-initializes the
+    /// decoder; the same init again is not re-appended.
+    #[test]
+    fn screen_share_reinitializes_when_the_stream_changes_size() {
+        run_manager_scenario("new_init");
     }
 }

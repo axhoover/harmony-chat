@@ -18,12 +18,17 @@ use thiserror::Error;
 /// Default message-buffer TTL: 3 days, in milliseconds.
 pub const DEFAULT_TTL_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 
-/// Default screen-share capture height (1080p) — see [`Settings::screen_max_height`].
-pub const DEFAULT_SCREEN_HEIGHT: u32 = 1080;
+/// Default screen-share capture height: `0`, "Original" (the shared screen or window at its
+/// own size, the watcher fits it to their screen) — see [`Settings::screen_max_height`].
+/// Original became the default once Windows got a hardware encoder (Alex, 2026-12-29).
+pub const DEFAULT_SCREEN_HEIGHT: u32 = 0;
 /// Default screen-share frame rate (30 fps) — see [`Settings::screen_fps`].
 pub const DEFAULT_SCREEN_FPS: u32 = 30;
 /// The capture-height options the screen-share quality picker offers (px; `(value, label)`).
-pub const SCREEN_HEIGHT_OPTIONS: &[(u32, &str)] = &[(720, "720p"), (1080, "1080p")];
+/// `0` is "Original": the shared screen or window at its own resolution (up to 3840x2160),
+/// whatever its shape.
+pub const SCREEN_HEIGHT_OPTIONS: &[(u32, &str)] =
+    &[(720, "720p"), (1080, "1080p"), (0, "Original")];
 /// The frame-rate options the screen-share quality picker offers (`(value, label)`).
 pub const SCREEN_FPS_OPTIONS: &[(u32, &str)] = &[(30, "30 fps"), (60, "60 fps")];
 
@@ -548,8 +553,8 @@ pub struct Settings {
     /// Private channels (their space id, hex) this device LEFT or declined, so an
     /// old invitation to one is not acted on again. Local, never on the wire.
     pub private_left: std::collections::BTreeSet<String>,
-    /// Screen-share capture height in pixels (`720` or `1080`; width follows the display
-    /// aspect). Seeds the runner's [`harmony_runner::ScreenQuality`] via `set_screen_quality`
+    /// Screen-share capture height in pixels (`720` or `1080`, or `0` for the source's own
+    /// resolution; width follows the source's aspect). Seeds the runner's [`harmony_runner::ScreenQuality`] via `set_screen_quality`
     /// on start + when changed; applies to the NEXT share. A LOCAL preference, never on the
     /// wire.
     pub screen_max_height: u32,
@@ -567,6 +572,10 @@ pub struct Settings {
     /// (DEFERRED.md #94). Off: the app still checks, but only links to the release page.
     /// A LOCAL preference.
     pub auto_update: bool,
+    /// Detailed network logging: the log file (`logfile.rs`) also records the network
+    /// library's debug lines, with IP addresses and endpoint ids. Off by default; turned
+    /// on for a test. A LOCAL preference of this device (never synced, kept on import).
+    pub detailed_network_log: bool,
     /// Cancel the far end's voice when it leaks from our speaker into our mic, so calls
     /// work without headphones (DEFERRED.md #69). Seeded to the runner via
     /// `set_voice_processing` on start and when changed; applies to live calls at once.
@@ -771,6 +780,7 @@ impl Default for Settings {
             auto_watch_shares: true,
             show_typing: true,
             auto_update: true,
+            detailed_network_log: false,
             echo_cancellation: true,
             noise_suppression: NoiseLevel::Moderate,
             auto_gain: true,
@@ -806,10 +816,12 @@ impl Default for Settings {
 
 impl Settings {
     /// These settings as a file to move to another device: everything but this
-    /// device's read markers (they belong to the history on this device).
+    /// device's read markers (they belong to the history on this device) and its
+    /// detailed network logging (a test switch, never carried to another device).
     pub fn for_export(&self) -> Settings {
         Settings {
             last_read: BTreeMap::new(),
+            detailed_network_log: false,
             ..self.clone()
         }
     }
@@ -967,6 +979,7 @@ mod tests {
             auto_watch_shares: false,
             show_typing: false,
             auto_update: false,
+            detailed_network_log: true,
             echo_cancellation: false,
             noise_suppression: NoiseLevel::VeryHigh,
             auto_gain: false,

@@ -98,6 +98,9 @@ pub(crate) fn run_screen_worker(
 ) {
     let frame_dur = Duration::from_millis(1000 / fps.max(1) as u64);
     let mut last_forced: Option<Instant> = None;
+    // The newest captured frame and when a frame was last encoded, for the repeat below.
+    let mut last_frame: Option<harmony_screen::RawFrame> = None;
+    let mut last_encoded: Option<Instant> = None;
     while !control.stop.load(Ordering::Relaxed) {
         let started = Instant::now();
         if capture.ended() {
@@ -111,9 +114,20 @@ pub(crate) fn run_screen_worker(
             });
             break;
         }
-        // Latest-or-None: the capture is latest-wins, so we always encode the freshest frame
-        // and simply skip a tick when nothing new arrived (screen unchanged / not ready).
-        if let Some(frame) = capture.next_frame() {
+        // Latest-or-None: the capture is latest-wins, so we always encode the freshest frame.
+        // When nothing new arrived (a still screen: Windows delivers frames only on change;
+        // or a game in exclusive full screen, which Windows cannot capture at all) the last
+        // frame is encoded again every `SCREEN_REPEAT_AFTER`: watchers keep the picture
+        // instead of timing the share out, and the periodic keyframe still comes round for a
+        // viewer who starts watching then.
+        let fresh = capture.next_frame();
+        let due =
+            fresh.is_some() || last_encoded.is_none_or(|at| at.elapsed() >= SCREEN_REPEAT_AFTER);
+        if let Some(frame) = fresh {
+            last_frame = Some(frame);
+        }
+        if let Some(frame) = last_frame.as_ref().filter(|_| due) {
+            last_encoded = Some(Instant::now());
             // Adaptive quality: follow the loop's target bitrate.
             let want = control.bitrate_bps.load(Ordering::Relaxed);
             if want != encoder.bitrate() {
@@ -131,7 +145,7 @@ pub(crate) fn run_screen_worker(
                     tracing::warn!(error = %e, ?space, "forcing a screen keyframe failed");
                 }
             }
-            match encoder.encode_frame(&frame) {
+            match encoder.encode_frame(frame) {
                 Ok(Some(segment)) => {
                     let msg = ScreenSegmentMsg {
                         space: space.clone(),
@@ -144,7 +158,7 @@ pub(crate) fn run_screen_worker(
                         break;
                     }
                 }
-                Ok(None) => {} // encoder skipped this frame (rate control)
+                Ok(None) => {} // the encoder produced nothing for this frame
                 Err(e) => {
                     tracing::warn!(error = %e, ?space, "screen encode failed; frame dropped")
                 }
@@ -158,6 +172,11 @@ pub(crate) fn run_screen_worker(
     tracing::debug!(?space, "screen encode worker stopped");
     // `capture` + `encoder` drop here, stopping the capture stream.
 }
+
+/// How long the share worker waits for a new captured frame before it sends the last one
+/// again. Well under the watcher's idle timeout (the app's `SCREEN_IDLE_TIMEOUT_MS`, 2 s),
+/// so a still screen never looks like a share that stopped.
+pub(crate) const SCREEN_REPEAT_AFTER: Duration = Duration::from_millis(1000);
 
 /// Translate inbound SCREEN-track [`EngineEvent::MediaFrame`]s into the GUI-facing
 /// [`EngineEvent::ScreenFrame`] (milestone screen-share), passing every other event

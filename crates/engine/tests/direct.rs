@@ -523,6 +523,26 @@ fn a_linked_device_joins_the_conversation_and_the_note_to_self() {
     pump(&mut [&mut a, &mut b, &mut phone], 2, sent, later);
     assert!(texts(&b, &DM).contains(&"from my phone".to_string()));
     assert!(texts(&a, &DM).contains(&"from my phone".to_string()));
+
+    // What the laptop read in the conversation, the phone reads too once the
+    // mark reaches it (rule R17; the runner sends conversation marks through
+    // the note to self like a space's, Alex 2026-12-29).
+    let general = harmony_core_types::ChannelId::GENERAL;
+    let reply = b
+        .engine
+        .send_op(&DM, post("read me anywhere"), None, later + 1)
+        .unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 1, reply, later + 1);
+    let unread = |dev: &mut Node| dev.engine.unread_lines(&DM, &general, 50).unwrap().len();
+    assert!(unread(&mut a) > 0 && unread(&mut phone) > 0);
+    let mark = a.engine.mark_read(&DM, &general).unwrap().unwrap();
+    assert_eq!(unread(&mut a), 0);
+    assert!(phone.engine.merge_read_mark(&DM, &general, &mark).unwrap());
+    assert_eq!(
+        unread(&mut phone),
+        0,
+        "read on the laptop, read on the phone"
+    );
 }
 
 fn follow_entry(space: &SpaceId, joined: bool) -> Content {
@@ -710,6 +730,116 @@ fn personal_entries_live_only_in_the_note_to_self() {
         ],
         "one entry per key"
     );
+
+    // The newest change wins (Alex, 2026-12-30): the phone sets Bob's volume
+    // before it has heard the laptop's change, which the laptop makes EARLIER in
+    // real time but with a later Lamport time (its clock ran on).
+    let t2 = t + 60_000;
+    let (alice_id, bob_id) = (a.id.clone(), b.id.clone());
+    let volume = move |permille: u16| {
+        Content::Personal(harmony_core_types::PersonalEntry {
+            key: harmony_core_types::PersonalKey::Volume(bob_id.clone()),
+            value: Some(harmony_core_types::PersonalValue::Volume(permille)),
+        })
+    };
+    let from_phone = phone
+        .engine
+        .send_op(&notes, volume(1_500), None, t2 + 50_000)
+        .unwrap();
+    for k in 0..3 {
+        let other = Content::Personal(harmony_core_types::PersonalEntry {
+            key: harmony_core_types::PersonalKey::Notify(None),
+            value: Some(harmony_core_types::PersonalValue::Notify(
+                harmony_core_types::NotifyChoice::Nothing,
+            )),
+        });
+        let sent = a.engine.send_op(&notes, other, None, t2 + k).unwrap();
+        pump(&mut [&mut a, &mut b, &mut phone], 0, sent, t2 + k);
+    }
+    let from_laptop = a
+        .engine
+        .send_op(&notes, volume(500), None, t2 + 1_000)
+        .unwrap();
+    pump(
+        &mut [&mut a, &mut b, &mut phone],
+        0,
+        from_laptop,
+        t2 + 1_000,
+    );
+    pump(
+        &mut [&mut a, &mut b, &mut phone],
+        2,
+        from_phone,
+        t2 + 50_000,
+    );
+    let volume_on = |dev: &Node| {
+        let folded = harmony_model::fold_personal(&dev.engine.history(&notes).unwrap(), &alice_id);
+        folded
+            .settings()
+            .into_iter()
+            .find(|e| matches!(e.key, harmony_core_types::PersonalKey::Volume(_)))
+            .and_then(|e| e.value)
+    };
+    let lamport_of = |dev: &Node, permille: u16| {
+        dev.engine
+            .history(&notes)
+            .unwrap()
+            .iter()
+            .find(|m| m.content == volume(permille))
+            .map(|m| m.time.logical)
+            .unwrap()
+    };
+    assert!(
+        lamport_of(&a, 500) > lamport_of(&a, 1_500),
+        "the laptop's older change has the later Lamport time"
+    );
+    for dev in [&a, &phone] {
+        assert_eq!(
+            volume_on(dev),
+            Some(harmony_core_types::PersonalValue::Volume(1_500)),
+            "the phone's newer change wins on every device"
+        );
+    }
+    let bundled = a
+        .engine
+        .state_bundle_contents_for_test(&notes, t2 + 60_000)
+        .unwrap();
+    assert!(
+        bundled.contains(&volume(1_500)) && !bundled.contains(&volume(500)),
+        "a device joining later gets the newest change too"
+    );
+
+    // A wrong clock: the laptop dates a change far in the future. The phone,
+    // having seen it, still overrides it with its next change, which it stamps
+    // just after the held one instead of at its own (correct) time.
+    let far = t2 + 100 * 365 * 24 * 60 * 60 * 1000;
+    let wrong = a.engine.send_op(&notes, volume(800), None, far).unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 0, wrong, far);
+    let t3 = t2 + 120_000;
+    let fixed = phone.engine.send_op(&notes, volume(300), None, t3).unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 2, fixed, t3);
+    for dev in [&a, &phone] {
+        assert_eq!(
+            volume_on(dev),
+            Some(harmony_core_types::PersonalValue::Volume(300)),
+            "a change made after seeing a far-future one wins over it"
+        );
+    }
+    // Only the newest-wins keys follow a held entry: the phone's next post in
+    // the note to self keeps its own clock.
+    let note = phone
+        .engine
+        .send_op(&notes, post("hi me"), None, t3 + 1)
+        .unwrap();
+    pump(&mut [&mut a, &mut b, &mut phone], 2, note, t3 + 1);
+    let stamped = phone
+        .engine
+        .history(&notes)
+        .unwrap()
+        .iter()
+        .find(|m| m.content == post("hi me"))
+        .map(|m| m.time.wall_clock_ms);
+    assert_eq!(stamped, Some(t3 + 1));
 }
 
 #[test]
@@ -1060,4 +1190,129 @@ fn a_welcome_into_anything_but_the_conversation_is_refused() {
         Some(DirectStatus::RequestSent { .. })
     ));
     assert!(!a.engine.active_spaces().contains(&DM));
+}
+
+/// A file attached to a message in a request that is not accepted yet must stay
+/// in the blob GC keep-set on the sender's device: the request may wait for days,
+/// and the recipient fetches the file from the sender after accepting. Found
+/// while checking PR 98's class of bug (stored data deleted by clean-up before
+/// anything refers to it).
+#[test]
+fn a_file_in_a_request_not_yet_accepted_is_kept_by_the_sender() {
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let now = 1_000_000;
+    shared_space(&mut [&mut a, &mut b], "club", now);
+    let t = now + 10_000;
+    let start = a.engine.start_direct(&DM, KEY, &b.id, t).unwrap();
+    pump(&mut [&mut a, &mut b], 0, start, t);
+    let file = harmony_core_types::FileRef {
+        hash: [42; 32],
+        size: 1_000,
+        name: "photo.png".into(),
+        mime: "image/png".into(),
+    };
+    let mut with_file = Post::text("look");
+    with_file.attachments = vec![file.clone()];
+    let sent = a
+        .engine
+        .send_op(&DM, Content::Post(with_file), None, t)
+        .unwrap();
+    pump(&mut [&mut a, &mut b], 0, sent, t);
+    assert!(matches!(
+        status(&a, &DM),
+        Some(DirectStatus::RequestSent { .. })
+    ));
+    assert!(
+        a.engine.referenced_blob_hashes().contains(&file.hash),
+        "the sender's own file in a pending request was left to the blob clean-up"
+    );
+}
+
+/// How many times `events` surface the message `id` as received.
+fn surfaced(events: &[EngineEvent], id: &harmony_core_types::MessageId) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, EngineEvent::MessageReceived(m) if &m.id == id))
+        .count()
+}
+
+/// Alex 2026-12-29: unread badges on direct messages counted messages twice.
+/// A request's first messages reach the recipient inside the request, and the
+/// requester sends them again over the group once it is accepted: the second
+/// copy must not surface as a new message (it bumped the badge again).
+#[test]
+fn a_first_message_that_comes_twice_counts_as_one_unread() {
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let now = 1_000_000;
+    shared_space(&mut [&mut a, &mut b], "club", now);
+    let t = now + 10_000;
+    let start = a.engine.start_direct(&DM, KEY, &b.id, t).unwrap();
+    pump(&mut [&mut a, &mut b], 0, start, t);
+    let sent = a.engine.send_op(&DM, post("hi bob"), None, t).unwrap();
+    pump(&mut [&mut a, &mut b], 0, sent, t);
+    let first = a.engine.history(&DM).unwrap()[0].id.clone();
+
+    let mut seen = Vec::new();
+    let accept = b.engine.accept_direct(&DM, t + 1).unwrap();
+    seen.extend(pump(&mut [&mut a, &mut b], 1, accept, t + 1).swap_remove(1));
+    for k in 1..4 {
+        seen.extend(tick_all(&mut [&mut a, &mut b], t + k * 5_000).swap_remove(1));
+    }
+    assert_eq!(status(&b, &DM), Some(DirectStatus::Active));
+    assert_eq!(surfaced(&seen, &first), 1, "surfaced once");
+    assert_eq!(
+        b.engine
+            .unread_lines(&DM, &harmony_core_types::ChannelId::GENERAL, 50)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+/// Direct-message ops carry no number, so a read mark falls back to Lamport
+/// time there. A message the other person wrote while offline carries a LOW time
+/// (they had not seen ours yet): reading the conversation before it arrives must
+/// not count it read (logic review L2, for conversations; Alex 2026-12-29).
+#[test]
+fn a_direct_message_written_offline_is_unread_when_it_lands() {
+    let mut a = node("alice");
+    let mut b = node("bob");
+    let now = 1_000_000;
+    shared_space(&mut [&mut a, &mut b], "club", now);
+    let t = now + 10_000;
+    let start = a.engine.start_direct(&DM, KEY, &b.id, t).unwrap();
+    pump(&mut [&mut a, &mut b], 0, start, t);
+    let accept = b.engine.accept_direct(&DM, t + 1).unwrap();
+    pump(&mut [&mut a, &mut b], 1, accept, t + 1);
+    tick_all(&mut [&mut a, &mut b], t + 5_000);
+    assert_eq!(status(&a, &DM), Some(DirectStatus::Active));
+    let general = harmony_core_types::ChannelId::GENERAL;
+
+    // Bob writes while offline; Alice, meanwhile, writes twice and reads.
+    let held = b
+        .engine
+        .send_op(&DM, post("written offline"), None, t + 6_000)
+        .unwrap();
+    let held = routed(&mut b, held, t + 6_000);
+    b.online = false;
+    for (k, text) in ["one", "two"].into_iter().enumerate() {
+        let sent = a
+            .engine
+            .send_op(&DM, post(text), None, t + 7_000 + k as u64)
+            .unwrap();
+        pump(&mut [&mut a, &mut b], 0, sent, t + 7_000 + k as u64);
+    }
+    a.engine.mark_read(&DM, &general).unwrap();
+
+    // Bob is back: his message lands with a Lamport time below Alice's.
+    b.online = true;
+    let events = pump(&mut [&mut a, &mut b], 1, held, t + 9_000);
+    assert!(events[0]
+        .iter()
+        .any(|e| matches!(e, EngineEvent::MessageReceived(m) if m.author == b.id)));
+    let unread = a.engine.unread_lines(&DM, &general, 50).unwrap();
+    assert_eq!(unread.len(), 1, "Bob's late message is unread");
+    assert_eq!(unread[0].content.post().unwrap().text, "written offline");
 }

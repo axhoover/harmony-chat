@@ -43,8 +43,15 @@ impl LoopState {
     ) {
         match engine.mark_read(&space, &channel) {
             Ok(Some(mark)) => {
-                if engine.is_direct(&space) {
-                    // A conversation's own ops are not numbered; its mark stays here.
+                // A conversation's mark travels too (its ops carry no number, so
+                // it reads by Lamport time, which every device of the person
+                // means the same by; Alex 2026-12-29: a DM read on the Mac stayed
+                // unread on the phone). Only the note to self's own mark stays:
+                // nothing in it is ever unread.
+                if Self::notes_to_self(engine)
+                    .iter()
+                    .any(|(id, _)| id == &space)
+                {
                     return;
                 }
                 if self.read_marks.pending.is_empty() {
@@ -92,7 +99,11 @@ impl LoopState {
         }
     }
 
-    async fn flush_read_marks<S: RunnerStore>(&mut self, engine: &mut Engine<S>, now: u64) {
+    pub(crate) async fn flush_read_marks<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        now: u64,
+    ) {
         let notes = Self::notes_to_self(engine);
         // A device alone in its account has nobody to tell.
         if notes.is_empty() && engine.keystore().account().live_devices().len() < 2 {
@@ -104,7 +115,8 @@ impl LoopState {
             .find(|(_, active)| *active)
             .map(|(id, _)| id.clone())
         else {
-            // The linked-spaces service starts the note to self; try again later.
+            // None yet: start it (nothing else may ever need one), and try again later.
+            self.start_note_to_self(engine).await;
             self.read_marks.flush_at = now.saturating_add(READ_MARK_FLUSH_MS);
             return;
         };

@@ -555,27 +555,33 @@ pub(crate) fn SpaceIconPicker(space: SpaceId) -> Element {
         .is_some_and(|c| c.meta.icon.is_some());
     let mut busy = use_signal(|| false);
     let mut error = use_signal(String::new);
+    // A picked picture waiting in the crop step: the bytes to send and its preview.
+    let mut cropping = use_signal(|| None::<(Vec<u8>, crate::picture_crop::CropSource)>);
 
-    // Upload (`Some`) or remove (`None`), reporting the runner's typed error.
-    let mut apply = move |space: SpaceId, image: Option<Vec<u8>>| {
+    // Upload (`Some`) or remove (`None`), reporting the runner's typed error. The
+    // change must reach the runner even if Settings closes meanwhile, so the call
+    // is detached; only the report back is a task of this component.
+    let mut apply = move |space: SpaceId, image: Option<harmony_runner::RawImage>| {
         let Some(session) = ui.session.peek().clone() else {
             return;
         };
         busy.set(true);
         error.set(String::new());
+        let done = crate::picture_crop::run_detached(async move {
+            session.handle.set_space_icon(space, image).await
+        });
         spawn(async move {
-            if let Err(e) = session.handle.set_space_icon(space, image).await {
-                error.set(icon_error_text(&e.to_string()));
+            if let Ok(Err(e)) = done.await {
+                tracing::warn!("space picture not saved: {e}");
+                error.set(crate::picture_crop::picture_error_text(&e.to_string()));
             }
             busy.set(false);
         });
     };
-    let upload_space = space.clone();
     let choose = move |_| {
-        let space = upload_space.clone();
         spawn(async move {
             let Some(file) = crate::file_dialog::AsyncFileDialog::new()
-                .add_filter("Images", &["png", "jpg", "jpeg", "webp", "gif"])
+                .add_filter("Images", crate::picture_crop::PICTURE_EXTENSIONS)
                 .set_title("Choose a picture for this space")
                 .pick_file()
                 .await
@@ -583,9 +589,16 @@ pub(crate) fn SpaceIconPicker(space: SpaceId) -> Element {
                 return; // cancelled
             };
             let bytes = file.read().await;
-            apply(space, Some(bytes));
+            busy.set(true);
+            error.set(String::new());
+            match crate::picture_crop::prepare(bytes).await {
+                Ok(ready) => cropping.set(Some(ready)),
+                Err(text) => error.set(text),
+            }
+            busy.set(false);
         });
     };
+    let save_space = space.clone();
     let remove_space = space.clone();
     rsx! {
         div { class: "avatar-picker",
@@ -611,21 +624,29 @@ pub(crate) fn SpaceIconPicker(space: SpaceId) -> Element {
                 }
             }
         }
+        if let Some((bytes, source)) = cropping() {
+            crate::picture_crop::PictureCropper {
+                source,
+                title: "Frame the space's picture".to_string(),
+                round: false,
+                on_save: move |crop| {
+                    cropping.set(None);
+                    let image = harmony_runner::RawImage {
+                        bytes: bytes.clone(),
+                        mime_hint: None,
+                        crop: Some(crop),
+                    };
+                    apply(save_space.clone(), Some(image));
+                },
+                on_cancel: move |_| cropping.set(None),
+            }
+        }
         if !may_edit {
             p { class: "settings-hint", "Only members who can manage the space can change its picture." }
         }
         if !error().is_empty() {
             p { class: "form-error", role: "alert", "{error}" }
         }
-    }
-}
-
-/// A plain sentence for a failed icon change. PURE.
-fn icon_error_text(raw: &str) -> String {
-    if raw.contains("decode") || raw.contains("image") {
-        "That file could not be read as a picture. Try a PNG, JPEG, WebP or GIF.".to_string()
-    } else {
-        format!("The picture was not saved: {raw}")
     }
 }
 

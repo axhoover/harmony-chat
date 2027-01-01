@@ -4612,6 +4612,10 @@ button.mention-row { display: block; width: 100%; text-align: left; }
 .verified-badge {
   display: inline-flex;
   flex: none;
+  /* A default size: the SVG fills this box, so a use with no size of its own
+     must not draw the badge as big as its container. */
+  width: 1em;
+  height: 1em;
   color: var(--verified-text);
 }
 .verify-badge { width: 22px; height: 22px; }
@@ -5548,9 +5552,15 @@ kbd {
   color: var(--text-muted);
 }
 
-/* Poll card: one bar per option; the bar width is the option's share of voters. */
-.poll-card {
+/* Poll card: one bar per option; the bar width is the option's share of voters.
+   The row takes the whole line width so the card always sits UNDER the question
+   (a max-width on a flex-basis: 100% item clamps the basis, and the card then fits
+   beside short text on a wide window); the card inside holds the width limit. */
+.poll-row {
   flex-basis: 100%;
+  min-width: 0;
+}
+.poll-card {
   max-width: 440px;
   margin-top: 6px;
   padding: 10px;
@@ -7083,7 +7093,10 @@ html[data-platform="ios"] body { overscroll-behavior: none; }
 }
 
 .topbar-verified {
+  width: 16px;
+  height: 16px;
   margin-left: 4px;
+  align-self: center;
 }
 
 /* A request we received: in place of the composer. */
@@ -7551,7 +7564,79 @@ html .feed {
 }
 
 /* A caption above a message's files: the text takes its own row (the files wrap
-   beside each other below it). */
-.msg-line > .msg-text:has(~ .file-link, ~ .file-video, ~ .file-card) {
+   beside each other below it). The same for every other part that goes UNDER the
+   text but keeps its own width (an invite card, a thread chip): without this they
+   sit beside short text on a wide window (a11y test
+   `every_part_under_a_message_text_takes_its_own_row`). */
+.msg-line > .msg-text:has(~ .file-link, ~ .file-video, ~ .file-card, ~ .invite-embed, ~ .thread-chip) {
   flex-basis: 100%;
+}
+
+/* Picture crop step (space and profile pictures): a square frame the picture
+   is dragged and zoomed inside; only the framed square is saved. */
+.crop-scrim {
+  z-index: 60;
+}
+
+.picture-crop {
+  width: 340px;
+  align-items: stretch;
+}
+
+.crop-frame {
+  position: relative;
+  width: 256px;
+  height: 256px;
+  align-self: center;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--surface-2);
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+}
+
+.crop-frame:active {
+  cursor: grabbing;
+}
+
+.crop-image {
+  position: absolute;
+  max-width: none;
+  max-height: none;
+  pointer-events: none;
+}
+
+/* Shades what falls outside the picture's shape (rounded square for a space,
+   circle for a profile) without hiding it. */
+.crop-mask {
+  position: absolute;
+  inset: 0;
+  border-radius: 22%;
+  box-shadow: 0 0 0 200px rgba(0, 0, 0, 0.45);
+  outline: 2px solid rgba(255, 255, 255, 0.8);
+  outline-offset: -2px;
+  pointer-events: none;
+}
+
+.crop-mask.round {
+  border-radius: 50%;
+}
+
+.crop-zoom {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.crop-zoom input {
+  flex: 1;
+}
+
+.crop-drag-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  cursor: grabbing;
+  touch-action: none;
 }

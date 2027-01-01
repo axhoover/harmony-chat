@@ -7,11 +7,12 @@
 //! `GraphicsCaptureItem` for the chosen MONITOR or WINDOW, opens a
 //! `Direct3D11CaptureFramePool` + `GraphicsCaptureSession`, and on each `FrameArrived` copies
 //! the GPU surface into a CPU-readable STAGING texture, `Map`s it, copies each row (dropping
-//! the row pitch padding) into a tight BGRA buffer, scales it to the fixed output size, and
-//! lands the result latest-wins in a shared slot. A resized window recreates the pool at its
-//! new size; a closed window (the item's `Closed` event) marks the capture ended. The
+//! the row pitch padding) into a tight BGRA buffer, scales it down (aspect kept) to the share's
+//! height cap when it is larger, and lands the result latest-wins in a shared slot. A resized
+//! window recreates the pool at its new size and the frames change size with it (the encoder
+//! restarts the stream at the new size, so nothing is stretched); a closed window (the item's `Closed` event) marks the capture ended. The
 //! runner-facing [`WinScreenCapture`] holds only `Send` things (the `Arc<Mutex<…>>` slot,
-//! `AtomicBool` flags, the join handle, the fixed target dims) and signals stop + joins on
+//! `AtomicBool` flags, the join handle, the starting target dims) and signals stop + joins on
 //! `Drop`.
 //! [`ScreenCapture::next_frame`] drains the slot non-blocking; it NEVER touches WGC.
 //!
@@ -433,18 +434,64 @@ impl WinScreenCapture {
     /// Start capturing `source` (the primary monitor, a chosen monitor, or one window) as
     /// BGRA, downscaled on the CPU (after the GPU copy) so its HEIGHT is at most
     /// `max_height` while preserving aspect; both output dimensions are forced even (H.264
-    /// 4:2:0). The output size is fixed at start: a window resized later is scaled to fit.
+    /// 4:2:0). A `max_height` of 0 keeps the source's own resolution (up to the encoder's
+    /// 3840x2160). A window resized later changes the frame size with it, aspect kept.
     ///
     /// Returns [`ScreenError::Capture`] if the source is gone, WGC is unsupported (e.g. a
     /// too-old Windows) or the device/session could not be built.
     pub fn new(source: ShareSourceId, max_height: u32, fps: u32) -> Result<Self, ScreenError> {
         let target = resolve(source)?;
+        // A whole screen goes through Desktop Duplication first: unlike WGC it is told when
+        // a game takes the screen in exclusive full screen (it loses access, and a fresh
+        // duplication then shows the game), where WGC stops delivering frames. It falls back
+        // to WGC when duplication cannot start (a remote session, an old driver).
+        if let Target::Monitor(monitor) = target {
+            match Self::spawn(
+                "harmony-screen-dda",
+                source,
+                fps,
+                move |latest, stop, ended, ready| {
+                    crate::capture_dda::run(monitor, max_height, latest, stop, ended, ready);
+                },
+            ) {
+                Ok(capture) => return Ok(capture),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "desktop duplication unavailable; capturing the screen with WGC"
+                ),
+            }
+        }
+        Self::spawn(
+            "harmony-screen-wgc",
+            source,
+            fps,
+            move |latest, stop, ended, ready| {
+                run_capture_thread(target, max_height, latest, stop, ended, ready);
+            },
+        )
+    }
+
+    /// Start a capture thread running `body`, which must report its startup result (the
+    /// output size it chose, or why it could not start) exactly once on the given sender,
+    /// then fill the latest-frame slot until the stop flag is set.
+    fn spawn(
+        name: &str,
+        source: ShareSourceId,
+        fps: u32,
+        body: impl FnOnce(
+                Arc<Mutex<Option<RawFrame>>>,
+                Arc<AtomicBool>,
+                Arc<AtomicBool>,
+                std::sync::mpsc::Sender<Result<(u32, u32), String>>,
+            ) + Send
+            + 'static,
+    ) -> Result<Self, ScreenError> {
         let latest: Arc<Mutex<Option<RawFrame>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicBool::new(false));
 
-        // The worker reports whether WGC came up, and the output size it chose from the
-        // capture item's real size, so `new` can fail synchronously and size the encoder.
+        // The worker reports whether capture came up, and the output size it chose from the
+        // source's real size, so `new` can fail synchronously and size the encoder.
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(u32, u32), String>>();
 
         let latest_w = Arc::clone(&latest);
@@ -452,10 +499,8 @@ impl WinScreenCapture {
         let ended_w = Arc::clone(&ended);
         let fps = fps.max(1);
         let worker = std::thread::Builder::new()
-            .name("harmony-screen-wgc".to_string())
-            .spawn(move || {
-                run_capture_thread(target, max_height, latest_w, stop_w, ended_w, ready_tx);
-            })
+            .name(name.to_string())
+            .spawn(move || body(latest_w, stop_w, ended_w, ready_tx))
             .map_err(|e| ScreenError::Capture(format!("spawn capture thread: {e}")))?;
 
         // Wait for the worker's startup result. If the worker panicked before reporting, the
@@ -467,6 +512,7 @@ impl WinScreenCapture {
                     width,
                     height,
                     fps,
+                    method = name,
                     "windows screen capture started"
                 );
                 Ok(Self {
@@ -587,7 +633,7 @@ struct CaptureSession {
 
 impl CaptureSession {
     /// Build and start a WGC capture of `target`, delivering BGRA frames to `latest`
-    /// scaled to a fixed size chosen from the item's size and `max_height`. Raises `ended`
+    /// sized from the content and `max_height` (the reported size is the starting one). Raises `ended`
     /// when the item closes. Returns a flattened [`ScreenError::Capture`] on any WGC/D3D11
     /// failure.
     fn start(
@@ -664,8 +710,8 @@ impl CaptureSession {
         // new size so the next frames carry the whole window.
         let handler_state = Arc::new(FrameHandler {
             context,
-            target_w: width,
-            target_h: height,
+            max_height,
+            staging: Mutex::new(None),
             latest,
             frames: std::sync::atomic::AtomicU64::new(0),
             pool_size: Mutex::new(item_size),
@@ -716,8 +762,13 @@ impl Drop for CaptureSession {
 /// window resize (the pool's current size + the WinRT device to recreate it on).
 struct FrameHandler {
     context: ID3D11DeviceContext,
-    target_w: u32,
-    target_h: u32,
+    /// The height cap from the share's quality (0 = the source's own resolution). Each
+    /// frame's output size follows the CURRENT content size under this cap, so a resized
+    /// window changes the stream's size instead of being stretched into the old one.
+    max_height: u32,
+    /// The CPU-readable staging texture, reused while the source keeps its size (creating
+    /// one per frame cost an allocation and a driver round trip every frame).
+    staging: Mutex<Option<(ID3D11Texture2D, u32, u32)>>,
     latest: Arc<Mutex<Option<RawFrame>>>,
     frames: std::sync::atomic::AtomicU64,
     pool_size: Mutex<SizeInt32>,
@@ -728,8 +779,8 @@ struct FrameHandler {
 impl FrameHandler {
     /// A window that changes size keeps delivering frames at the pool's OLD size (clipped
     /// or padded). When a frame's content size differs from the pool, recreate the pool at
-    /// the new size so the following frames carry the whole window (scaled to the fixed
-    /// output size). Best-effort: a failure keeps the old pool.
+    /// the new size so the following frames carry the whole window at its new size.
+    /// Best-effort: a failure keeps the old pool.
     fn follow_resize(
         &self,
         pool: &Direct3D11CaptureFramePool,
@@ -800,9 +851,18 @@ impl FrameHandler {
         if src_w == 0 || src_h == 0 {
             return Ok(());
         }
+        // The picture fills only the top-left `ContentSize` of the surface: after a window
+        // is resized, frames still come in the pool's old size until the pool is recreated
+        // (`follow_resize`), and the rest of the surface is stale. Read only the content.
+        let (content_w, content_h) = match frame.ContentSize() {
+            Ok(c) if c.Width > 0 && c.Height > 0 => {
+                ((c.Width as u32).min(src_w), (c.Height as u32).min(src_h))
+            }
+            _ => (src_w, src_h),
+        };
 
         // A CPU-readable staging texture matching the source, the only way to read GPU pixels.
-        let staging = self.create_staging(&src_tex, &desc)?;
+        let staging = self.staging_for(&desc)?;
 
         // Get the device's immediate context's device to issue the copy on `self.context`.
         // SAFETY: `CopyResource` copies the whole `src_tex` into `staging` (same size/format,
@@ -820,7 +880,7 @@ impl FrameHandler {
         }
         .map_err(|e| ScreenError::Capture(format!("map staging: {e}")))?;
 
-        let result = self.copy_and_scale(&mapped, src_w, src_h);
+        let result = self.copy_and_scale(&mapped, content_w, content_h);
 
         // SAFETY: pairs with the successful `Map` above on the same subresource; releases the
         // CPU mapping. Always called even if `copy_and_scale` failed.
@@ -834,12 +894,25 @@ impl FrameHandler {
         Ok(())
     }
 
+    /// The staging texture for a `desc`-sized source: the cached one while the size holds,
+    /// else a new one (cached for the next frames).
+    fn staging_for(&self, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D, ScreenError> {
+        let mut cached = self
+            .staging
+            .lock()
+            .map_err(|_| ScreenError::Capture("staging cache poisoned".into()))?;
+        if let Some((tex, w, h)) = cached.as_ref() {
+            if (*w, *h) == (desc.Width, desc.Height) {
+                return Ok(tex.clone());
+            }
+        }
+        let tex = self.create_staging(desc)?;
+        *cached = Some((tex.clone(), desc.Width, desc.Height));
+        Ok(tex)
+    }
+
     /// Create a CPU-read STAGING texture matching `desc`'s size/format (no bind flags, no mips).
-    fn create_staging(
-        &self,
-        _src: &ID3D11Texture2D,
-        desc: &D3D11_TEXTURE2D_DESC,
-    ) -> Result<ID3D11Texture2D, ScreenError> {
+    fn create_staging(&self, desc: &D3D11_TEXTURE2D_DESC) -> Result<ID3D11Texture2D, ScreenError> {
         // Get the device from the context to call CreateTexture2D.
         // SAFETY: `GetDevice` returns the context's owning `ID3D11Device` (ref-counted by
         // `windows-core`); the context always has a device.
@@ -869,8 +942,9 @@ impl FrameHandler {
         staging.ok_or_else(|| ScreenError::Capture("staging texture not created".into()))
     }
 
-    /// Build a tight BGRA [`RawFrame`] from the mapped staging texture: copy each row dropping
-    /// the row pitch, then downscale to the target dims if the source is larger.
+    /// Build a tight BGRA [`RawFrame`] from the mapped staging texture: copy the top-left
+    /// `src_w`x`src_h` content (dropping the row pitch and any stale surface beyond it), then
+    /// scale it down, aspect kept, to the share's cap (or keep it as it is when it fits).
     fn copy_and_scale(
         &self,
         mapped: &D3D11_MAPPED_SUBRESOURCE,
@@ -878,22 +952,21 @@ impl FrameHandler {
         src_h: u32,
     ) -> Result<RawFrame, ScreenError> {
         let stride = mapped.RowPitch as usize;
-        // The TIGHT row is the source TEXTURE width (`src_w`), NOT the target — the mapped
-        // staging texture is the full-size source, and `stride` (`RowPitch`) is its padded
-        // per-row byte count. Using anything but the texture's own width here would shear the
-        // image (the documented stride hazard). `tight_bgra_from_mapped` enforces
-        // `stride >= src_w*4` and reads exactly `src_w*4` bytes per row, dropping the padding.
+        // `stride` (`RowPitch`) is the texture's padded per-row byte count; we read exactly
+        // `src_w*4` bytes per row (the content width, never more than the texture's), so a
+        // wrong width here would shear the image (the documented stride hazard).
+        // `tight_bgra_from_mapped` enforces `stride >= src_w*4`.
         let tight = tight_bgra_from_mapped(mapped.pData as *const u8, stride, src_w, src_h)?;
 
-        // Every frame leaves at the fixed target size the encoder was built for. A source
-        // that is exactly the target (after trimming an odd edge) is copied as-is; any other
-        // size (a larger monitor, or a window resized mid-share) is box-scaled to fit.
-        let (dw, dh) = (self.target_w, self.target_h);
+        // The output keeps the CONTENT's aspect: a source that fits the cap leaves as it is
+        // (an odd last column/row trimmed), a larger one is box-scaled down. The encoder
+        // follows a change of size by restarting the stream (`ScreenEncoder::encode_frame`),
+        // so a resized window is never stretched.
+        let (dw, dh) = target_dimensions(src_w, src_h, self.max_height);
         let out = if (even(src_w), even(src_h)) == (dw, dh) {
             if (src_w, src_h) == (dw, dh) {
                 tight
             } else {
-                // Trim the odd last column/row so the buffer is even (rare; monitors are even).
                 crop_bgra(&tight, src_w, dw, dh)
             }
         } else {
@@ -912,7 +985,7 @@ impl FrameHandler {
 /// `data` must point to at least `stride * src_h` readable bytes (the D3D11 staging mapping
 /// guarantees this for `RowPitch`/`Height`). The caller passes `mapped.pData`/`RowPitch` and
 /// the texture's own `src_w`/`src_h`.
-fn tight_bgra_from_mapped(
+pub(crate) fn tight_bgra_from_mapped(
     data: *const u8,
     stride: usize,
     src_w: u32,
@@ -982,7 +1055,7 @@ fn wrap_as_winrt_device(device: &ID3D11Device) -> Result<IDirect3DDevice, Screen
 /// source row. Always returns a tight `dst_w*dst_h*4` buffer (a missing source row — which
 /// cannot happen for a well-formed tight buffer — is zero-filled rather than truncating the
 /// output, so the frame never ends up short and silently dropped).
-fn crop_bgra(src: &[u8], src_w: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+pub(crate) fn crop_bgra(src: &[u8], src_w: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
     let src_stride = src_w as usize * 4;
     let dst_stride = dst_w as usize * 4;
     let mut out = vec![0u8; dst_stride * dst_h as usize];
@@ -1014,7 +1087,13 @@ fn crop_bgra(src: &[u8], src_w: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
 /// clamp keeps it total either way. Both dst
 /// dims must be non-zero (the caller's target dims always are). Returns a tight
 /// `dst_w*dst_h*4` BGRA buffer.
-fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+pub(crate) fn downscale_bgra(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
     let src_stride = src_w as usize * 4;
     let dst_stride = dst_w as usize * 4;
     let mut out = vec![0u8; dst_stride * dst_h as usize];

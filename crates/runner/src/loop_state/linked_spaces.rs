@@ -9,8 +9,8 @@
 //! check) or left. The note to self is an MLS group of the account's devices
 //! only, so nothing in an entry reaches anyone else, and the engine refuses an
 //! entry anywhere else. Every device folds the entries
-//! ([`harmony_model::fold_personal`]: per space, the greatest `(logical, id)`
-//! wins) and closes the gap, level-triggered:
+//! ([`harmony_model::fold_personal`]: per space, the newest entry by
+//! [`harmony_model::PersonalOrderKey`], the author's wall clock first, wins) and closes the gap, level-triggered:
 //! - an entry says joined and this device is neither in the space nor joining
 //!   it: start a join with no invite (a new device of a member account needs
 //!   none), asking the entry's contacts; the join is FOLLOWED
@@ -291,6 +291,38 @@ impl LoopState {
         }
     }
 
+    /// Start the account's note to self if this device holds none (once per
+    /// run). Every writer of the person's entries (spaces, settings, read marks)
+    /// calls it when it has something to write and no note to self is usable.
+    pub(crate) async fn start_note_to_self<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        if !Self::notes_to_self(engine).is_empty() || self.linked.note_asked {
+            return;
+        }
+        self.linked.note_asked = true;
+        let me = engine.identity().clone();
+        if let Err(e) = self.do_start_direct(engine, &me).await {
+            tracing::warn!(error = %e, "could not start the note to self");
+        }
+    }
+
+    /// Write everything the person changed here that still waits for its
+    /// throttle (spaces, settings, read marks) into the note to self NOW: before
+    /// the app quits or leaves the screen. What is written is in our own log (so
+    /// the next launch does not report an older entry over it) and goes out with
+    /// the note to self's next delivery.
+    pub(crate) async fn flush_personal_now<S: RunnerStore>(&mut self, engine: &mut Engine<S>) {
+        let now = now_ms();
+        if !self.linked.pending.is_empty() {
+            self.flush_personal(engine, now).await;
+        }
+        if !self.settings.pending.is_empty() {
+            self.flush_settings(engine, now).await;
+        }
+        if !self.read_marks.pending.is_empty() {
+            self.flush_read_marks(engine, now).await;
+        }
+    }
+
     /// Write each waiting entry into the note to self (the first one, by id, of
     /// those that are set up), creating the note to self if we have none.
     async fn flush_personal<S: RunnerStore>(&mut self, engine: &mut Engine<S>, now: u64) {
@@ -309,13 +341,7 @@ impl LoopState {
             .find(|(_, active)| *active)
             .map(|(id, _)| id.clone())
         else {
-            if notes.is_empty() && !self.linked.note_asked {
-                self.linked.note_asked = true;
-                let me = engine.identity().clone();
-                if let Err(e) = self.do_start_direct(engine, &me).await {
-                    tracing::warn!(error = %e, "could not start the note to self");
-                }
-            }
+            self.start_note_to_self(engine).await;
             return;
         };
         let state = self.personal_state(engine);

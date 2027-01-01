@@ -223,7 +223,8 @@ fn render_inline(inline: &Inline) -> Element {
                     onkeydown: move |e: KeyboardEvent| {
                         if e.key() == Key::Enter {
                             if let Err(err) = open::that(&key_href) {
-                                tracing::warn!("failed to open link {key_href}: {err}");
+                                // The link and the error (which repeats it) stay out of the log.
+                                tracing::warn!(kind = ?err.kind(), "could not open a link from a message");
                             }
                         }
                     },
@@ -234,7 +235,7 @@ fn render_inline(inline: &Inline) -> Element {
                         // Open in the system default handler; the webview never
                         // navigates (this is a span, not an <a href>). No panic.
                         if let Err(e) = open::that(&href) {
-                            tracing::warn!("failed to open link {href}: {e}");
+                            tracing::warn!(kind = ?e.kind(), "could not open a link from a message");
                         }
                     },
                     { render_inlines(children) }

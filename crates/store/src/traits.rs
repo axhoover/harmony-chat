@@ -369,6 +369,11 @@ pub enum MembershipSlot {
     /// its own so a send writes eight bytes here plus one [`SentOpStore`] row,
     /// never the whole [`Self::DeliveryOut`] record. Leaving keeps it.
     DeliveryCounter = 9,
+    /// The runner's QUEUED CONTEXT EDITS of a space (DEFERRED.md #117): edits
+    /// (an invite whose link is already handed out, a setting) waiting behind
+    /// another commit, kept so a restart does not lose them. Added without a
+    /// schema bump: an older database just has none.
+    ContextEdits = 10,
 }
 
 impl MembershipSlot {

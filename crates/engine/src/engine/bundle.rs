@@ -103,12 +103,15 @@ impl<S: EngineStore> Engine<S> {
         // keeps nothing else of the newest-wins keys, and for a read mark (merged by
         // union) an older one only adds what the newest may lack, which then reads as
         // unread, never the reverse. So years of read marks never push the person's
-        // spaces out of the budget (R17).
-        let mut newest_personal: HashMap<&harmony_core_types::PersonalKey, (u64, &MessageId)> =
-            HashMap::new();
+        // spaces out of the budget (R17). "Newest" is the fold's own order
+        // (`harmony_model::PersonalOrderKey`: the author's wall clock first).
+        let mut newest_personal: HashMap<
+            &harmony_core_types::PersonalKey,
+            harmony_model::PersonalOrderKey,
+        > = HashMap::new();
         for m in &live {
             if let Content::Personal(entry) = &m.content {
-                let key = (m.time.logical, &m.id);
+                let key = harmony_model::personal_order_key(m);
                 let slot = newest_personal.entry(&entry.key).or_insert(key);
                 if key > *slot {
                     *slot = key;
@@ -119,7 +122,7 @@ impl<S: EngineStore> Engine<S> {
             .into_iter()
             .filter(|m| match &m.content {
                 Content::Personal(entry) => {
-                    newest_personal.get(&entry.key) == Some(&(m.time.logical, &m.id))
+                    newest_personal.get(&entry.key) == Some(&harmony_model::personal_order_key(m))
                 }
                 _ => true,
             })

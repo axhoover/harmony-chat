@@ -286,8 +286,15 @@ pub(crate) async fn run_loop<S: RunnerStore>(
         // A Welcome issued by the handler above is made durable before the next
         // event (see `LoopState::flush_mailbox`).
         state.flush_mailbox(&mut engine);
+        // Likewise a context edit the handler queued again (its commit lost):
+        // its invite link may be out, so it is on disk before the next event.
+        state.flush_context_edits(&mut engine);
     }
 
+    // What the person changed here in the last few seconds (a setting, what they
+    // read, a space joined or left) still waits for its write throttle: write it
+    // now, or the next launch reports an older entry over it (sync rule R17).
+    state.flush_personal_now(&mut engine).await;
     // Leave our calls first, as the person would: quitting logged no leave, so
     // every member's log kept us in the call, and after any restart the call
     // list showed us there (GUI test 2026-12-26). Bounded like the goodbye.
@@ -1143,12 +1150,17 @@ impl LoopState {
             }
             Internal::FileFetchFailed { hash, reason } => {
                 self.file_fetch_ended(hash, false);
+                self.avatar_fetch_failed(hash, &reason);
                 let step = engine.on_file_fetch_failed(hash, reason);
                 self.drain(step).await;
             }
             Internal::ProfileRefreshFailed { identity, reason } => {
-                // Soft: the cached view stays; the GUI just shows "couldn't refresh".
-                self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
+                // Most members do not hold a given record: ask the next peer, and
+                // only when none could does the card say "couldn't refresh" (the
+                // cached view stays).
+                if self.profile_pull_failed(engine, &identity, &reason) {
+                    self.drain_events(vec![EngineEvent::ProfileRefreshFailed { identity, reason }]);
+                }
             }
             Internal::OverlayLeave(space) => {
                 // Rejoined (or joining again) during the grace: keep the overlay.
@@ -1663,9 +1675,9 @@ mod tests {
         let mut reversed = ops.to_vec();
         reversed.reverse();
         assert_eq!(rooms, fold(&reversed), "arrival order must not matter");
-        assert_eq!(rooms.get(&who(1)).map(|r| r.2), Some(Some(room(6))));
-        assert_eq!(rooms.get(&who(2)).map(|r| r.2), Some(Some(room(7))));
-        assert_eq!(rooms.get(&who(3)).map(|r| r.2), Some(None));
+        assert_eq!(rooms.get(&who(1)).map(|r| r.1), Some(Some(room(6))));
+        assert_eq!(rooms.get(&who(2)).map(|r| r.1), Some(Some(room(7))));
+        assert_eq!(rooms.get(&who(3)).map(|r| r.1), Some(None));
         // In room 7: the room-6 member is filtered, the roommate is not; someone
         // who left, or whom we know nothing about, is let through.
         assert!(in_other_room(Some(&rooms), &who(1), room(7)));
@@ -2063,6 +2075,78 @@ mod tests {
         }
         assert_eq!(ends, 1, "exactly one end marker");
         assert!(frames >= 1, "the frames before the end were still sent");
+    }
+
+    /// A capture that delivers `frames` frames and then nothing (a still screen, or a game
+    /// in exclusive full screen that Windows cannot capture), without ending.
+    struct StillCapture {
+        inner: harmony_screen::SyntheticScreenCapture,
+        left: usize,
+    }
+
+    impl ScreenCapture for StillCapture {
+        fn next_frame(&mut self) -> Option<harmony_screen::RawFrame> {
+            self.left = self.left.checked_sub(1)?;
+            self.inner.next_frame()
+        }
+        fn dimensions(&self) -> (u32, u32) {
+            self.inner.dimensions()
+        }
+        fn ended(&self) -> bool {
+            false
+        }
+    }
+
+    /// Alex's share of a full-screen game (2026-12-29) went to "loading" and then a black,
+    /// frozen tile: while the capture delivers nothing new, no frame left at all, so
+    /// watchers timed the share out (2 s). The worker must keep sending the last picture.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn screen_share_keeps_sending_the_last_frame_while_the_screen_is_still() {
+        let (w, h) = (64u32, 48u32);
+        let cfg = EncodeConfig {
+            fps: 12,
+            bitrate_bps: 500_000,
+        };
+        let capture: Box<dyn ScreenCapture + Send> = Box::new(StillCapture {
+            inner: harmony_screen::SyntheticScreenCapture::new(w, h).expect("capture"),
+            left: 1,
+        });
+        let encoder = ScreenEncoder::new(w, h, cfg).expect("encoder");
+        let (tx, mut rx) = mpsc::channel::<ScreenSegmentMsg>(16);
+        let control = Arc::new(watch::ShareControl::new(cfg.bitrate_bps));
+        let worker_control = Arc::clone(&control);
+        let started = std::time::Instant::now();
+        let handle = std::thread::spawn(move || {
+            run_screen_worker(
+                SpaceId::from_label("screen-still"),
+                1,
+                capture,
+                encoder,
+                100,
+                tx,
+                worker_control,
+            )
+        });
+        let first = rx
+            .blocking_recv()
+            .and_then(|m| m.segment)
+            .expect("first frame");
+        assert!(first.keyframe);
+        let second = rx
+            .blocking_recv()
+            .and_then(|m| m.segment)
+            .expect("a repeat");
+        let waited = started.elapsed();
+        assert!(!second.bytes.is_empty());
+        assert!(
+            waited >= screen::SCREEN_REPEAT_AFTER && waited < screen::SCREEN_REPEAT_AFTER * 2,
+            "the last frame is sent again after about {:?}, not {waited:?}",
+            screen::SCREEN_REPEAT_AFTER
+        );
+        control.stop.store(true, Ordering::Relaxed);
+        drop(rx);
+        handle.join().expect("worker exits");
     }
 
     use std::cell::Cell;

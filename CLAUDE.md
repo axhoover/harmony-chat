@@ -111,18 +111,25 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
                   keyframe carries the init `ftyp+moov+moof+mdat`; a P-frame is a `moof+mdat`
                   fragment), shipped on `CALL_SCREEN_TRACK` via the existing `send_media` with the
                   encoder's REAL per-frame `keyframe` bit. The encoder backend is the `H264Encode`
-                  TRAIT: macOS picks the VideoToolbox HARDWARE encoder (`encode_vt`, the crate's
-                  ONE `unsafe`/FFI island — scoped `#[allow(unsafe_code)]`; VideoToolbox is C, so
-                  no libswift rpath) when it initializes, else the software openh264 `H264Encoder`
-                  (the only backend off macOS); BOTH emit identical Annex-B (SPS+PPS inline before
-                  each IDR) so the muxer is backend-agnostic. Default is 1080p / 30 fps / ~4.5 Mbps.
+                  TRAIT: macOS picks the VideoToolbox HARDWARE encoder (`encode_vt`, scoped
+                  `#[allow(unsafe_code)]`; VideoToolbox is C, so no libswift rpath) and Windows a
+                  Media Foundation HARDWARE encoder transform (`encode_mf`: NVENC / AMF / Quick Sync
+                  through the driver, BGRA→NV12 in `nv12.rs`, all COM on one owned thread, async
+                  MFT events with a 500 ms deadline) when one opens, else the software openh264
+                  `H264Encoder` (the only backend on Linux); a hardware encoder that FAILS
+                  mid-share is replaced by openh264 for the rest of the share
+                  (`ScreenEncoder::fall_back_to_software`). All emit identical Annex-B (SPS+PPS
+                  inline before each IDR) so the muxer is backend-agnostic. Default is
+                  "Original" (the source's own size, ≤ 3840x2160) / 30 fps, bitrate from pixel rate.
                   The codec + muxer are cross-platform; CAPTURE runs on macOS (`ScreenCaptureKit`,
                   `capture_mac.rs`) AND Windows (Windows.Graphics.Capture / WGC, `capture_win.rs` —
                   the crate's SECOND `unsafe`/FFI island for the D3D11 staging-texture copy/Map +
                   WinRT↔D3D11 interop, scoped `#[allow(unsafe_code)]`, audited blocks). Windows
                   capture has NO permission prompt (unlike macOS TCC), captures any monitor or one
-                  window (the share picker, #86a), uses the SOFTWARE openh264
-                  encoder, runs on a dedicated WinRT-apartment thread, and shares the
+                  window (the share picker, #86a); a whole MONITOR is captured through DXGI
+                  Desktop Duplication (`capture_dda.rs`, recreated on `DXGI_ERROR_ACCESS_LOST`,
+                  so it follows a game into EXCLUSIVE full screen, which WGC cannot; the pointer
+                  is drawn in by the pure `pointer.rs`), with WGC as its fallback; runs on a dedicated WinRT-apartment thread, and shares the
                   `target_dimensions`/`even` helpers (now in `scale.rs`). Linux capture (PipeWire)
                   stays deferred. The receiver renders via a native `<video>` + Media Source
                   Extensions (the WEBVIEW decodes H.264; nothing in Rust does), so a non-capturing
@@ -131,6 +138,12 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
 
 Shell / tooling:
 - `app`         — Dioxus (`dioxus-desktop`) GUI. Thin: it drives `runner`, holds no protocol logic.
+                  It writes a LOG FILE, `<data dir>/logs/harmony.log` (`logfile.rs`; 5 MB × 3 files, a week
+                  at most, never sent anywhere). Every line passes `logfile::scrub` (links, IPs, ids, the
+                  home folder); still NEVER log message text, names, keys, invite codes, relay links or
+                  passwords. Settings → Advanced → "Detailed network logging" (off by default, this device
+                  only) adds iroh/noq debug lines and keeps addresses and ids. The app's tracing target is
+                  `harmony::…` (the binary's crate name), not `harmony_app`.
 - `scrub`       — `harmony-scrub`: PURE, lossless removal of identifying METADATA from a photo or
                   video before it is sent (no I/O, no decoder, `thiserror` only). JPEG / PNG / WebP /
                   GIF are rebuilt without Exif, XMP, IPTC, comments and thumbnails, keeping pixels,
@@ -230,8 +243,9 @@ All wire protocol and cores are OS-agnostic; only the impure shell (`app`, `runn
   screen-share checklist below (the webview MSE rendering of deltas cannot be CI-verified).
 - **Windows — CI-built; real audio + screen share human-tested via the Part D checklist below.**
   cpal→WASAPI (shared-mode default is f32, covered by `media-cpal/src/convert.rs`). Screen-share
-  capture is Windows.Graphics.Capture / WGC (`capture_win.rs`, entire primary display, software
-  openh264 encode) — the Share control now shows on Windows; the live WGC path is hand-tested
+  capture is DXGI Desktop Duplication for a monitor and Windows.Graphics.Capture / WGC for a window
+  (`capture_dda.rs` / `capture_win.rs`), encoded by a Media Foundation hardware encoder when one
+  opens (software openh264 otherwise) — the Share control shows on Windows; the live WGC path is hand-tested
   (CI has no display). No build blockers known.
 - **iPhone (iOS) — trial, CI-checked only (docs/ios.md).** The same app built with `dx serve
   --platform ios --device` from a Mac with a free Apple account; no wire, engine or store
@@ -359,12 +373,14 @@ P-frames, so a human MUST run this):**
    within a second or two; macOS 13 shows placeholders). Pick the screen, or one window, and press
    Share (or double-click a card). Closing the picker with Cancel starts nothing. With a window
    shared, the watcher sees ONLY that window (move another window over it: the watcher still sees
-   the shared one); resize it and the picture follows (scaled to fit); close it and the share ENDS
+   the shared one); resize it and the picture follows at the window's NEW shape (never stretched:
+   on Windows the stream restarts at the new size); close it and the share ENDS
    by itself (A's button flips back with a notice; B's tile reverts).
    A's OWN tile shows a self-PREVIEW of what it's sharing; on B's call view A's tile switches from
    avatar to a live `<video>` within ~1 s, ~12 fps. **Inter-frame (M2): the video must render
-   SMOOTHLY with deltas — no per-frame flash/backtrack** (the JS appends the init once and the
-   P-frame fragments thereafter; re-init-per-frame would flash).
+   SMOOTHLY with deltas — no per-frame flash/backtrack and no smear that clears at the next
+   keyframe** (the JS appends every segment in order, one at a time, and the init only when it
+   changes; re-init-per-frame would flash, a dropped or reordered P-frame smears).
 3. **Mid-call joiner re-sync (M2):** with A already sharing, have B JOIN the call (or A start sharing
    while B watches) → B's `<video>` must start within **≤ ~2 s** (it waits for A's next periodic IDR;
    a P-frame seen before the first keyframe is undecodable and is held/skipped, not rendered garbled).
@@ -403,7 +419,13 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
 1. **No permission prompt:** unlike macOS TCC, WGC has NO screen-recording gate — the FIRST press of
    **Share screen** starts flowing frames immediately (no relaunch). If a yellow capture border appears,
    that is Windows' WGC indicator; we disable it best-effort (`SetIsBorderRequired(false)`), but an
-   older Windows build may still show it (acceptable).
+   older Windows build may still show it (acceptable). A whole-monitor share uses Desktop
+   Duplication, which shows no border.
+1b. **Hardware encoder + exclusive full screen:** the log names the encoder ("screen encode: Media
+   Foundation HW", with the driver's encoder name); a busy game shared at Original size stays near
+   30 fps. Share the whole monitor, then put a game into EXCLUSIVE full screen and back: the
+   watcher's picture follows the game (at most a short freeze while Windows switches modes), never a
+   black or frozen tile.
 2. **Originate from Windows:** two instances in one channel + call → on the Windows instance press
    Share → the picker lists every monitor + app window (with thumbnails); share a monitor, then one
    window (same expectations as macOS item 2, including the auto-stop on close). The watcher's
@@ -581,9 +603,11 @@ that still binds new work:
   `transport::lookup_domain`); a domain's records may also publish invite links. A domain
   label grants nothing in the space.
 - **A space's PICTURE is `SpaceMeta.icon`, a `FileRef` in the agreed context.** Set with
-  `RunnerHandle::set_space_icon` (Manage space, a `SetMeta` context edit): the runner crops,
-  scales and re-encodes the image to a 256 px PNG BEFORE serving it, so no metadata of the
-  original travels. `SpaceMeta::validate` → `validate_space_icon` (PNG / WebP / JPEG, ≤
+  `RunnerHandle::set_space_icon` (Manage space, a `SetMeta` context edit): the person frames
+  the picture in the app's crop step (`app/src/picture_crop.rs`, shared with the profile
+  picture; the webview shows only the runner's `picture_preview`), and the runner cuts that
+  `SquareCrop` from the upright original, scales it and re-encodes it to an 8-bit 256 px PNG
+  (`runner/src/picture.rs`) BEFORE serving it, so no metadata of the original travels. `SpaceMeta::validate` → `validate_space_icon` (PNG / WebP / JPEG, ≤
   `MAX_SPACE_ICON_BYTES` = 256 KiB) runs on every context, so every member refuses a commit
   with any other icon. Only the reference rides the commit; members fetch the bytes from
   learned peers of the space or the relay's file buffer (`loop_state/space_icons.rs`), and
@@ -751,7 +775,9 @@ that still binds new work:
   shows in the feed of the channel its event names (`store::feed_channel`). The MEDIA
   plane is unchanged and still per SPACE (one key schedule, one set of media connections): the
   runner learns each member's room from the logged call ops (`call::note_call_op`, newest op
-  per author by `(logical, id)`) and DROPS inbound voice and screen frames from a member known
+  per author by `harmony_model::CallOrderKey` = (author's wall clock, logical, id), the
+  key `fold_calls` uses too, because a device back from being away joins with a stale Lamport
+  clock, sync rule R8 / L19) and DROPS inbound voice and screen frames from a member known
   to be in another room (`LoopState::drop_other_rooms`), before decode, mix or display. A room
   is a courtesy, NOT a confidentiality boundary: every member of the space holds the media
   keys and a member in any call still receives the frames. Use a private channel (its own
@@ -975,7 +1001,8 @@ that still binds new work:
   reactions, the custom-emoji set, call lines and unread/mention counts are folded by
   `harmony_model::SpaceModel::build(ops)` and its helpers (`fold_revisions`, `fold_custom_emoji`,
   `unread_after`, ...), which the app calls and never re-implements. Every fold is ORDER-INDEPENDENT:
-  it sorts by `OrderKey = (logical, MessageId)` or keeps a per-key max, so two peers that hold the
+  it sorts by `OrderKey = (logical, MessageId)` (call ops by `CallOrderKey`, the author's wall
+  clock first, R8) or keeps a per-key max, so two peers that hold the
   same set of ops show the same thing whatever order the ops arrived in. `tests.rs::
   every_fold_is_independent_of_arrival_order` checks this over random permutations; any new fold
   MUST be added to it. The crate depends on `core-types` only (no I/O, no engine).
@@ -1068,7 +1095,10 @@ that still binds new work:
   Lamport comparison. Marks merge by UNION (never newest-wins) and follow the person: the runner
   (`loop_state/read_marks.rs`) writes them into the note to self as `PersonalKey::ReadMark`
   (10 s throttle, 30-day lifetime) and unions the person's marks back, emitting
-  `EngineEvent::ReadMarkChanged` so the app recounts. `Settings.last_read` now only SEEDS a
+  `EngineEvent::ReadMarkChanged` so the app recounts. A live arrival never adds one to a
+  badge: the app has the engine count the channel again (`schedule_badge_recount`), so the
+  live badge equals the one a restart shows. Direct conversations' ops carry no number:
+  their floor is the newest line someone else wrote, and their marks travel too. `Settings.last_read` now only SEEDS a
   channel's mark once (`seed_read_mark`) and still drives the "new since" divider.
 - **A space shows at most ONE status, in plain words (redesign R1, `crates/app/src/status.rs`).**
   Reachability, catch-up and a newer peer fold through the pure `status::space_status` into one
@@ -1198,14 +1228,17 @@ that still binds new work:
   topic check) when it founds a space or a join of the person's own completes, left on every
   leave (`do_leave`); a device alone in its account writes none. The engine accepts one ONLY in a note to self whose context names the author
   alone (`permitted`, on send, inbound and in the bundle), and it travels in that note's newcomer
-  bundle as state. `harmony_model::fold_personal`: per key, the greatest `(logical, id)` wins.
+  bundle as state. `harmony_model::fold_personal`: per key, the NEWEST entry wins by
+  `harmony_model::PersonalOrderKey` = (author's wall clock, logical, id); the engine stamps an
+  entry just after every entry for that key it holds (`Engine::personal_wall_clock`, no bound),
+  so a change made after seeing another wins over it (Alex 2026-12-30, L22).
   The runner's `loop_state/linked_spaces.rs` (level-triggered) joins, with no invite, a space an
   entry says joined that this device is not in (a FOLLOWED join, `JoinTicket::followed`, which
   records nothing on completion; the app's link-time joins are followed too), and quietly leaves
   one an entry says left. Never record "joined" just because a device is in a space (a stale
   device would undo a leave made elsewhere), and never act on a space with a write of ours waiting.
 - **A person's SETTINGS follow them too (sync rule R17, protocol 32).** `PersonalKey::{Verified,
-  Volume, Notify, PrivateLeft}` entries in the note to self, newest per key (`fold_personal` →
+  Volume, Notify, PrivateLeft}` entries in the note to self, newest per key by `PersonalOrderKey` (`fold_personal` →
   `PersonalState::settings`). The app owns the settings (`app/src/settings_sync.rs`): a change
   goes out with `RunnerHandle::set_personal`; the runner (`loop_state/settings.rs`) writes it
   (newest per key, 10 s) and reports each key's winner as `EngineEvent::PersonalSettings
@@ -1429,9 +1462,10 @@ MUST preserve:
   `ftyp+moov+moof+mdat`; a P-frame is a `moof+mdat` fragment — a hand-rolled muxer), and shipped
   on `CALL_SCREEN_TRACK` via the same `send_media` path voice uses, carrying the encoder's REAL
   per-frame `keyframe` flag. **The encoder backend is the `H264Encode` TRAIT: macOS prefers the
-  VideoToolbox HARDWARE encoder (`encode_vt`), falling back to software openh264; BOTH emit the same
-  Annex-B (SPS+PPS inline before each IDR) so the muxer is backend-agnostic.** Default is 1080p / 30
-  fps / ~4.5 Mbps. Two things make inter-frame safe: (a) the PERIODIC IDR (≤ ~2 s) is the
+  VideoToolbox HARDWARE encoder (`encode_vt`), Windows a Media Foundation hardware encoder
+  (`encode_mf`), falling back to software openh264 (also mid-share, if the hardware one fails); ALL
+  emit the same Annex-B (SPS+PPS inline before each IDR) so the muxer is backend-agnostic.** Default
+  is Original size / 30 fps (bitrate from pixel rate, ~4.5 Mbps at 1080p30). Two things make inter-frame safe: (a) the PERIODIC IDR (≤ ~2 s) is the
   loss-/join-RECOVERY mechanism — a receiver that lost a reference or joined mid-GOP re-syncs at the
   next IDR (NO keyframe-on-request feedback channel this milestone); (b) media-core delivers screen
   frames IN ORDER (`ScreenReceiver`): completed frames release in ascending `frame_seq`, and a gap
@@ -1447,8 +1481,11 @@ MUST preserve:
   inbound screen-track `MediaFrame` becomes a runner-emitted `EngineEvent::ScreenFrame` (the heavy
   bytes move ONCE; the engine never interprets them). The GUI feeds those segments to a per-sender
   `<video>` in its `StageTile` via a `harmony-screen` custom protocol + a JS Media Source
-  manager in `mode="sequence"` that appends the init once (detected structurally from a keyframe
-  segment) and the media thereafter — the WEBVIEW decodes H.264; nothing in Rust does. Capture runs
+  manager in `mode="sequence"` that appends every segment STRICTLY in order, one append at a
+  time (fetches overlap; a lost one makes it wait for the next keyframe, never append past a
+  gap), and the init (detected structurally from a keyframe segment) only when it CHANGES —
+  the WEBVIEW decodes H.264; nothing in Rust does. `screen_manager_test.js` runs it under Node
+  against a fake SourceBuffer (`screen::tests`). Capture runs
   on macOS (ScreenCaptureKit) AND Windows (WGC, `capture_win.rs`, software openh264); the Share
   control shows where capture is supported (`SCREEN_SHARE_SUPPORTED` =
   macOS||Windows) and hides on Linux. The cross-platform `<video>` path means a non-capturing peer
@@ -1467,9 +1504,16 @@ MUST preserve:
   started with `spawn_forever`, NEVER a task of the picker's scope (closing the modal would cancel
   it — the footgun that sank the first picker). A source that ENDS by itself
   (`ScreenCapture::ended`: the window closed, the display unplugged) makes the worker send an end
-  marker; the runner stops the share and emits the LOCAL `EngineEvent::ScreenShareEnded`. A window
-  resized mid-share is scaled to the fixed output size (Windows recreates the frame pool at the new
-  size). Separate-OS-window pop-out and desktop-audio capture stay deferred (DEFERRED.md #85/#86).
+  marker; the runner stops the share and emits the LOCAL `EngineEvent::ScreenShareEnded`. A frame
+  of a new size (a window resized mid-share; Windows recreates the frame pool at the new size and
+  sizes each frame from its content) restarts the stream at that size (`ScreenEncoder::encode_frame`
+  rebuilds encoder + muxer; the next keyframe's init names the new size), so nothing is stretched;
+  macOS keeps its configured size and ScreenCaptureKit letterboxes. Settings → Screen-share
+  resolution "Original" (`max_height` 0) sends the source's own size, capped to OpenH264's
+  3840x2160 (`scale::target_dimensions`). OpenH264 never skips frames (`skip_frames(false)`:
+  motion used to drop most of them), and the worker re-sends the last frame after
+  `SCREEN_REPEAT_AFTER` (1 s) without a new one (a still screen, or a game in EXCLUSIVE full
+  screen, which WGC cannot capture), so watchers never time a live share out. Separate-OS-window pop-out and desktop-audio capture stay deferred (DEFERRED.md #85/#86).
 
 ## Commit-conflict resolver (`harmony-relay`)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the

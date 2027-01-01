@@ -331,7 +331,11 @@ impl MediaJob {
         let (imported, fed) = tokio::join!(import, feed);
         fed?;
         match imported {
-            Ok(got) if got == hash => Ok(()),
+            Ok(got) if got == hash => {
+                // Kept from this moment, not from when the loop hears of it (L21).
+                self.transport.protect_blob(hash);
+                Ok(())
+            }
             // Bytes that are not the file: the blob stays unprotected and the
             // store's GC reclaims it.
             Ok(_) => Err(Download::Bad),
