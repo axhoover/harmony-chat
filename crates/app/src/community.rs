@@ -249,35 +249,37 @@ fn PollView(space: SpaceId, id: MessageId, poll: PollCard) -> Element {
         n => format!("{n} votes"),
     };
     rsx! {
-        div { class: "poll-card", role: "group", "aria-label": "Poll",
-            div { class: "poll-hint", "{hint}" }
-            for (index, option) in poll.options.iter().enumerate() {
-                {
-                    let count = poll.counts.get(index).copied().unwrap_or(0);
-                    let pct = percent(count, total);
-                    let index = u8::try_from(index).unwrap_or(u8::MAX);
-                    let chosen = poll.mine.contains(&index);
-                    let next = toggle_choice(&poll.mine, index, poll.multi);
-                    let vote_space = space.clone();
-                    let vote_id = id.clone();
-                    rsx! {
-                        button {
-                            key: "{index}",
-                            class: if chosen { "poll-option chosen" } else { "poll-option" },
-                            "aria-pressed": "{chosen}",
-                            onclick: move |_| {
-                                let vote = Vote { poll: vote_id.clone(), choices: next.clone() };
-                                send(ui, vote_space.clone(), Content::Vote(vote), "Couldn't vote");
-                            },
-                            span { class: "poll-bar", style: "width:{pct}%" }
-                            span { class: "poll-mark", if chosen { "✓" } else { "" } }
-                            span { class: "poll-label", "{option}" }
-                            span { class: "poll-count", "{count} · {pct}%" }
+        div { class: "poll-row",
+            div { class: "poll-card", role: "group", "aria-label": "Poll",
+                div { class: "poll-hint", "{hint}" }
+                for (index, option) in poll.options.iter().enumerate() {
+                    {
+                        let count = poll.counts.get(index).copied().unwrap_or(0);
+                        let pct = percent(count, total);
+                        let index = u8::try_from(index).unwrap_or(u8::MAX);
+                        let chosen = poll.mine.contains(&index);
+                        let next = toggle_choice(&poll.mine, index, poll.multi);
+                        let vote_space = space.clone();
+                        let vote_id = id.clone();
+                        rsx! {
+                            button {
+                                key: "{index}",
+                                class: if chosen { "poll-option chosen" } else { "poll-option" },
+                                "aria-pressed": "{chosen}",
+                                onclick: move |_| {
+                                    let vote = Vote { poll: vote_id.clone(), choices: next.clone() };
+                                    send(ui, vote_space.clone(), Content::Vote(vote), "Couldn't vote");
+                                },
+                                span { class: "poll-bar", style: "width:{pct}%" }
+                                span { class: "poll-mark", if chosen { "✓" } else { "" } }
+                                span { class: "poll-label", "{option}" }
+                                span { class: "poll-count", "{count} · {pct}%" }
+                            }
                         }
                     }
                 }
+                div { class: "poll-foot", "{voters}" }
             }
-            div { class: "poll-foot", "{voters}" }
         }
     }
 }

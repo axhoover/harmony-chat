@@ -20,11 +20,14 @@ impl LoopState {
             AvatarChange::Keep => engine.own_profile().and_then(|profile| profile.avatar),
             AvatarChange::Clear => None,
             AvatarChange::Set(image) => {
-                let (bytes, mime) = normalize_avatar_image(&image)?;
+                let (bytes, mime) = super::space_icons::normalize_off_loop(image).await?;
                 let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
                 // Serve (and pin) the normalized bytes; the engine only ever sees
                 // the resulting reference — bytes never enter the engine.
                 let hash = self.transport.serve_blob(bytes.clone()).await?;
+                // Keep it from the blob store's next clean-up: the record that
+                // names it joins the keep-set only at the next periodic refresh.
+                self.transport.protect_blob(hash);
                 // Persist the normalized bytes keyed by their content hash, so a
                 // restart can re-serve them after the in-memory blob store is wiped
                 // (stopgap pending FsStore, DEFERRED.md). Best-effort: a write
@@ -105,6 +108,8 @@ impl LoopState {
         // Read the cached record synchronously, then resolve a provider (a learned
         // peer on a space where `identity` is a member).
         let record = engine.profile(&identity);
+        // A fresh open starts a new round of pulls (see `profile_pull_failed`).
+        self.avatars.pulls.remove(&identity);
         let refreshing = match self.resolve_provider(engine, &identity) {
             Some(peer) => {
                 let hint = encode_peer(&peer);
@@ -211,7 +216,8 @@ impl LoopState {
         };
         match self.transport.serve_blob(bytes).await {
             Ok(served) if served == reference.hash => {
-                tracing::info!("re-served own avatar from disk after restart");
+                self.transport.protect_blob(served);
+                tracing::info!("re-served own avatar from disk");
             }
             Ok(_) => {
                 tracing::warn!(
@@ -279,10 +285,14 @@ impl LoopState {
                 self.tasks.spawn(async move {
                     let outcome = match transport.fetch_blob(&addr, avatar.hash, avatar.size).await
                     {
-                        Ok(bytes) => Internal::AvatarFetched {
-                            hash: avatar.hash,
-                            bytes,
-                        },
+                        Ok(bytes) => {
+                            // Kept from this moment (L21).
+                            transport.protect_blob(avatar.hash);
+                            Internal::AvatarFetched {
+                                hash: avatar.hash,
+                                bytes,
+                            }
+                        }
                         Err(e) => Internal::AvatarFetchFailed {
                             hash: avatar.hash,
                             reason: e.to_string(),

@@ -572,6 +572,10 @@ pub struct Settings {
     /// (DEFERRED.md #94). Off: the app still checks, but only links to the release page.
     /// A LOCAL preference.
     pub auto_update: bool,
+    /// Detailed network logging: the log file (`logfile.rs`) also records the network
+    /// library's debug lines, with IP addresses and endpoint ids. Off by default; turned
+    /// on for a test. A LOCAL preference of this device (never synced, kept on import).
+    pub detailed_network_log: bool,
     /// Cancel the far end's voice when it leaks from our speaker into our mic, so calls
     /// work without headphones (DEFERRED.md #69). Seeded to the runner via
     /// `set_voice_processing` on start and when changed; applies to live calls at once.
@@ -756,6 +760,7 @@ impl Default for Settings {
             auto_watch_shares: true,
             show_typing: true,
             auto_update: true,
+            detailed_network_log: false,
             echo_cancellation: true,
             noise_suppression: NoiseLevel::Moderate,
             auto_gain: true,
@@ -788,10 +793,12 @@ impl Default for Settings {
 
 impl Settings {
     /// These settings as a file to move to another device: everything but this
-    /// device's read markers (they belong to the history on this device).
+    /// device's read markers (they belong to the history on this device) and its
+    /// detailed network logging (a test switch, never carried to another device).
     pub fn for_export(&self) -> Settings {
         Settings {
             last_read: BTreeMap::new(),
+            detailed_network_log: false,
             ..self.clone()
         }
     }
@@ -949,6 +956,7 @@ mod tests {
             auto_watch_shares: false,
             show_typing: false,
             auto_update: false,
+            detailed_network_log: true,
             echo_cancellation: false,
             noise_suppression: NoiseLevel::VeryHigh,
             auto_gain: false,

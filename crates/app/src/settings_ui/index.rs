@@ -250,8 +250,8 @@ pub(crate) const ENTRIES: &[Entry] = &[
         "profile-avatar",
         S::Profile,
         "Profile picture",
-        "PNG, JPEG, WebP or GIF; centre-cropped and scaled to 256 × 256, at most 256 KiB.",
-        "avatar image photo picture",
+        "Any size of PNG, JPEG, WebP or GIF (HEIC on a Mac); you frame it, then it is scaled to 256 × 256. A moving GIF keeps its first frame.",
+        "avatar image photo picture crop zoom",
     ),
     // --- Devices & sign-in ---
     e("devices-list", S::Devices, "Your devices", "", "device link linked laptop phone computer remove revoke code pair"),
@@ -447,6 +447,20 @@ pub(crate) const ENTRIES: &[Entry] = &[
         "export import backup reset defaults restore transfer json",
     ),
     e("advanced-data", S::Advanced, "Data folder", "Where this device keeps your keys, messages and files.", "folder directory path storage files"),
+    e(
+        "advanced-log",
+        S::Advanced,
+        "Log file",
+        "What Harmony did, kept on this device to help find bugs; never sent anywhere. It leaves out message text, keys, invites, relay links, passwords, IP addresses and who you talked to. At most 15 MB; files older than a week are deleted.",
+        "log logs file debug diagnostics troubleshoot bug",
+    ),
+    e(
+        "advanced-network-log",
+        S::Advanced,
+        "Detailed network logging",
+        "For testing connection problems. Adds the network library's debug lines to the log file, with IP addresses and device network ids, so the log shows which addresses were tried. Still no message text, keys, invites or passwords. Turn it off after the test.",
+        "log logs network debug connection iroh ip address detailed verbose",
+    ),
     e("advanced-bug", S::Advanced, "Report a bug", "Opens a pre-filled GitHub issue (F2). Nothing is sent until you submit it.", "bug issue feedback github"),
     // --- Updates & about ---
     e("updates-version", S::Updates, "Version", "", "about build protocol release"),
@@ -461,7 +475,7 @@ pub(crate) const ENTRIES: &[Entry] = &[
     // --- Space: overview ---
     e("space-about", S::SpaceOverview, "About", "", "name members channels summary"),
     e("space-encryption", S::SpaceOverview, "Encryption", "", "e2ee mls post-quantum security epoch keys"),
-    e("space-icon", S::SpaceOverview, "Picture", "Shown in the space list instead of the initials. PNG, JPEG, WebP or GIF; centre-cropped to a square and scaled to 256 × 256.", "icon picture image logo avatar photo"),
+    e("space-icon", S::SpaceOverview, "Picture", "Shown in the space list instead of the initials. Any size of PNG, JPEG, WebP or GIF (HEIC on a Mac); you frame it, then it is scaled to 256 × 256. A moving GIF keeps its first frame.", "icon picture image logo avatar photo crop zoom"),
     e("space-profile", S::SpaceOverview, "Profile", "Name, description, tags and an optional domain. Members see these, and so does anyone holding a live invite.", "name rename description tags topic domain dns verified"),
     // --- Space: roles ---
     e("space-owner", S::SpaceRoles, "Owner", "The owner can do everything, and is the only one who can hand the space over or delete it.", "owner ownership admin"),

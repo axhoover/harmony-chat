@@ -255,7 +255,7 @@ pub(crate) fn take_in_drop(ui: Ui, key: (SpaceId, ChannelId), files: Vec<dioxus:
                     .read_bytes()
                     .await
                     .map(|b| b.to_vec())
-                    .map_err(|e| ReadError::Io(e.to_string())),
+                    .map_err(|_| ReadError::Io(None)),
             };
             if let Some(copy) = copy {
                 crate::drop_hold::release(&copy);
@@ -263,8 +263,9 @@ pub(crate) fn take_in_drop(ui: Ui, key: (SpaceId, ChannelId), files: Vec<dioxus:
             match read {
                 Ok(bytes) => take_in(ui, key.clone(), name, bytes).await,
                 Err(ReadError::TooLarge(len)) => show_notice(ui, too_large_notice(&name, len)),
-                Err(ReadError::Io(e)) => {
-                    tracing::warn!("reading a dropped file failed: {e}");
+                Err(ReadError::Io(kind)) => {
+                    // Only the error's kind: its message can name the file.
+                    tracing::warn!(?kind, "reading a dropped file failed");
                     show_notice(ui, format!("Couldn't read “{name}”."));
                 }
             }
@@ -276,7 +277,8 @@ pub(crate) fn take_in_drop(ui: Ui, key: (SpaceId, ChannelId), files: Vec<dioxus:
 enum ReadError {
     /// Over [`MAX_FILE_BYTES`] (its size), so not read at all.
     TooLarge(u64),
-    Io(String),
+    /// A read error; only its kind is kept, since the message can name the file.
+    Io(Option<std::io::ErrorKind>),
 }
 
 /// Read a held copy of a dropped file off the UI thread, refusing one over the cap
@@ -284,15 +286,15 @@ enum ReadError {
 async fn read_held(copy: std::path::PathBuf) -> Result<Vec<u8>, ReadError> {
     let read = tokio::task::spawn_blocking(move || {
         let len = std::fs::metadata(&copy)
-            .map_err(|e| ReadError::Io(e.to_string()))?
+            .map_err(|e| ReadError::Io(Some(e.kind())))?
             .len();
         if len > MAX_FILE_BYTES {
             return Err(ReadError::TooLarge(len));
         }
-        std::fs::read(&copy).map_err(|e| ReadError::Io(e.to_string()))
+        std::fs::read(&copy).map_err(|e| ReadError::Io(Some(e.kind())))
     })
     .await;
-    read.unwrap_or_else(|e| Err(ReadError::Io(e.to_string())))
+    read.unwrap_or(Err(ReadError::Io(None)))
 }
 
 /// One pasted file as the paste listener posts it.
@@ -308,35 +310,47 @@ pub(crate) struct PastedFile {
     pub(crate) probe: bool,
 }
 
-/// The paste listener on the message box: a paste that carries FILES (a screenshot,
+/// The paste listener for the message box: a paste that carries FILES (a screenshot,
 /// a copied image or file) posts each as `{ name, data, size }` and keeps them out of
-/// the text; a plain-text paste is left alone. Installed once per message box.
+/// the text; a plain-text paste is left alone.
+///
+/// It listens on the DOCUMENT (capture phase) and acts on a paste whose target is the
+/// message box, so it works whenever the box exists: the script can run before the
+/// box is in the page, and the box can be replaced. Each run only points the one
+/// listener at its own channel to Rust (`__harmonyPasteSend`), so a message box that
+/// mounts again takes over the pastes.
 pub(crate) const PASTE_LISTENER_JS: &str = r#"
 (() => {
-  const el = document.getElementById('composer-input');
-  if (!el || el.__harmonyPaste) return;
-  el.__harmonyPaste = true;
-  el.addEventListener('paste', (e) => {
+  window.__harmonyPasteSend = (msg) => dioxus.send(msg);
+  if (window.__harmonyPaste) return;
+  window.__harmonyPaste = true;
+  document.addEventListener('paste', (e) => {
+    const t = e.target;
+    if (!t || t.id !== 'composer-input') return;
+    const send = (msg) => window.__harmonyPasteSend(msg);
     const d = e.clipboardData;
-    const files = [...((d && d.files) || [])];
+    let files = [...((d && d.files) || [])];
+    if (!files.length && d && d.items) {
+      files = [...d.items].filter((i) => i.kind === 'file').map((i) => i.getAsFile()).filter(Boolean);
+    }
     if (!files.length) {
       // Nothing readable at all (a copied picture on Linux): ask Rust to look.
-      if (d && d.types && d.types.length === 0) dioxus.send({ name: '', data: '', size: 0, probe: true });
+      if (d && d.types && d.types.length === 0) send({ name: '', data: '', size: 0, probe: true });
       return;
     }
     e.preventDefault();
     for (const f of files) {
       const name = f.name || 'pasted-image.png';
-      if (f.size > MAX_PASTE) { dioxus.send({ name, data: '', size: f.size }); continue; }
+      if (f.size > MAX_PASTE) { send({ name, data: '', size: f.size }); continue; }
       const r = new FileReader();
       r.onload = () => {
         const s = String(r.result || '');
         const i = s.indexOf(',');
-        dioxus.send({ name, data: i >= 0 ? s.slice(i + 1) : '', size: f.size });
+        send({ name, data: i >= 0 ? s.slice(i + 1) : '', size: f.size });
       };
       r.readAsDataURL(f);
     }
-  });
+  }, true);
 })();
 "#;
 
@@ -498,5 +512,25 @@ mod tests {
         assert_eq!(ok, ("shot.png".to_string(), vec![1, 2, 3]));
         assert!(paste_listener_js().contains(&MAX_PASTE_BYTES.to_string()));
         assert!(!paste_listener_js().contains("MAX_PASTE"));
+    }
+
+    /// A pasted screenshot did nothing on Windows when the script ran before the
+    /// message box was in the page (it bailed out) or the box was replaced: the
+    /// listener must sit on the document, find the box by id at paste time, and send
+    /// through the newest run's channel.
+    #[test]
+    fn a_paste_reaches_a_message_box_added_after_the_listener() {
+        let js = paste_listener_js();
+        assert!(js.contains("document.addEventListener('paste'"));
+        assert!(
+            !js.contains("getElementById"),
+            "must not look the box up at install time"
+        );
+        assert!(js.contains(&format!("t.id !== '{}'", crate::COMPOSER_INPUT_ID)));
+        assert!(js.contains("window.__harmonyPasteSend = (msg) => dioxus.send(msg);"));
+        // The channel is updated BEFORE the once-only guard returns.
+        let update = js.find("window.__harmonyPasteSend =").unwrap_or(usize::MAX);
+        let guard = js.find("if (window.__harmonyPaste) return;").unwrap_or(0);
+        assert!(update < guard);
     }
 }

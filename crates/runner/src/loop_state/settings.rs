@@ -84,7 +84,11 @@ impl LoopState {
         self.drain_events(vec![EngineEvent::PersonalSettings { entries, synced }]);
     }
 
-    async fn flush_settings<S: RunnerStore>(&mut self, engine: &mut Engine<S>, now: u64) {
+    pub(crate) async fn flush_settings<S: RunnerStore>(
+        &mut self,
+        engine: &mut Engine<S>,
+        now: u64,
+    ) {
         let notes = Self::notes_to_self(engine);
         if notes.is_empty() && engine.keystore().account().live_devices().len() < 2 {
             // Nobody to tell; the app writes them again once there is.
@@ -96,7 +100,8 @@ impl LoopState {
             .find(|(_, active)| *active)
             .map(|(id, _)| id.clone())
         else {
-            // The linked-spaces service starts the note to self; try again later.
+            // None yet: start it (nothing else may ever need one), and try again later.
+            self.start_note_to_self(engine).await;
             self.settings.flush_at = now.saturating_add(SETTINGS_FLUSH_MS);
             return;
         };
