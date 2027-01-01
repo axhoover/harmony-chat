@@ -160,7 +160,7 @@ impl Fmp4Muxer {
 /// Split an Annex-B bitstream into its NAL units (start codes stripped). Handles both
 /// 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`) start codes, and trims trailing zero
 /// stuffing from each unit.
-fn split_nals(data: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn split_nals(data: &[u8]) -> Vec<&[u8]> {
     let mut payload_starts = Vec::new();
     let mut i = 0usize;
     while i + 3 <= data.len() {
@@ -191,7 +191,7 @@ fn split_nals(data: &[u8]) -> Vec<&[u8]> {
 }
 
 /// `nal_unit_type` (low 5 bits of the first byte), or 0 for an empty slice.
-fn nal_type(nal: &[u8]) -> u8 {
+pub(crate) fn nal_type(nal: &[u8]) -> u8 {
     nal.first().map_or(0, |b| b & 0x1F)
 }
 

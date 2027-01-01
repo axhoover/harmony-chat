@@ -441,12 +441,57 @@ impl WinScreenCapture {
     /// too-old Windows) or the device/session could not be built.
     pub fn new(source: ShareSourceId, max_height: u32, fps: u32) -> Result<Self, ScreenError> {
         let target = resolve(source)?;
+        // A whole screen goes through Desktop Duplication first: unlike WGC it is told when
+        // a game takes the screen in exclusive full screen (it loses access, and a fresh
+        // duplication then shows the game), where WGC stops delivering frames. It falls back
+        // to WGC when duplication cannot start (a remote session, an old driver).
+        if let Target::Monitor(monitor) = target {
+            match Self::spawn(
+                "harmony-screen-dda",
+                source,
+                fps,
+                move |latest, stop, ended, ready| {
+                    crate::capture_dda::run(monitor, max_height, latest, stop, ended, ready);
+                },
+            ) {
+                Ok(capture) => return Ok(capture),
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "desktop duplication unavailable; capturing the screen with WGC"
+                ),
+            }
+        }
+        Self::spawn(
+            "harmony-screen-wgc",
+            source,
+            fps,
+            move |latest, stop, ended, ready| {
+                run_capture_thread(target, max_height, latest, stop, ended, ready);
+            },
+        )
+    }
+
+    /// Start a capture thread running `body`, which must report its startup result (the
+    /// output size it chose, or why it could not start) exactly once on the given sender,
+    /// then fill the latest-frame slot until the stop flag is set.
+    fn spawn(
+        name: &str,
+        source: ShareSourceId,
+        fps: u32,
+        body: impl FnOnce(
+                Arc<Mutex<Option<RawFrame>>>,
+                Arc<AtomicBool>,
+                Arc<AtomicBool>,
+                std::sync::mpsc::Sender<Result<(u32, u32), String>>,
+            ) + Send
+            + 'static,
+    ) -> Result<Self, ScreenError> {
         let latest: Arc<Mutex<Option<RawFrame>>> = Arc::new(Mutex::new(None));
         let stop = Arc::new(AtomicBool::new(false));
         let ended = Arc::new(AtomicBool::new(false));
 
-        // The worker reports whether WGC came up, and the output size it chose from the
-        // capture item's real size, so `new` can fail synchronously and size the encoder.
+        // The worker reports whether capture came up, and the output size it chose from the
+        // source's real size, so `new` can fail synchronously and size the encoder.
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(u32, u32), String>>();
 
         let latest_w = Arc::clone(&latest);
@@ -454,10 +499,8 @@ impl WinScreenCapture {
         let ended_w = Arc::clone(&ended);
         let fps = fps.max(1);
         let worker = std::thread::Builder::new()
-            .name("harmony-screen-wgc".to_string())
-            .spawn(move || {
-                run_capture_thread(target, max_height, latest_w, stop_w, ended_w, ready_tx);
-            })
+            .name(name.to_string())
+            .spawn(move || body(latest_w, stop_w, ended_w, ready_tx))
             .map_err(|e| ScreenError::Capture(format!("spawn capture thread: {e}")))?;
 
         // Wait for the worker's startup result. If the worker panicked before reporting, the
@@ -469,6 +512,7 @@ impl WinScreenCapture {
                     width,
                     height,
                     fps,
+                    method = name,
                     "windows screen capture started"
                 );
                 Ok(Self {
@@ -941,7 +985,7 @@ impl FrameHandler {
 /// `data` must point to at least `stride * src_h` readable bytes (the D3D11 staging mapping
 /// guarantees this for `RowPitch`/`Height`). The caller passes `mapped.pData`/`RowPitch` and
 /// the texture's own `src_w`/`src_h`.
-fn tight_bgra_from_mapped(
+pub(crate) fn tight_bgra_from_mapped(
     data: *const u8,
     stride: usize,
     src_w: u32,
@@ -1011,7 +1055,7 @@ fn wrap_as_winrt_device(device: &ID3D11Device) -> Result<IDirect3DDevice, Screen
 /// source row. Always returns a tight `dst_w*dst_h*4` buffer (a missing source row — which
 /// cannot happen for a well-formed tight buffer — is zero-filled rather than truncating the
 /// output, so the frame never ends up short and silently dropped).
-fn crop_bgra(src: &[u8], src_w: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+pub(crate) fn crop_bgra(src: &[u8], src_w: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
     let src_stride = src_w as usize * 4;
     let dst_stride = dst_w as usize * 4;
     let mut out = vec![0u8; dst_stride * dst_h as usize];
@@ -1043,7 +1087,13 @@ fn crop_bgra(src: &[u8], src_w: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
 /// clamp keeps it total either way. Both dst
 /// dims must be non-zero (the caller's target dims always are). Returns a tight
 /// `dst_w*dst_h*4` BGRA buffer.
-fn downscale_bgra(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Vec<u8> {
+pub(crate) fn downscale_bgra(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
     let src_stride = src_w as usize * 4;
     let dst_stride = dst_w as usize * 4;
     let mut out = vec![0u8; dst_stride * dst_h as usize];

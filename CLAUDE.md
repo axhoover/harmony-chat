@@ -111,18 +111,25 @@ Media plane (SEPARATE from and PARALLEL to the message plane):
                   keyframe carries the init `ftyp+moov+moof+mdat`; a P-frame is a `moof+mdat`
                   fragment), shipped on `CALL_SCREEN_TRACK` via the existing `send_media` with the
                   encoder's REAL per-frame `keyframe` bit. The encoder backend is the `H264Encode`
-                  TRAIT: macOS picks the VideoToolbox HARDWARE encoder (`encode_vt`, the crate's
-                  ONE `unsafe`/FFI island — scoped `#[allow(unsafe_code)]`; VideoToolbox is C, so
-                  no libswift rpath) when it initializes, else the software openh264 `H264Encoder`
-                  (the only backend off macOS); BOTH emit identical Annex-B (SPS+PPS inline before
-                  each IDR) so the muxer is backend-agnostic. Default is 1080p / 30 fps / ~4.5 Mbps.
+                  TRAIT: macOS picks the VideoToolbox HARDWARE encoder (`encode_vt`, scoped
+                  `#[allow(unsafe_code)]`; VideoToolbox is C, so no libswift rpath) and Windows a
+                  Media Foundation HARDWARE encoder transform (`encode_mf`: NVENC / AMF / Quick Sync
+                  through the driver, BGRA→NV12 in `nv12.rs`, all COM on one owned thread, async
+                  MFT events with a 500 ms deadline) when one opens, else the software openh264
+                  `H264Encoder` (the only backend on Linux); a hardware encoder that FAILS
+                  mid-share is replaced by openh264 for the rest of the share
+                  (`ScreenEncoder::fall_back_to_software`). All emit identical Annex-B (SPS+PPS
+                  inline before each IDR) so the muxer is backend-agnostic. Default is
+                  "Original" (the source's own size, ≤ 3840x2160) / 30 fps, bitrate from pixel rate.
                   The codec + muxer are cross-platform; CAPTURE runs on macOS (`ScreenCaptureKit`,
                   `capture_mac.rs`) AND Windows (Windows.Graphics.Capture / WGC, `capture_win.rs` —
                   the crate's SECOND `unsafe`/FFI island for the D3D11 staging-texture copy/Map +
                   WinRT↔D3D11 interop, scoped `#[allow(unsafe_code)]`, audited blocks). Windows
                   capture has NO permission prompt (unlike macOS TCC), captures any monitor or one
-                  window (the share picker, #86a), uses the SOFTWARE openh264
-                  encoder, runs on a dedicated WinRT-apartment thread, and shares the
+                  window (the share picker, #86a); a whole MONITOR is captured through DXGI
+                  Desktop Duplication (`capture_dda.rs`, recreated on `DXGI_ERROR_ACCESS_LOST`,
+                  so it follows a game into EXCLUSIVE full screen, which WGC cannot; the pointer
+                  is drawn in by the pure `pointer.rs`), with WGC as its fallback; runs on a dedicated WinRT-apartment thread, and shares the
                   `target_dimensions`/`even` helpers (now in `scale.rs`). Linux capture (PipeWire)
                   stays deferred. The receiver renders via a native `<video>` + Media Source
                   Extensions (the WEBVIEW decodes H.264; nothing in Rust does), so a non-capturing
@@ -236,8 +243,9 @@ All wire protocol and cores are OS-agnostic; only the impure shell (`app`, `runn
   screen-share checklist below (the webview MSE rendering of deltas cannot be CI-verified).
 - **Windows — CI-built; real audio + screen share human-tested via the Part D checklist below.**
   cpal→WASAPI (shared-mode default is f32, covered by `media-cpal/src/convert.rs`). Screen-share
-  capture is Windows.Graphics.Capture / WGC (`capture_win.rs`, entire primary display, software
-  openh264 encode) — the Share control now shows on Windows; the live WGC path is hand-tested
+  capture is DXGI Desktop Duplication for a monitor and Windows.Graphics.Capture / WGC for a window
+  (`capture_dda.rs` / `capture_win.rs`), encoded by a Media Foundation hardware encoder when one
+  opens (software openh264 otherwise) — the Share control shows on Windows; the live WGC path is hand-tested
   (CI has no display). No build blockers known.
 - **iPhone (iOS) — trial, CI-checked only (docs/ios.md).** The same app built with `dx serve
   --platform ios --device` from a Mac with a free Apple account; no wire, engine or store
@@ -406,7 +414,13 @@ MUST run this). Mirrors the macOS checklist; the Windows-specific deltas:**
 1. **No permission prompt:** unlike macOS TCC, WGC has NO screen-recording gate — the FIRST press of
    **Share screen** starts flowing frames immediately (no relaunch). If a yellow capture border appears,
    that is Windows' WGC indicator; we disable it best-effort (`SetIsBorderRequired(false)`), but an
-   older Windows build may still show it (acceptable).
+   older Windows build may still show it (acceptable). A whole-monitor share uses Desktop
+   Duplication, which shows no border.
+1b. **Hardware encoder + exclusive full screen:** the log names the encoder ("screen encode: Media
+   Foundation HW", with the driver's encoder name); a busy game shared at Original size stays near
+   30 fps. Share the whole monitor, then put a game into EXCLUSIVE full screen and back: the
+   watcher's picture follows the game (at most a short freeze while Windows switches modes), never a
+   black or frozen tile.
 2. **Originate from Windows:** two instances in one channel + call → on the Windows instance press
    Share → the picker lists every monitor + app window (with thumbnails); share a monitor, then one
    window (same expectations as macOS item 2, including the auto-stop on close). The watcher's
@@ -1441,9 +1455,10 @@ MUST preserve:
   `ftyp+moov+moof+mdat`; a P-frame is a `moof+mdat` fragment — a hand-rolled muxer), and shipped
   on `CALL_SCREEN_TRACK` via the same `send_media` path voice uses, carrying the encoder's REAL
   per-frame `keyframe` flag. **The encoder backend is the `H264Encode` TRAIT: macOS prefers the
-  VideoToolbox HARDWARE encoder (`encode_vt`), falling back to software openh264; BOTH emit the same
-  Annex-B (SPS+PPS inline before each IDR) so the muxer is backend-agnostic.** Default is 1080p / 30
-  fps / ~4.5 Mbps. Two things make inter-frame safe: (a) the PERIODIC IDR (≤ ~2 s) is the
+  VideoToolbox HARDWARE encoder (`encode_vt`), Windows a Media Foundation hardware encoder
+  (`encode_mf`), falling back to software openh264 (also mid-share, if the hardware one fails); ALL
+  emit the same Annex-B (SPS+PPS inline before each IDR) so the muxer is backend-agnostic.** Default
+  is Original size / 30 fps (bitrate from pixel rate, ~4.5 Mbps at 1080p30). Two things make inter-frame safe: (a) the PERIODIC IDR (≤ ~2 s) is the
   loss-/join-RECOVERY mechanism — a receiver that lost a reference or joined mid-GOP re-syncs at the
   next IDR (NO keyframe-on-request feedback channel this milestone); (b) media-core delivers screen
   frames IN ORDER (`ScreenReceiver`): completed frames release in ascending `frame_seq`, and a gap

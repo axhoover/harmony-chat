@@ -13,10 +13,7 @@ publish.workspace = true
 # (it skips the x86 asm), so it builds clean on the CI matrix without extra toolchain.
 openh264 = "=0.9.3"
 thiserror.workspace = true
-
-# Logging is only emitted by the capture backends and the macOS encoder selection, so the
-# dependency is scoped to the OSes that compile them (it is unused on Linux).
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+# Logging: the capture backends, the encoder selection and the hardware-to-software fallback.
 tracing.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -51,6 +48,7 @@ screencapturekit = { version = "=7.0.1", features = ["macos_14_0"] }
 # already resolved in Cargo.lock so adding our WGC features only UNIONS onto that node — it
 # never splits the tree. Only the WGC + D3D11/DXGI + monitor-handle features the capture
 # backend touches are enabled. macOS-style: capture is MANUAL-tested (no display in CI).
+# Media Foundation + COM/Variant: the hardware H.264 encoder (`encode_mf.rs`).
 windows = { version = "=0.62.2", features = [
     "Foundation",
     "Graphics",
@@ -64,7 +62,11 @@ windows = { version = "=0.62.2", features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
     "Win32_Storage_Xps",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
     "Win32_System_Threading",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",

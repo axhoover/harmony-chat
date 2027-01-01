@@ -22,14 +22,21 @@ pub struct EncodedSegment {
 
 /// Owns the H.264 encoder backend + fMP4 muxer for one screen-share session at a fixed
 /// resolution. The encoder is a [`H264Encode`] trait object so the muxer + the rest of the
-/// pipeline are backend-agnostic: on macOS the hardware [`crate::VideoToolboxEncoder`] is
-/// selected when available (software OpenH264 otherwise), elsewhere always OpenH264.
+/// pipeline are backend-agnostic: the HARDWARE encoder is selected when available
+/// ([`crate::VideoToolboxEncoder`] on macOS, Media Foundation on Windows), software OpenH264
+/// otherwise. A hardware encoder that fails mid-share is replaced by the software one for
+/// the rest of the share (a driver reset, a GPU taken by a game), never ending the share.
 pub struct ScreenEncoder {
     encoder: Box<dyn H264Encode>,
     muxer: Fmp4Muxer,
     /// The frame size the encoder and muxer are built for.
     width: u32,
     height: u32,
+    /// The current backend is a hardware one (so a failure falls back to software).
+    hardware: bool,
+    /// A hardware encoder failed in this share: use software from now on, also after a
+    /// size change.
+    software_only: bool,
 }
 
 impl ScreenEncoder {
@@ -39,12 +46,37 @@ impl ScreenEncoder {
     /// the software [`H264Encoder`] (OpenH264); always OpenH264 on other platforms. Both
     /// emit the SAME Annex-B contract, so the muxer is built identically regardless.
     pub fn new(width: u32, height: u32, cfg: EncodeConfig) -> Result<Self, ScreenError> {
-        Ok(Self {
-            encoder: select_encoder(width, height, cfg)?,
+        let (encoder, hardware) = select_encoder(width, height, cfg)?;
+        Ok(Self::with_encoder(encoder, hardware, width, height, cfg))
+    }
+
+    fn with_encoder(
+        encoder: Box<dyn H264Encode>,
+        hardware: bool,
+        width: u32,
+        height: u32,
+        cfg: EncodeConfig,
+    ) -> Self {
+        Self {
+            encoder,
             muxer: Fmp4Muxer::new(width, height, cfg.fps),
             width,
             height,
-        })
+            hardware,
+            software_only: false,
+        }
+    }
+
+    /// Replace the encoder with software OpenH264 at the same size and settings, with a
+    /// new muxer: the software stream opens on an IDR whose init the viewer takes as a new
+    /// stream.
+    fn fall_back_to_software(&mut self) -> Result<(), ScreenError> {
+        let cfg = self.encoder.config();
+        self.encoder = Box::new(H264Encoder::new(cfg)?);
+        self.muxer = Fmp4Muxer::new(self.width, self.height, cfg.fps);
+        self.hardware = false;
+        self.software_only = true;
+        Ok(())
     }
 
     /// The frame size the stream is currently encoded at.
@@ -81,9 +113,28 @@ impl ScreenEncoder {
         // which the viewer appends as a new init (`SCREEN_MANAGER_JS`).
         if (frame.width, frame.height) != (self.width, self.height) {
             let cfg = self.encoder.config();
-            *self = Self::new(frame.width, frame.height, cfg)?;
+            if self.software_only {
+                *self = Self::with_encoder(
+                    Box::new(H264Encoder::new(cfg)?),
+                    false,
+                    frame.width,
+                    frame.height,
+                    cfg,
+                );
+                self.software_only = true;
+            } else {
+                *self = Self::new(frame.width, frame.height, cfg)?;
+            }
         }
-        let encoded = self.encoder.encode(frame)?;
+        let encoded = match self.encoder.encode(frame) {
+            Ok(encoded) => encoded,
+            Err(e) if self.hardware => {
+                tracing::warn!(error = %e, "screen encode: hardware encoder failed, using software openh264");
+                self.fall_back_to_software()?;
+                self.encoder.encode(frame)?
+            }
+            Err(e) => return Err(e),
+        };
         if encoded.annexb.is_empty() {
             return Ok(None);
         }
@@ -95,16 +146,15 @@ impl ScreenEncoder {
     }
 }
 
+/// An encoder backend and whether it is a hardware one.
+type Backend = (Box<dyn H264Encode>, bool);
+
 /// Pick the encoder backend for a share. On macOS prefer the VideoToolbox HARDWARE encoder;
 /// if it cannot be created (older OS / no encoder available / a dimension VT rejects) fall
 /// back to the software OpenH264 [`H264Encoder`]. Off macOS always OpenH264. The chosen
 /// backend is logged so the live-check can confirm which path is active.
 #[cfg(target_os = "macos")]
-fn select_encoder(
-    width: u32,
-    height: u32,
-    cfg: EncodeConfig,
-) -> Result<Box<dyn H264Encode>, ScreenError> {
+fn select_encoder(width: u32, height: u32, cfg: EncodeConfig) -> Result<Backend, ScreenError> {
     match crate::encode_vt::VideoToolboxEncoder::new(width, height, cfg) {
         Ok(enc) => {
             tracing::info!(
@@ -113,27 +163,38 @@ fn select_encoder(
                 fps = cfg.fps,
                 "screen encode: VideoToolbox HW"
             );
-            Ok(Box::new(enc))
+            Ok((Box::new(enc), true))
         }
         Err(e) => {
             tracing::warn!(
                 error = %e,
                 "screen encode: software openh264 (VideoToolbox unavailable)"
             );
-            Ok(Box::new(H264Encoder::new(cfg)?))
+            Ok((Box::new(H264Encoder::new(cfg)?), false))
         }
     }
 }
 
-/// Off macOS the only backend is software OpenH264 (Windows/Linux HW — Media Foundation /
-/// VAAPI — is the next step; DEFERRED.md).
-#[cfg(not(target_os = "macos"))]
-fn select_encoder(
-    _width: u32,
-    _height: u32,
-    cfg: EncodeConfig,
-) -> Result<Box<dyn H264Encode>, ScreenError> {
-    Ok(Box::new(H264Encoder::new(cfg)?))
+/// On Windows prefer a Media Foundation HARDWARE encoder (NVENC / AMF / Quick Sync through
+/// the driver's MFT), falling back to software OpenH264 when none opens.
+#[cfg(target_os = "windows")]
+fn select_encoder(width: u32, height: u32, cfg: EncodeConfig) -> Result<Backend, ScreenError> {
+    match crate::encode_mf::MfEncoder::new(width, height, cfg) {
+        Ok(enc) => Ok((Box::new(enc), true)),
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "screen encode: software openh264 (no Media Foundation hardware encoder)"
+            );
+            Ok((Box::new(H264Encoder::new(cfg)?), false))
+        }
+    }
+}
+
+/// On Linux the only backend is software OpenH264 (VAAPI is deferred; DEFERRED.md).
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn select_encoder(_width: u32, _height: u32, cfg: EncodeConfig) -> Result<Backend, ScreenError> {
+    Ok((Box::new(H264Encoder::new(cfg)?), false))
 }
 
 #[cfg(test)]
@@ -203,6 +264,48 @@ mod tests {
             decodes_gop_chain(&segments),
             "the keyframe + P-frame chain decodes on one fed decoder"
         );
+    }
+
+    /// A hardware encoder that fails mid-share (driver reset, GPU lost to a game).
+    struct FailingHardware(EncodeConfig);
+
+    impl H264Encode for FailingHardware {
+        fn config(&self) -> EncodeConfig {
+            self.0
+        }
+        fn force_keyframe(&mut self) -> Result<(), ScreenError> {
+            Ok(())
+        }
+        fn set_bitrate(&mut self, _bitrate_bps: u32) -> Result<(), ScreenError> {
+            Ok(())
+        }
+        fn encode(&mut self, _frame: &RawFrame) -> Result<crate::EncodedFrame, ScreenError> {
+            Err(ScreenError::Encode("device lost".into()))
+        }
+    }
+
+    /// When the hardware encoder fails, the share goes on with software: the same frame
+    /// comes out as a keyframe (a fresh stream), and so do later frames, also after a
+    /// resize (the failed hardware encoder is not tried again in this share).
+    #[test]
+    fn a_share_keeps_going_when_the_hardware_encoder_fails() {
+        let cfg = EncodeConfig::default();
+        let mut enc =
+            ScreenEncoder::with_encoder(Box::new(FailingHardware(cfg)), true, 320, 240, cfg);
+        let mut cap = SyntheticScreenCapture::new(320, 240).expect("source");
+        let first = enc
+            .encode_frame(&cap.next_frame().expect("frame"))
+            .expect("software takes over")
+            .expect("a segment");
+        assert!(first.keyframe, "the software stream opens on a keyframe");
+        assert!(enc
+            .encode_frame(&cap.next_frame().expect("frame"))
+            .expect("encode")
+            .is_some());
+        let mut bigger = SyntheticScreenCapture::new(480, 320).expect("source");
+        enc.encode_frame(&bigger.next_frame().expect("frame"))
+            .expect("encode after resize");
+        assert!(enc.software_only && !enc.hardware);
     }
 
     /// A source that changes size mid-share (a resized window) restarts the stream at the
