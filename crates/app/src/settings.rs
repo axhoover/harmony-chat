@@ -23,7 +23,10 @@ pub const DEFAULT_SCREEN_HEIGHT: u32 = 1080;
 /// Default screen-share frame rate (30 fps) — see [`Settings::screen_fps`].
 pub const DEFAULT_SCREEN_FPS: u32 = 30;
 /// The capture-height options the screen-share quality picker offers (px; `(value, label)`).
-pub const SCREEN_HEIGHT_OPTIONS: &[(u32, &str)] = &[(720, "720p"), (1080, "1080p")];
+/// `0` is "Original": the shared screen or window at its own resolution (up to 3840x2160),
+/// whatever its shape.
+pub const SCREEN_HEIGHT_OPTIONS: &[(u32, &str)] =
+    &[(720, "720p"), (1080, "1080p"), (0, "Original")];
 /// The frame-rate options the screen-share quality picker offers (`(value, label)`).
 pub const SCREEN_FPS_OPTIONS: &[(u32, &str)] = &[(30, "30 fps"), (60, "60 fps")];
 
@@ -548,8 +551,8 @@ pub struct Settings {
     /// Private channels (their space id, hex) this device LEFT or declined, so an
     /// old invitation to one is not acted on again. Local, never on the wire.
     pub private_left: std::collections::BTreeSet<String>,
-    /// Screen-share capture height in pixels (`720` or `1080`; width follows the display
-    /// aspect). Seeds the runner's [`harmony_runner::ScreenQuality`] via `set_screen_quality`
+    /// Screen-share capture height in pixels (`720` or `1080`, or `0` for the source's own
+    /// resolution; width follows the source's aspect). Seeds the runner's [`harmony_runner::ScreenQuality`] via `set_screen_quality`
     /// on start + when changed; applies to the NEXT share. A LOCAL preference, never on the
     /// wire.
     pub screen_max_height: u32,

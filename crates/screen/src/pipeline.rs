@@ -27,6 +27,9 @@ pub struct EncodedSegment {
 pub struct ScreenEncoder {
     encoder: Box<dyn H264Encode>,
     muxer: Fmp4Muxer,
+    /// The frame size the encoder and muxer are built for.
+    width: u32,
+    height: u32,
 }
 
 impl ScreenEncoder {
@@ -39,7 +42,14 @@ impl ScreenEncoder {
         Ok(Self {
             encoder: select_encoder(width, height, cfg)?,
             muxer: Fmp4Muxer::new(width, height, cfg.fps),
+            width,
+            height,
         })
+    }
+
+    /// The frame size the stream is currently encoded at.
+    pub fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
     }
 
     /// Make the next encoded frame a keyframe (a new viewer starts at once).
@@ -65,6 +75,14 @@ impl ScreenEncoder {
         &mut self,
         frame: &RawFrame,
     ) -> Result<Option<EncodedSegment>, ScreenError> {
+        // The source changed size (a shared window was resized): restart the stream at the
+        // new size instead of stretching the picture into the old one. The new encoder
+        // opens on an IDR and the new muxer puts the new size in that keyframe's init,
+        // which the viewer appends as a new init (`SCREEN_MANAGER_JS`).
+        if (frame.width, frame.height) != (self.width, self.height) {
+            let cfg = self.encoder.config();
+            *self = Self::new(frame.width, frame.height, cfg)?;
+        }
         let encoded = self.encoder.encode(frame)?;
         if encoded.annexb.is_empty() {
             return Ok(None);
@@ -185,6 +203,41 @@ mod tests {
             decodes_gop_chain(&segments),
             "the keyframe + P-frame chain decodes on one fed decoder"
         );
+    }
+
+    /// A source that changes size mid-share (a resized window) restarts the stream at the
+    /// new size: the next segment is a keyframe whose init names the new size, then deltas.
+    #[test]
+    fn a_resized_source_restarts_the_stream_at_its_new_size() {
+        let mut enc = ScreenEncoder::new(160, 120, EncodeConfig::default()).expect("encoder");
+        let mut small = SyntheticScreenCapture::new(160, 120).expect("source");
+        let mut wide = SyntheticScreenCapture::new(320, 120).expect("source");
+        let mut segments = Vec::new();
+        for _ in 0..3 {
+            segments.extend(
+                enc.encode_frame(&small.next_frame().expect("frame"))
+                    .expect("encode"),
+            );
+        }
+        for _ in 0..3 {
+            segments.extend(
+                enc.encode_frame(&wide.next_frame().expect("frame"))
+                    .expect("encode"),
+            );
+        }
+        assert_eq!(enc.dimensions(), (320, 120));
+        let flags: Vec<bool> = segments.iter().map(|s| s.keyframe).collect();
+        assert_eq!(flags, vec![true, false, false, true, false, false]);
+        let tkhd_size = |seg: &EncodedSegment| {
+            let tkhd = find_box(&seg.bytes, b"tkhd").expect("tkhd in a keyframe");
+            // tkhd v0 ends with width and height as 16.16 fixed point.
+            let n = tkhd.len();
+            let w = u32::from_be_bytes([tkhd[n - 8], tkhd[n - 7], tkhd[n - 6], tkhd[n - 5]]) >> 16;
+            let h = u32::from_be_bytes([tkhd[n - 4], tkhd[n - 3], tkhd[n - 2], tkhd[n - 1]]) >> 16;
+            (w, h)
+        };
+        assert_eq!(tkhd_size(&segments[0]), (160, 120));
+        assert_eq!(tkhd_size(&segments[3]), (320, 120));
     }
 
     /// Decode a full GOP on ONE decoder: SPS/PPS (from the keyframe's `avcC`) + the keyframe

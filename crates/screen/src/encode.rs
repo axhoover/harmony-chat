@@ -133,7 +133,15 @@ impl H264Encoder {
             // Constrained Baseline keeps the decoder requirements minimal; the gate-zero
             // spike confirmed WKWebView decodes `avc1.42*` (and higher) via MSE.
             .profile(Profile::Baseline)
-            .level(Level::Level_4_0)
+            // Level 5.1 covers every frame the capture sends (up to 3840x2160, see
+            // `scale::MAX_LONG_SIDE`); 4.0 stopped at about 2048x1024.
+            .level(Level::Level_5_1)
+            // Never DROP a frame to hold the bitrate: with frame skipping on, fast motion
+            // (a game, a video) made rate control throw most frames away (in a test, 33 of
+            // 40), so the share fell to a few frames per second. Without it a busy frame is
+            // coded coarser instead, and the adaptive bitrate loop answers a link that
+            // cannot keep up.
+            .skip_frames(false)
             // Repeat SPS/PPS with each IDR (constant ids) so the init segment can always
             // be (re)built from ANY keyframe's parameter sets — the loss-/join-recovery
             // path: every periodic IDR re-emits the SPS/PPS the muxer needs to re-init.
@@ -282,6 +290,35 @@ mod tests {
             (period - 1..=period + 1).contains(&second),
             "IDR period ≈ 2*fps: {kf_idx:?}"
         );
+    }
+
+    /// A frame of fast, detailed motion: every pixel changes from one frame to the next.
+    fn busy_frame(w: u32, h: u32, t: u32) -> RawFrame {
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        let mut seed = t.wrapping_mul(2_654_435_761).wrapping_add(1);
+        for px in data.chunks_mut(4) {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            px[0] = (seed >> 24) as u8;
+            px[1] = (seed >> 16) as u8;
+            px[2] = (seed >> 8) as u8;
+            px[3] = 255;
+        }
+        RawFrame::new(w, h, PixelFormat::Bgra, data).expect("frame")
+    }
+
+    /// Alex's game share (2026-12-29) fell to a few frames per second: under fast motion
+    /// rate control SKIPPED most frames. Every frame must come out, however busy.
+    #[test]
+    fn a_busy_share_keeps_every_frame() {
+        let cfg = EncodeConfig {
+            fps: 30,
+            bitrate_bps: 1_500_000,
+        };
+        let mut enc = H264Encoder::new(cfg).expect("encoder");
+        for t in 0..30 {
+            let e = enc.encode(&busy_frame(320, 240, t)).expect("encode");
+            assert!(!e.annexb.is_empty(), "frame {t} was skipped");
+        }
     }
 
     /// A forced keyframe lands on the very next frame, mid-GOP; a bitrate change keeps

@@ -365,12 +365,14 @@ P-frames, so a human MUST run this):**
    within a second or two; macOS 13 shows placeholders). Pick the screen, or one window, and press
    Share (or double-click a card). Closing the picker with Cancel starts nothing. With a window
    shared, the watcher sees ONLY that window (move another window over it: the watcher still sees
-   the shared one); resize it and the picture follows (scaled to fit); close it and the share ENDS
+   the shared one); resize it and the picture follows at the window's NEW shape (never stretched:
+   on Windows the stream restarts at the new size); close it and the share ENDS
    by itself (A's button flips back with a notice; B's tile reverts).
    A's OWN tile shows a self-PREVIEW of what it's sharing; on B's call view A's tile switches from
    avatar to a live `<video>` within ~1 s, ~12 fps. **Inter-frame (M2): the video must render
-   SMOOTHLY with deltas — no per-frame flash/backtrack** (the JS appends the init once and the
-   P-frame fragments thereafter; re-init-per-frame would flash).
+   SMOOTHLY with deltas — no per-frame flash/backtrack and no smear that clears at the next
+   keyframe** (the JS appends every segment in order, one at a time, and the init only when it
+   changes; re-init-per-frame would flash, a dropped or reordered P-frame smears).
 3. **Mid-call joiner re-sync (M2):** with A already sharing, have B JOIN the call (or A start sharing
    while B watches) → B's `<video>` must start within **≤ ~2 s** (it waits for A's next periodic IDR;
    a P-frame seen before the first keyframe is undecodable and is held/skipped, not rendered garbled).
@@ -1457,8 +1459,11 @@ MUST preserve:
   inbound screen-track `MediaFrame` becomes a runner-emitted `EngineEvent::ScreenFrame` (the heavy
   bytes move ONCE; the engine never interprets them). The GUI feeds those segments to a per-sender
   `<video>` in `Participant`'s media slot via a `harmony-screen` custom protocol + a JS Media Source
-  manager in `mode="sequence"` that appends the init once (detected structurally from a keyframe
-  segment) and the media thereafter — the WEBVIEW decodes H.264; nothing in Rust does. Capture runs
+  manager in `mode="sequence"` that appends every segment STRICTLY in order, one append at a
+  time (fetches overlap; a lost one makes it wait for the next keyframe, never append past a
+  gap), and the init (detected structurally from a keyframe segment) only when it CHANGES —
+  the WEBVIEW decodes H.264; nothing in Rust does. `screen_manager_test.js` runs it under Node
+  against a fake SourceBuffer (`screen::tests`). Capture runs
   on macOS (ScreenCaptureKit) AND Windows (WGC, `capture_win.rs`, software openh264); the Share
   control shows where capture is supported (`SCREEN_SHARE_SUPPORTED` =
   macOS||Windows) and hides on Linux. The cross-platform `<video>` path means a non-capturing peer
@@ -1477,9 +1482,16 @@ MUST preserve:
   started with `spawn_forever`, NEVER a task of the picker's scope (closing the modal would cancel
   it — the footgun that sank the first picker). A source that ENDS by itself
   (`ScreenCapture::ended`: the window closed, the display unplugged) makes the worker send an end
-  marker; the runner stops the share and emits the LOCAL `EngineEvent::ScreenShareEnded`. A window
-  resized mid-share is scaled to the fixed output size (Windows recreates the frame pool at the new
-  size). Separate-OS-window pop-out and desktop-audio capture stay deferred (DEFERRED.md #85/#86).
+  marker; the runner stops the share and emits the LOCAL `EngineEvent::ScreenShareEnded`. A frame
+  of a new size (a window resized mid-share; Windows recreates the frame pool at the new size and
+  sizes each frame from its content) restarts the stream at that size (`ScreenEncoder::encode_frame`
+  rebuilds encoder + muxer; the next keyframe's init names the new size), so nothing is stretched;
+  macOS keeps its configured size and ScreenCaptureKit letterboxes. Settings → Screen-share
+  resolution "Original" (`max_height` 0) sends the source's own size, capped to OpenH264's
+  3840x2160 (`scale::target_dimensions`). OpenH264 never skips frames (`skip_frames(false)`:
+  motion used to drop most of them), and the worker re-sends the last frame after
+  `SCREEN_REPEAT_AFTER` (1 s) without a new one (a still screen, or a game in EXCLUSIVE full
+  screen, which WGC cannot capture), so watchers never time a live share out. Separate-OS-window pop-out and desktop-audio capture stay deferred (DEFERRED.md #85/#86).
 
 ## Commit-conflict resolver (`harmony-relay`)
 Only COMMITS conflict (add_member / remove_member / self_update each advance the
