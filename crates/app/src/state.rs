@@ -516,7 +516,7 @@ pub(crate) struct Ui {
     /// the Share button; the picker clears it on Cancel or once a source is chosen.
     pub(crate) share_picker: Signal<Option<SpaceId>>,
     /// Per-space SET of identities currently screen-sharing (rendering a `<video>` tile).
-    /// READ by [`CallView`]; written ONLY when the set changes (a sharer added on its first
+    /// READ by the call stage ([`crate::stage`]); written ONLY when the set changes (a sharer added on its first
     /// frame, removed by the idle prune / roster removal). Kept separate from the per-frame
     /// timestamps below so an inbound frame (~12/s) does NOT re-render the call view.
     pub(crate) screen_sharers: Signal<HashMap<SpaceId, HashSet<IdentityId>>>,
@@ -536,17 +536,26 @@ pub(crate) struct Ui {
     pub(crate) watch_choice: Signal<HashMap<(SpaceId, IdentityId), bool>>,
     /// Per space, who watches OUR share (from `EngineEvent::ShareWatchers`).
     pub(crate) share_watchers: Signal<HashMap<SpaceId, Vec<IdentityId>>>,
-    /// The (space, sharer) currently EXPANDED into the theater view (milestone
-    /// screen-share): one share blown up large with the other participant tiles hidden
-    /// (Discord-style — when watching a screen you don't need the other faces). `None` =
-    /// the normal grid. Double-clicking the video goes true OS fullscreen (handled in JS);
-    /// this is the in-app expand. Cleared on end-call / leave / the sharer stopping.
+    /// The (space, sharer) the person put in FOCUS on the call stage ([`crate::stage`]) by
+    /// clicking its tile: that share fills the stage with the other participants in a
+    /// strip below. `None` = the stage picks the first share it can show. Cleared on
+    /// end-call / leave / the sharer stopping.
     pub(crate) focused_share: Signal<Option<(SpaceId, IdentityId)>>,
-    /// The sharer whose `<video>` is shown FULLSCREEN (milestone screen-share). `Some` ->
-    /// that tile's video is lifted to a full-window CSS overlay AND the OS window goes
-    /// fullscreen (we drive fullscreen ourselves — WKWebView blocks the JS Fullscreen API).
-    /// Cleared by the close button / double-click / Esc / the sharer stopping.
+    /// The sharer whose share is shown FULL SCREEN: the whole call stage covers the
+    /// window AND the OS window goes fullscreen (we drive fullscreen ourselves; WKWebView
+    /// blocks the JS Fullscreen API). Cleared by Exit full screen / Esc / the sharer stopping.
     pub(crate) fullscreen_share: Signal<Option<IdentityId>>,
+    /// The call stage shows the GRID even while a share could be focused (the person
+    /// pressed the grid layout). Session-only.
+    pub(crate) stage_grid: Signal<bool>,
+    /// The strip of other participants under a focused share is hidden. Session-only.
+    pub(crate) stage_strip_hidden: Signal<bool>,
+    /// The share whose mini player the person closed (it stays closed until another
+    /// share is in focus or they go back to the call).
+    pub(crate) pip_closed: Signal<Option<IdentityId>>,
+    /// Where the chat beside the stage was last read: (space, voice channel, newest post
+    /// time then). The closed chat's badge counts posts since. `None` while it is open.
+    pub(crate) stage_chat_seen: Signal<Option<(SpaceId, ChannelId, u64)>>,
     /// How many of the selected space's newest messages the feed renders (the
     /// feed window). Starts at [`crate::FEED_WINDOW_MESSAGES`], grows a page per
     /// "Show older messages", and resets when a space is selected.

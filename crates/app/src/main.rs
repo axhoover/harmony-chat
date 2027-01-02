@@ -273,6 +273,7 @@ mod roles_ui;
 mod screen;
 mod share_picker;
 mod space_admin;
+mod stage;
 mod state;
 #[cfg(target_os = "linux")]
 mod video_stream;
@@ -378,6 +379,10 @@ fn App() -> Element {
         share_watchers: use_signal(HashMap::new),
         focused_share: use_signal(|| None),
         fullscreen_share: use_signal(|| None),
+        stage_grid: use_signal(|| false),
+        stage_strip_hidden: use_signal(|| false),
+        pip_closed: use_signal(|| None),
+        stage_chat_seen: use_signal(|| None),
         feed_window: use_signal(|| FEED_WINDOW_MESSAGES),
         new_since: use_signal(|| None),
         status_popover: use_signal(|| false),
@@ -2588,17 +2593,31 @@ fn Shell() -> Element {
     if thread_here && members_pane == layout::PaneState::Compact {
         members_pane = layout::PaneState::Width(ui.settings.read().members_pane_width);
     }
-    let shell_style = format!(
-        "--pane-w: {}px; --members-w: {}px",
-        pane.px(),
+    // Looking at the voice channel of our call: the call's stage takes the main area,
+    // and the channel's chat (closed by default) takes the members column.
+    let on_stage = stage::on_stage(ui);
+    let stage_chat = layout::current(ui, *pane_drag.read(), layout::PaneSide::StageChat);
+    let right_px = if on_stage {
+        match stage_chat {
+            layout::PaneState::Compact => 0,
+            layout::PaneState::Width(_) => stage_chat.px(),
+        }
+    } else {
         members_pane.px()
-    );
+    };
+    let shell_style = format!("--pane-w: {}px; --members-w: {}px", pane.px(), right_px);
     let mut shell_class = String::from("shell");
     if pane == layout::PaneState::Compact {
         shell_class.push_str(" pane-compact");
     }
-    if members_pane == layout::PaneState::Compact {
+    if members_pane == layout::PaneState::Compact && !on_stage {
         shell_class.push_str(" members-compact");
+    }
+    if on_stage {
+        shell_class.push_str(" on-stage");
+        if stage_chat == layout::PaneState::Compact {
+            shell_class.push_str(" chat-closed");
+        }
     }
     if pane_drag.read().is_some() {
         shell_class.push_str(" resizing");
@@ -2635,7 +2654,13 @@ fn Shell() -> Element {
             // Phones and narrow windows: the call's Mute and Leave under the top bar.
             nav::CallStrip {}
             Feed {}
-            if with_members {
+            // The call: its stage here, or the mini player over the rest of the app.
+            stage::CallStage {}
+            if on_stage {
+                if stage_chat != layout::PaneState::Compact {
+                    layout::PaneHandle { side: layout::PaneSide::StageChat, drag: pane_drag }
+                }
+            } else if with_members {
                 // An open thread of the selected space takes the members column.
                 if thread_here {
                     community::ThreadPanel {}
@@ -2725,16 +2750,6 @@ fn Shell() -> Element {
         }
         if *ui.quick_switcher.read() {
             keyboard::QuickSwitcher {}
-        }
-        // Exit-fullscreen control, shown over the full-window video overlay.
-        if ui.fullscreen_share.read().is_some() {
-            button {
-                class: "screen-fullscreen-exit",
-                title: "Exit fullscreen (or double-click the video)",
-                onclick: move |_| exit_fullscreen(ui),
-                Icon { name: IconName::X, size: 16 }
-                "Exit fullscreen"
-            }
         }
         if ui.invite.read().is_some() {
             space_admin::InviteModal {}
@@ -3957,300 +3972,8 @@ fn AvatarCircle(color: String, initial: char, avatar: Option<AvatarImage>) -> El
     }
 }
 
-/// A REUSABLE call-participant tile (milestone call-ui): avatar + name and a SPEAKING
-/// ring when `speaking`. For OURSELVES it carries the mic-mute control; for a REMOTE
-/// participant the WHOLE tile opens the per-user menu ([`UserMenuOverlay`]) — a roomy
-/// volume slider + mute, Discord-style — on left- OR right-click, and a 🔇 badge shows
-/// when that person is locally muted.
-///
-/// This is the SCAFFOLD the later video milestone extends: a video surface slots into
-/// `.participant-media` (today just the avatar) and the parent container becomes a grid —
-/// the prop shape here does not change. Volume + speaking are LOCAL: this component only
-/// drives the runner via the volume helpers / [`toggle_mute`]; no protocol logic.
-#[component]
-fn Participant(
-    space: SpaceId,
-    identity: IdentityId,
-    name: String,
-    color: String,
-    initial: char,
-    avatar: Option<AvatarImage>,
-    is_self: bool,
-    speaking: bool,
-    volume_percent: u32,
-    muted: bool,
-    /// Whether this participant is currently screen-sharing (milestone screen-share). When
-    /// true the media slot shows a `<video>` (fed by the JS Media Source manager) instead of
-    /// the avatar — including OUR OWN tile (a local self-preview of what we are sharing).
-    sharing: bool,
-    /// Whether this (remote) sharer is the one EXPANDED into the theater view; adds the
-    /// `focused` class so CSS blows the tile up. Always false for our own tile.
-    focused: bool,
-    /// Estimated call ping in ms (from `EngineEvent::PeerRtt`, read off the media
-    /// connection). `None` for our own tile or before the first sample; rendered as a
-    /// small muted `"45 ms"` label next to the name when present.
-    ping: Option<u32>,
-    /// Whether this (remote) participant says it is sharing its screen, watched or not.
-    /// Not watched: the tile offers a Watch button (nothing is sent to us until then).
-    announced: bool,
-    /// Whether we watch this (remote) participant's share.
-    watching: bool,
-    /// On our own tile while we share: how many members watch it.
-    watchers: usize,
-) -> Element {
-    let ui = use_context::<Ui>();
-    let tile_class = if speaking {
-        "participant speaking"
-    } else {
-        "participant"
-    };
-    let muted_local = volume_percent == 0;
-    // The <video> element id the JS manager targets for this sender's screen stream.
-    let screen_hex = profile::identity_hex(&identity);
-    // When this sharer is shown fullscreen, its (same) video element is lifted to a
-    // full-window overlay via the `fullscreen-video` class. Double-click toggles it.
-    let is_fullscreen = ui.fullscreen_share.read().as_ref() == Some(&identity);
-    let video_class = if is_fullscreen {
-        "participant-screen fullscreen-video"
-    } else {
-        "participant-screen"
-    };
-    let fs_self = identity.clone();
-    let fs_remote = identity.clone();
-
-    // Our own tile: a self-preview <video> while WE share (so we can see what we are
-    // sharing), plus the mic mute control. The speaking ring on this tile is our OWN mic
-    // VAD — live feedback the mic is working. No per-user volume for yourself, so no menu.
-    if is_self {
-        let (self_mute_class, self_mute_title, self_mute_label) = if muted {
-            (
-                "call-btn call-mute muted",
-                "Unmute microphone",
-                (IconName::MicOff, "Muted"),
-            )
-        } else {
-            (
-                "call-btn call-mute",
-                "Mute microphone",
-                (IconName::Mic, "Mute"),
-            )
-        };
-        let self_class = if sharing {
-            format!("{tile_class} sharing")
-        } else {
-            tile_class.to_string()
-        };
-        let self_label = a11y::participant_label(&name, true, speaking, sharing, None, None);
-        return rsx! {
-            div { class: "{self_class}", role: "group", "aria-label": "{self_label}",
-                div { class: "participant-media",
-                    if sharing {
-                        video {
-                            class: "{video_class}",
-                            id: "harmony-screen-{screen_hex}",
-                            "aria-label": "Preview of your screen share",
-                            autoplay: true,
-                            muted: true,
-                            playsinline: true,
-                            title: "Double-click for fullscreen",
-                            onclick: move |e| e.stop_propagation(),
-                            ondoubleclick: move |_| toggle_fullscreen_share(ui, fs_self.clone()),
-                        }
-                    } else {
-                        AvatarCircle { color: color.clone(), initial, avatar }
-                    }
-                }
-                div { class: "participant-name", style: "{a11y::name_style(&color)}",
-                    if sharing && watchers > 0 {
-                        "{name} (you · sharing · {watchers} watching)"
-                    } else if sharing {
-                        "{name} (you · sharing)"
-                    } else {
-                        "{name}"
-                    }
-                }
-                button {
-                    class: "{self_mute_class}",
-                    title: "{self_mute_title}",
-                    "aria-label": "Mute microphone",
-                    "aria-pressed": if muted { "true" } else { "false" },
-                    onclick: move |_| toggle_mute(ui),
-                    Icon { name: self_mute_label.0, size: 16 }
-                    "{self_mute_label.1}"
-                }
-            }
-        };
-    }
-
-    // A remote tile: clicking anywhere on it opens the per-user menu (volume + mute)
-    // anchored at the cursor — left- or right-click both work. A `sharing` tile is wider
-    // to give the screen `<video>` room.
-    let click_id = identity.clone();
-    let ctx_id = identity.clone();
-    let expand_id = identity.clone();
-    let expand_ch = space.clone();
-    let menu_id = identity.clone();
-    let fs_button_id = identity.clone();
-    let watch_space = space.clone();
-    let watch_id = identity.clone();
-    let unwatch_space = space.clone();
-    let unwatch_id = identity.clone();
-    let volume_state = if muted_local {
-        Some("muted for you".to_string())
-    } else if volume_percent != DEFAULT_VOLUME_PERCENT {
-        Some(format!("volume {volume_percent}%"))
-    } else {
-        None
-    };
-    let tile_label = a11y::participant_label(
-        &name,
-        false,
-        speaking,
-        sharing || announced,
-        volume_state.as_deref(),
-        ping.map(format_rtt).as_deref(),
-    );
-    let mut classes = String::from(tile_class);
-    classes.push_str(" participant-clickable");
-    if sharing {
-        classes.push_str(" sharing");
-    }
-    if focused {
-        classes.push_str(" focused");
-    }
-    rsx! {
-        div {
-            class: "{classes}",
-            // The tile is a labelled group; its keyboard entry point is the options
-            // button below (a whole-tile click stays as the mouse shortcut).
-            role: "group",
-            "aria-label": "{tile_label}",
-            title: "Click to adjust volume or mute",
-            onclick: move |e| {
-                let p = e.client_coordinates();
-                ui.user_menu.clone().set(Some(UserMenu { identity: click_id.clone(), x: p.x, y: p.y }));
-            },
-            oncontextmenu: move |e| {
-                e.prevent_default();
-                let p = e.client_coordinates();
-                ui.user_menu.clone().set(Some(UserMenu { identity: ctx_id.clone(), x: p.x, y: p.y }));
-            },
-            div { class: "participant-media",
-                if sharing {
-                    // Screen-share surface: the JS Media Source manager attaches a
-                    // MediaSource here (by id) and appends inbound fMP4 segments.
-                    // `stop_propagation` so clicking the video doesn't open the volume menu —
-                    // which would otherwise swallow the double-click that goes fullscreen.
-                    video {
-                        class: "{video_class}",
-                        id: "harmony-screen-{screen_hex}",
-                        "aria-label": "{name}'s screen",
-                        autoplay: true,
-                        muted: true,
-                        playsinline: true,
-                        title: "Double-click for fullscreen",
-                        onclick: move |e| e.stop_propagation(),
-                        ondoubleclick: move |_| toggle_fullscreen_share(ui, fs_remote.clone()),
-                    }
-                    // Stop watching: the sharer stops sending to us; the tile goes back
-                    // to the avatar with a Watch button.
-                    button {
-                        class: "screen-expand-btn screen-stop-watch-btn",
-                        title: "Stop watching",
-                        "aria-label": "Stop watching {name}'s screen",
-                        onclick: move |e| {
-                            e.stop_propagation();
-                            watching::choose(ui, &unwatch_space, &unwatch_id, false);
-                        },
-                        Icon { name: IconName::MonitorOff, size: 16 }
-                    }
-                    // Fullscreen without a double-click (WCAG 2.1.1 / 2.5.7-style: every
-                    // gesture has a plain button).
-                    button {
-                        class: "screen-expand-btn screen-fullscreen-btn",
-                        title: "Fullscreen",
-                        "aria-label": "Show {name}'s screen fullscreen",
-                        onclick: move |e| {
-                            e.stop_propagation();
-                            toggle_fullscreen_share(ui, fs_button_id.clone());
-                        },
-                        Icon { name: IconName::Fullscreen, size: 16 }
-                    }
-                    // Expand/minimize into the theater view (double-click the video for true
-                    // OS fullscreen). `stop_propagation` so it doesn't open the volume menu.
-                    button {
-                        class: "screen-expand-btn",
-                        title: if focused { "Minimize (double-click video for fullscreen)" } else { "Expand (double-click video for fullscreen)" },
-                        "aria-label": if focused { format!("Shrink {name}'s screen") } else { format!("Enlarge {name}'s screen") },
-                        "aria-pressed": if focused { "true" } else { "false" },
-                        onclick: move |e| {
-                            e.stop_propagation();
-                            let mut fs = ui.focused_share;
-                            let toggled = fs.read().as_ref().map(|(_, id)| id == &expand_id).unwrap_or(false);
-                            if toggled { fs.set(None); } else { fs.set(Some((expand_ch.clone(), expand_id.clone()))); }
-                        },
-                        if focused {
-                            Icon { name: IconName::Minimize, size: 16 }
-                        } else {
-                            Icon { name: IconName::Maximize, size: 16 }
-                        }
-                    }
-                } else {
-                    AvatarCircle { color: color.clone(), initial, avatar }
-                    if announced && !watching {
-                        // Sharing, not watched: nothing of it reaches us until we ask.
-                        button {
-                            class: "screen-watch-btn",
-                            title: "Watch {name}'s screen",
-                            "aria-label": "Watch {name}'s screen",
-                            onclick: move |e| {
-                                e.stop_propagation();
-                                watching::choose(ui, &watch_space, &watch_id, true);
-                            },
-                            Icon { name: IconName::Monitor, size: 14 }
-                            "Watch"
-                        }
-                    } else if announced {
-                        span { class: "screen-watch-pending", "Loading screen…" }
-                    }
-                }
-                if muted_local {
-                    span { class: "participant-muted-badge", title: "Muted for you", "aria-hidden": "true",
-                        Icon { name: IconName::VolumeOff, size: 14 }
-                    }
-                }
-            }
-            div { class: "participant-name", style: "{a11y::name_style(&color)}", "{name}" }
-            // Keyboard / screen-reader path to the volume-and-mute menu.
-            button {
-                class: "participant-menu-btn",
-                title: "Volume and mute",
-                "aria-label": "Volume and mute for {name}",
-                "aria-haspopup": "menu",
-                onclick: move |e| {
-                    e.stop_propagation();
-                    open_user_menu_at_focus(ui, menu_id.clone());
-                },
-                "⋯"
-            }
-            // A small, muted call ping (estimated RTT over the media connection). Shown
-            // only once a sample has arrived; absent before then (and for our own tile).
-            if let Some(rtt_ms) = ping {
-                span { class: "participant-rtt mono", "{format_rtt(rtt_ms)}" }
-            }
-            // A compact state hint, only when the volume is non-default (muted or adjusted),
-            // so an untouched tile stays clean.
-            if muted_local {
-                span { class: "participant-volume-label mono", "muted" }
-            } else if volume_percent != DEFAULT_VOLUME_PERCENT {
-                span { class: "participant-volume-label mono", "{volume_percent}%" }
-            }
-        }
-    }
-}
-
 /// The per-user context menu (milestone call-ui): a scrim + a roomy popup anchored at the
-/// cursor, opened by clicking a [`Participant`] tile or right-clicking a members-sidebar
+/// cursor, opened by clicking a call tile ([`crate::stage`]) or right-clicking a members-sidebar
 /// row. Discord-style local controls — view profile, a mute toggle, and a WIDE playback
 /// volume slider (much easier to drag than the old inline tile slider). All LOCAL: the
 /// volume only changes how loud this person sounds to US (`oninput` previews live,
@@ -4701,144 +4424,6 @@ async fn add_custom_emoji_from_dialog(
         Err(e) => {
             tracing::warn!("add custom emoji failed: {e}");
             show_notice(ui, format!("Couldn't add that emoji: {e}"));
-        }
-    }
-}
-
-/// The in-call participant view (milestone call-ui): a grid of reusable [`Participant`]
-/// tiles, one per identity currently IN `space`'s call (folded from the propagated
-/// [`CallEvent`] stream), shown above the message feed while WE are in that call. Pairs
-/// each participant with the cached profile for its look, the live `speaking` set for its
-/// ring, and the persisted per-user volume for its slider. Discord-like: see who's in,
-/// who's talking, and balance each person. The later video milestone swaps the tile's
-/// media slot for a video surface and this list for a responsive grid.
-#[component]
-fn CallView(space: SpaceId) -> Element {
-    let ui = use_context::<Ui>();
-    let Some(session) = ui.session.read().clone() else {
-        return rsx! {};
-    };
-    // Only the people in OUR room (the channel whose call we are in).
-    let Some(room) = ui.call_rooms.read().get(&space).copied() else {
-        return rsx! {};
-    };
-    let participants = call_room_members(ui, &space, &room);
-    if participants.is_empty() {
-        return rsx! {};
-    }
-    let profiles = ui.profiles.read().clone();
-    let speaking = ui.speaking.read().get(&space).cloned().unwrap_or_default();
-    let settings = ui.settings.read().clone();
-    let my_name = local_display_name(&settings, &session.username);
-    let muted = *ui.muted.read();
-    // Per-participant call pings (keyed by identity), read off the media connection's
-    // RTT. Absent for self and until the first ~2 s poll arrives.
-    let pings = ui.rtt.read().clone();
-    // Who says they share (watched or not), whose shares we watch, and who watches ours.
-    let announced = ui
-        .announced_sharers
-        .read()
-        .get(&space)
-        .cloned()
-        .unwrap_or_default();
-    let watched = ui.watching.read().get(&space).cloned().unwrap_or_default();
-    let my_watchers = ui.share_watchers.read().get(&space).map_or(0, Vec::len);
-    // Who is currently screen-sharing in this space (idle-pruned in the event pump).
-    let sharers = ui
-        .screen_sharers
-        .read()
-        .get(&space)
-        .cloned()
-        .unwrap_or_default();
-    // The expanded (theater) sharer for THIS space, if still actively sharing. A stale
-    // focus (sharer stopped / left) self-corrects to the normal grid.
-    let focused_id = ui
-        .focused_share
-        .read()
-        .clone()
-        .filter(|(ch, id)| ch == &space && sharers.contains(id))
-        .map(|(_, id)| id);
-    let count = participants.len();
-    let grid_class = if focused_id.is_some() {
-        "call-grid theater"
-    } else {
-        "call-grid"
-    };
-
-    rsx! {
-        section { class: "call-view", "aria-labelledby": "call-view-heading",
-            div { class: "call-view-header",
-                h2 { class: "sr-only", id: "call-view-heading", "Voice call" }
-                span { class: "call-view-count",
-                    span { class: "call-panel-dot", "aria-hidden": "true" }
-                    if count == 1 { "1 in the call" } else { "{count} in the call" }
-                }
-                if focused_id.is_some() {
-                    button {
-                        class: "call-btn call-unexpand",
-                        title: "Back to the participant grid",
-                        "aria-label": "Back to the participant grid",
-                        onclick: move |_| ui.focused_share.clone().set(None),
-                        Icon { name: IconName::Minimize, size: 16 }
-                        "Minimize"
-                    }
-                }
-            }
-            div { class: "{grid_class}",
-                for identity in participants.iter() {
-                    {
-                        let is_self = identity == &session.me;
-                        let (name, color) = if is_self {
-                            (my_name.clone(), settings.message_color.clone())
-                        } else if let Some(p) = profiles.get(identity) {
-                            (p.display_name.clone(), p.color.clone())
-                        } else {
-                            (
-                                profile::short_label(identity),
-                                profile::color_for_identity(identity),
-                            )
-                        };
-                        let initial = profile::avatar_initial(&name, identity);
-                        let avatar = profiles.get(identity).and_then(|p| p.avatar.clone());
-                        let is_speaking = speaking.contains(identity);
-                        // A tile shows a <video> when that participant is sharing — including
-                        // our own (the runner emits a local self-preview frame for us).
-                        let is_sharing = sharers.contains(identity);
-                        let is_focused = focused_id.as_ref() == Some(identity);
-                        let percent = settings
-                            .volumes
-                            .get(&profile::identity_hex(identity))
-                            .map_or(DEFAULT_VOLUME_PERCENT, |g| settings::gain_to_percent(*g));
-                        // No ping on our own tile (we measure RTT to others only).
-                        let ping = if is_self {
-                            None
-                        } else {
-                            pings.get(identity).copied()
-                        };
-                        rsx! {
-                            Participant {
-                                key: "{identity.0:?}",
-                                space: space.clone(),
-                                identity: identity.clone(),
-                                name,
-                                color,
-                                initial,
-                                avatar,
-                                is_self,
-                                speaking: is_speaking,
-                                volume_percent: percent,
-                                muted,
-                                sharing: is_sharing,
-                                focused: is_focused,
-                                ping,
-                                announced: !is_self && announced.contains(identity),
-                                watching: watched.contains(identity),
-                                watchers: if is_self { my_watchers } else { 0 },
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -5330,9 +4915,6 @@ fn Feed() -> Element {
     });
     // Posts by people we blocked fold into one line per group, until shown.
     let blocked = direct::blocked_now(ui);
-    // The call participant view sits above the feed while we are in this space's call
-    // (per-user volume + active-speaker indicators); it renders nothing otherwise.
-    let in_call = ui.calls.read().contains(&space);
 
     let feed_label = format!("Messages in #{}", channel_name_in_view(ui, &space));
     let voice = is_voice_channel(ui, &space, &channel);
@@ -5404,9 +4986,6 @@ fn Feed() -> Element {
                         span { class: "drop-overlay-hint", "Up to {MAX_POST_ATTACHMENTS} files in one message" }
                     }
                 }
-            }
-            if in_call {
-                CallView { space: space.clone() }
             }
             // The message history. A `log` for screen-reader navigation, but NOT a live
             // region: new messages are spoken through the announcer instead, which

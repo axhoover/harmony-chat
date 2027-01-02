@@ -647,6 +647,24 @@ pub struct Settings {
     pub channel_pane_compact: bool,
     /// The members list is folded to its compact form (avatars only).
     pub members_pane_compact: bool,
+    /// On a call's stage, the voice channel's chat is open beside it. Closed by
+    /// default: the stage gets the room (Alex, 2026-12-29).
+    pub stage_chat_open: bool,
+    /// Width of that chat beside the stage, in px (drag its edge).
+    pub stage_chat_width: u32,
+    /// Which corner of the window the floating mini player sits in.
+    pub pip_corner: PipCorner,
+}
+
+/// A corner of the window, for the call's floating mini player.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PipCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    #[default]
+    BottomRight,
 }
 
 impl Settings {
@@ -729,6 +747,8 @@ pub const PANE_MIN_WIDTH: u32 = 180;
 pub const PANE_MAX_WIDTH: u32 = 420;
 /// Width of a side list in its compact form, in px.
 pub const PANE_COMPACT_WIDTH: u32 = 64;
+/// Default width of the chat beside a call's stage, in px.
+pub const DEFAULT_STAGE_CHAT_WIDTH: u32 = 340;
 
 /// A side list's width clamped to the draggable range.
 pub fn clamp_pane_width(width: u32) -> u32 {
@@ -787,6 +807,9 @@ impl Default for Settings {
             members_pane_width: DEFAULT_PANE_WIDTH,
             channel_pane_compact: false,
             members_pane_compact: false,
+            stage_chat_open: false,
+            stage_chat_width: DEFAULT_STAGE_CHAT_WIDTH,
+            pip_corner: PipCorner::BottomRight,
         }
     }
 }
@@ -983,6 +1006,9 @@ mod tests {
             members_pane_width: 200,
             channel_pane_compact: true,
             members_pane_compact: false,
+            stage_chat_open: true,
+            stage_chat_width: 400,
+            pip_corner: PipCorner::TopLeft,
         };
         save(&path, &original).expect("save");
         assert_eq!(load(&path), original);

@@ -20,6 +20,9 @@ pub(crate) enum PaneSide {
     Channels,
     /// The members list, right of the feed: dragging LEFT widens it.
     Members,
+    /// The chat beside a call's stage (where the members list is otherwise): dragging
+    /// LEFT widens it, and folding it closes it.
+    StageChat,
 }
 
 /// What a side list shows.
@@ -61,7 +64,7 @@ pub(crate) fn dragged(side: PaneSide, start_width: u32, start_x: f64, x: f64) ->
     let delta = x - start_x;
     let delta = match side {
         PaneSide::Channels => delta,
-        PaneSide::Members => -delta,
+        PaneSide::Members | PaneSide::StageChat => -delta,
     };
     let width = (f64::from(start_width) + delta).round();
     let fold_below = f64::from(PANE_MIN_WIDTH + PANE_COMPACT_WIDTH) / 2.0;
@@ -92,6 +95,7 @@ pub(crate) fn saved(ui: Ui, side: PaneSide) -> PaneState {
     let (compact, width) = match side {
         PaneSide::Channels => (s.channel_pane_compact, s.channel_pane_width),
         PaneSide::Members => (s.members_pane_compact, s.members_pane_width),
+        PaneSide::StageChat => (!s.stage_chat_open, s.stage_chat_width),
     };
     if compact {
         PaneState::Compact
@@ -102,19 +106,41 @@ pub(crate) fn saved(ui: Ui, side: PaneSide) -> PaneState {
 
 /// Save a list's state (a fold keeps the last full width, to unfold back to it).
 pub(crate) fn save(ui: Ui, side: PaneSide, state: PaneState) {
+    if side == PaneSide::StageChat {
+        save_stage_chat(ui, state);
+        return;
+    }
     {
         let mut settings = ui.settings;
         let mut guard = settings.write();
         let s = &mut *guard;
         let (compact, width) = match side {
             PaneSide::Channels => (&mut s.channel_pane_compact, &mut s.channel_pane_width),
-            PaneSide::Members => (&mut s.members_pane_compact, &mut s.members_pane_width),
+            PaneSide::Members | PaneSide::StageChat => {
+                (&mut s.members_pane_compact, &mut s.members_pane_width)
+            }
         };
         match state {
             PaneState::Compact => *compact = true,
             PaneState::Width(w) => {
                 *compact = false;
                 *width = clamp_pane_width(w);
+            }
+        }
+    }
+    persist_settings(ui);
+}
+
+/// Save the stage chat's state: folded means closed, a width means open at it.
+fn save_stage_chat(ui: Ui, state: PaneState) {
+    {
+        let mut settings = ui.settings;
+        let mut s = settings.write();
+        match state {
+            PaneState::Compact => s.stage_chat_open = false,
+            PaneState::Width(w) => {
+                s.stage_chat_open = true;
+                s.stage_chat_width = clamp_pane_width(w);
             }
         }
     }
@@ -129,6 +155,7 @@ pub(crate) fn toggle_compact(ui: Ui, side: PaneSide) {
             PaneState::Width(match side {
                 PaneSide::Channels => s.channel_pane_width,
                 PaneSide::Members => s.members_pane_width,
+                PaneSide::StageChat => s.stage_chat_width,
             })
         }
         PaneState::Width(_) => PaneState::Compact,
@@ -157,6 +184,7 @@ pub(crate) fn PaneHandle(side: PaneSide, drag: Signal<Option<PaneDrag>>) -> Elem
             "Resize the channel list",
         ),
         PaneSide::Members => ("pane-handle pane-handle-members", "Resize the member list"),
+        PaneSide::StageChat => ("pane-handle pane-handle-members", "Resize the chat"),
     };
     let dragging = drag.read().is_some_and(|d| d.side == side);
     let last_width = {
@@ -164,6 +192,7 @@ pub(crate) fn PaneHandle(side: PaneSide, drag: Signal<Option<PaneDrag>>) -> Elem
         match side {
             PaneSide::Channels => s.channel_pane_width,
             PaneSide::Members => s.members_pane_width,
+            PaneSide::StageChat => s.stage_chat_width,
         }
     };
     let now_px = state.px();
@@ -192,12 +221,10 @@ pub(crate) fn PaneHandle(side: PaneSide, drag: Signal<Option<PaneDrag>>) -> Elem
             ondoubleclick: move |_| toggle_compact(ui, side),
             onkeydown: move |e| {
                 let wider = match (e.key(), side) {
-                    (Key::ArrowRight, PaneSide::Channels) | (Key::ArrowLeft, PaneSide::Members) => {
-                        Some(true)
-                    }
-                    (Key::ArrowLeft, PaneSide::Channels) | (Key::ArrowRight, PaneSide::Members) => {
-                        Some(false)
-                    }
+                    (Key::ArrowRight, PaneSide::Channels)
+                    | (Key::ArrowLeft, PaneSide::Members | PaneSide::StageChat) => Some(true),
+                    (Key::ArrowLeft, PaneSide::Channels)
+                    | (Key::ArrowRight, PaneSide::Members | PaneSide::StageChat) => Some(false),
                     _ => None,
                 };
                 if let Some(wider) = wider {
@@ -311,6 +338,19 @@ mod tests {
         assert_eq!(
             stepped(PaneState::Width(PANE_MAX_WIDTH), 240, true),
             PaneState::Width(PANE_MAX_WIDTH)
+        );
+    }
+
+    #[test]
+    fn the_stage_chat_drags_like_the_members_list_and_folds_closed() {
+        assert_eq!(
+            dragged(PaneSide::StageChat, 340, 900.0, 860.0),
+            PaneState::Width(380)
+        );
+        // Dragged nearly shut: closed (folded), not squashed.
+        assert_eq!(
+            dragged(PaneSide::StageChat, 340, 900.0, 1150.0),
+            PaneState::Compact
         );
     }
 
